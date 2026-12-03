@@ -58,6 +58,9 @@ class Device(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    # Firebase Cloud Messaging registration token, for wake-ups (apps/push).
+    fcm_token = models.CharField(max_length=4096, blank=True)
+    fcm_token_updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -72,7 +75,8 @@ class Device(models.Model):
     def revoke(self):
         if self.revoked_at is None:
             self.revoked_at = timezone.now()
-            self.save(update_fields=["revoked_at"])
+            self.fcm_token = ""
+            self.save(update_fields=["revoked_at", "fcm_token"])
 
 
 class DeviceLogin(models.Model):

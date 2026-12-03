@@ -10,7 +10,7 @@
 #   DATABASE_URL             the vchat pool's URI       } crowder-cloud's Terraform outputs
 #   BLOB_ACCESS_KEY_ID / BLOB_SECRET_ACCESS_KEY         } (CROWDER_CLOUD_DIR)
 #   ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASSWORD from ~/.config/vchat/android
-#   FCM_SERVICE_ACCOUNT      from ~/.config/vchat/firebase-service-account.json (Firebase
+#   FCM_SERVICE_ACCOUNT      base64 of ~/.config/vchat/firebase-service-account.json (Firebase
 #                            project vchat-crowder-cloud: the server's key for sending pushes)
 # SECRET_KEY only when SET_SECRET_KEY=1 (a new one signs everyone out of the web pages).
 set -euo pipefail
@@ -29,7 +29,7 @@ KAMAL_REGISTRY_PASSWORD=${FORGEJO_KAMAL_REGISTRY_PASSWORD:-${KAMAL_REGISTRY_PASS
 [ -n "${BLOB_SECRET_ACCESS_KEY:-}" ] || BLOB_SECRET_ACCESS_KEY=$(terraform -chdir="$TF" output -raw vchat_spaces_secret_key 2>/dev/null || true)
 [ -n "${ANDROID_KEYSTORE_B64:-}" ] || ANDROID_KEYSTORE_B64=$(base64 -w0 "$KEYS/release.jks" 2>/dev/null || true)
 [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || ANDROID_KEYSTORE_PASSWORD=$(cat "$KEYS/password" 2>/dev/null || true)
-[ -n "${FCM_SERVICE_ACCOUNT:-}" ] || FCM_SERVICE_ACCOUNT=$(jq -c . "$HOME/.config/vchat/firebase-service-account.json" 2>/dev/null || true)
+[ -n "${FCM_SERVICE_ACCOUNT:-}" ] || FCM_SERVICE_ACCOUNT=$(base64 -w0 "$HOME/.config/vchat/firebase-service-account.json" 2>/dev/null || true)
 if [ "${SET_SECRET_KEY:-}" = 1 ]; then SECRET_KEY=$(openssl rand -base64 48 | tr -d '\n'); else SECRET_KEY=; fi
 
 set_secret() {

@@ -11,6 +11,8 @@ dependencies = [
     "django-allauth[socialaccount]>=65.0",
     "sentry-sdk[django]>=2.75,<3",
     "pyroscope-io==1.4.0",
+    "google-auth>=2.35",
+    "requests>=2.32",
 ]
 
 [dependency-groups]

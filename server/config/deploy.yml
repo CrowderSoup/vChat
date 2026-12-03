@@ -65,6 +65,8 @@ env:
     # terraform output -raw vchat_spaces_access_key / vchat_spaces_secret_key
     - BLOB_ACCESS_KEY_ID
     - BLOB_SECRET_ACCESS_KEY
+    # Firebase (project vchat-crowder-cloud) service account JSON, base64: sends wake-ups
+    - FCM_SERVICE_ACCOUNT
     # GlitchTip DSN for a "vchat" project (errors.crowder.cloud). Optional.
     - SENTRY_DSN
     # Basic auth for Pyroscope's ingest. Optional.

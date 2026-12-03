@@ -1,0 +1,38 @@
+//! JNI entry points for `com.crowdersoup.vchat.push.PushBridge`
+//! (app/plugins/push). The messaging service calls these with no window
+//! open; a panic must never cross into Java, so each is caught.
+
+use jni::objects::{JClass, JString};
+use jni::sys::jstring;
+use jni::JNIEnv;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+
+fn string(env: &mut JNIEnv, value: &JString) -> String {
+    env.get_string(value).map(Into::into).unwrap_or_default()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onWake<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let dir = PathBuf::from(string(&mut env, &data_dir));
+    let json = catch_unwind(AssertUnwindSafe(|| crate::background::on_wake(&dir))).unwrap_or_else(|_| "[]".into());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onNewToken<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+    token: JString<'local>,
+) {
+    let dir = PathBuf::from(string(&mut env, &data_dir));
+    let token = string(&mut env, &token);
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::background::on_new_token(&dir, &token)));
+}

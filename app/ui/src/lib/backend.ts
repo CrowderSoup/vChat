@@ -8,6 +8,7 @@ export type Status =
   | { state: 'signed_out' }
   | { state: 'signed_in'; user: User; device: Device; server: string };
 export type SignInStarted = { user_code: string; link: string; expires_in: number };
+export type PushStatus = { supported: boolean; granted: boolean; registered: boolean };
 export type SignInResult =
   | { result: 'signed_in'; user: User }
   | { result: 'denied' }
@@ -22,6 +23,9 @@ type Commands = {
   sign_in_cancel: [Record<string, never>, null];
   open_link: [{ url: string }, null];
   sign_out: [Record<string, never>, Status];
+  push_status: [Record<string, never>, PushStatus];
+  push_enable: [Record<string, never>, PushStatus];
+  push_test: [{ delay: number }, { scheduled_in: number; push: boolean }];
 };
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -51,6 +55,7 @@ export function deviceName(ua: string = navigator.userAgent): string {
 // --- the browser stand-in -------------------------------------------------
 
 let fakeSignedIn = false;
+let fakeGranted = false;
 let fakeCancelled = false;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -78,5 +83,12 @@ async function fake(name: keyof Commands, _args: unknown): Promise<unknown> {
     case 'sign_out':
       fakeSignedIn = false;
       return { state: 'signed_out' };
+    case 'push_status':
+      return { supported: true, granted: fakeGranted, registered: fakeGranted };
+    case 'push_enable':
+      fakeGranted = true;
+      return { supported: true, granted: true, registered: true };
+    case 'push_test':
+      return { scheduled_in: 15, push: true };
   }
 }

@@ -4,13 +4,20 @@
 //! the commands below, and Rust does the rest.
 
 mod api;
+#[cfg(target_os = "android")]
+mod android_push;
+// Only the Android push service calls into it, so desktop builds don't use it.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod background;
 mod session;
 
 use api::{Api, Authed, LoginPoll};
 use serde::Serialize;
 use session::{Session, Store};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_vchat_push::PushExt;
 use tokio::sync::Mutex;
 
 struct AppState {
@@ -18,6 +25,8 @@ struct AppState {
     store: Store,
     /// The sign-in in progress, if any: (device_code, poll interval, deadline).
     pending: Mutex<Option<(String, Duration, Instant)>>,
+    /// This device's FCM token reached the server this run.
+    push_registered: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -185,6 +194,7 @@ async fn sign_in_wait(
                     .store
                     .save(&session)
                     .map_err(|_| failure("Signed in, but couldn't save it on this device."))?;
+                register_push(window.app_handle().clone());
                 return Ok(SignInResult::SignedIn { user });
             }
         }
@@ -224,6 +234,85 @@ async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<S
     Ok(Status::SignedOut)
 }
 
+// --- notifications (M1) -----------------------------------------------------
+
+#[derive(Serialize)]
+pub struct PushStatus {
+    /// This platform gets push at all (Android, for now).
+    supported: bool,
+    /// Android lets vChat show notifications.
+    granted: bool,
+    /// The server knows where to wake this device.
+    registered: bool,
+}
+
+async fn push_status_of(app: &AppHandle) -> PushStatus {
+    let handle = app.clone();
+    let granted = tauri::async_runtime::spawn_blocking(move || handle.push().permission().unwrap_or(false))
+        .await
+        .unwrap_or(false);
+    PushStatus {
+        supported: cfg!(target_os = "android"),
+        granted,
+        registered: app.state::<AppState>().push_registered.load(Ordering::Relaxed),
+    }
+}
+
+/// Get this install's FCM token and give it to the server, in the background.
+fn register_push(app: AppHandle) {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        let Ok(Ok(fcm_token)) = tauri::async_runtime::spawn_blocking(move || handle.push().token()).await else {
+            return;
+        };
+        let state = app.state::<AppState>();
+        let Some(session) = state.store.load() else {
+            return;
+        };
+        if let Ok(Authed::Ok(())) = state.api.set_push_token(&session.token, &fcm_token).await {
+            state.push_registered.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+#[tauri::command]
+async fn push_status(window: WebviewWindow) -> Result<PushStatus, Failure> {
+    main_window(&window)?;
+    Ok(push_status_of(window.app_handle()).await)
+}
+
+/// Ask for the notification permission, and register for wake-ups.
+#[tauri::command]
+async fn push_enable(window: WebviewWindow) -> Result<PushStatus, Failure> {
+    main_window(&window)?;
+    let app = window.app_handle().clone();
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || handle.push().request_permission()).await;
+    register_push(app.clone());
+    Ok(push_status_of(&app).await)
+}
+
+/// The server wakes this device with a test notification in `delay` seconds.
+#[tauri::command]
+async fn push_test(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    delay: u64,
+) -> Result<serde_json::Value, Failure> {
+    main_window(&window)?;
+    let Some(session) = state.store.load() else {
+        return Err(failure("Sign in first"));
+    };
+    match state.api.test_push(&session.token, delay.min(60)).await {
+        Ok(Authed::Ok(result)) => Ok(result),
+        Ok(Authed::Unauthorized) => Err(failure("This phone was signed out")),
+        Err(_) => Err(failure("Couldn't reach vChat")),
+    }
+}
+
 fn open(window: &WebviewWindow, url: &str) -> Result<(), tauri_plugin_opener::Error> {
     use tauri_plugin_opener::OpenerExt;
     window.opener().open_url(url, None::<&str>)
@@ -245,13 +334,20 @@ fn platform() -> &'static str {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_vchat_push::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
+            let signed_in = Store::new(&dir).load().is_some();
             app.manage(AppState {
                 api: Api::new()?,
                 store: Store::new(&dir),
                 pending: Mutex::new(None),
+                push_registered: AtomicBool::new(false),
             });
+            // FCM tokens change; refresh the server's copy on every start.
+            if signed_in {
+                register_push(app.handle().clone());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -261,7 +357,10 @@ pub fn run() {
             sign_in_wait,
             sign_in_cancel,
             open_link,
-            sign_out
+            sign_out,
+            push_status,
+            push_enable,
+            push_test
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

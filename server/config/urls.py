@@ -21,5 +21,6 @@ urlpatterns = [
     path("accounts/login/", RedirectView.as_view(url="/login/", query_string=True)),
     path("accounts/", include("allauth.urls")),
     path("", include("apps.devices.urls")),
+    path("", include("apps.push.urls")),
     path("admin/", admin.site.urls),
 ]

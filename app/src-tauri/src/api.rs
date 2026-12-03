@@ -55,6 +55,30 @@ pub struct Me {
     pub device: Device,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Deserialize)]
+struct NoticeList {
+    notices: Vec<Notice>,
+}
+
+async fn authed<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<Authed<T>> {
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(Authed::Unauthorized);
+    }
+    if !response.status().is_success() {
+        bail!("vChat said {}", response.status());
+    }
+    Ok(Authed::Ok(response.json().await?))
+}
+
 /// What a request with a token can come back as.
 pub enum Authed<T> {
     Ok(T),
@@ -128,6 +152,51 @@ impl Api {
             bail!("vChat said {}", response.status());
         }
         Ok(Authed::Ok(response.json().await?))
+    }
+
+    /// Where FCM wake-ups for this device go.
+    pub async fn set_push_token(&self, token: &str, fcm_token: &str) -> Result<Authed<()>> {
+        let response = self
+            .http
+            .post(self.url("/api/devices/current/push"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "fcm_token": fcm_token }))
+            .send()
+            .await
+            .context("couldn't reach vChat")?;
+        authed::<serde_json::Value>(response).await.map(|a| match a {
+            Authed::Ok(_) => Authed::Ok(()),
+            Authed::Unauthorized => Authed::Unauthorized,
+        })
+    }
+
+    /// Ask the server to wake this device with a test notice in `delay` seconds.
+    pub async fn test_push(&self, token: &str, delay: u64) -> Result<Authed<serde_json::Value>> {
+        let response = self
+            .http
+            .post(self.url("/api/push/test"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "delay_seconds": delay }))
+            .send()
+            .await
+            .context("couldn't reach vChat")?;
+        authed(response).await
+    }
+
+    /// What's waiting for this device, after a wake-up.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub async fn claim_notices(&self, token: &str) -> Result<Authed<Vec<Notice>>> {
+        let response = self
+            .http
+            .post(self.url("/api/notices/claim"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("couldn't reach vChat")?;
+        Ok(match authed::<NoticeList>(response).await? {
+            Authed::Ok(list) => Authed::Ok(list.notices),
+            Authed::Unauthorized => Authed::Unauthorized,
+        })
     }
 
     pub async fn sign_out(&self, token: &str) -> Result<()> {

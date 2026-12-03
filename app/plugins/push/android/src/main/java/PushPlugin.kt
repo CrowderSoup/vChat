@@ -1,0 +1,55 @@
+package com.crowdersoup.vchat.push
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import app.tauri.annotation.Command
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import com.google.firebase.messaging.FirebaseMessaging
+
+/** What the app's Rust asks of Android: the FCM token and the permission. */
+@TauriPlugin
+class PushPlugin(private val activity: Activity) : Plugin(activity) {
+
+    @Command
+    fun token(invoke: Invoke) {
+        try {
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                if (task.isSuccessful && task.result != null) {
+                    val result = JSObject()
+                    result.put("token", task.result)
+                    invoke.resolve(result)
+                } else {
+                    invoke.reject(task.exception?.message ?: "No FCM token")
+                }
+            }
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "FCM unavailable")
+        }
+    }
+
+    @Command
+    fun permission(invoke: Invoke) {
+        val result = JSObject()
+        result.put("granted", NotificationManagerCompat.from(activity).areNotificationsEnabled())
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun requestPermission(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4711)
+        }
+        invoke.resolve(JSObject())
+    }
+}

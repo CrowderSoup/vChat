@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { call, deviceName, type SignInStarted, type Status } from '#lib/backend.ts';
+  import { call, deviceName, type PushStatus, type SignInStarted, type Status } from '#lib/backend.ts';
 
   // M0: sign in (design screen 1), the code while waiting for approval, and a
   // signed-in placeholder for Chats (screen 3) and You (screen 14).
@@ -10,11 +10,42 @@
   let error = $state('');
   let tab = $state<'chats' | 'you'>('chats');
   let confirmSignOut = $state(false);
+  let push = $state<PushStatus | null>(null);
+  let testNote = $state('');
 
-  onMount(async () => {
-    status = await call('status');
-    if (status.state === 'signed_in') status = await call('refresh');
+  async function refreshPush() {
+    if (status?.state === 'signed_in') push = await call('push_status');
+  }
+
+  onMount(() => {
+    (async () => {
+      status = await call('status');
+      if (status.state === 'signed_in') status = await call('refresh');
+      await refreshPush();
+    })();
+    // Back from Android's permission dialog, or from Settings.
+    const onVisible = () => document.visibilityState === 'visible' && refreshPush();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
   });
+
+  async function enablePush() {
+    push = await call('push_enable');
+    // The permission dialog answers after this returns; look again shortly.
+    setTimeout(refreshPush, 1500);
+  }
+
+  async function testPush() {
+    testNote = '';
+    try {
+      const r = await call('push_test', { delay: 15 });
+      testNote = r.push
+        ? `Coming in ${r.scheduled_in} seconds. Swipe vChat away now and lock your phone.`
+        : "Sent, but the server doesn't know where to reach this phone yet. Tap Allow notifications, then try again.";
+    } catch (e) {
+      testNote = (e as { message?: string })?.message ?? "Couldn't ask for a test.";
+    }
+  }
 
   async function signIn() {
     error = '';
@@ -32,6 +63,7 @@
     if (result.result === 'signed_in') {
       status = await call('status');
       tab = 'chats';
+      await refreshPush();
     } else if (result.result === 'denied') {
       error = "The sign-in wasn't approved.";
     } else if (result.result === 'expired') {
@@ -108,6 +140,15 @@
           <h2>You're signed in, {status.user.display_name}.</h2>
           <p>Chats come next: this is the first build of vChat, so it can only sign in for now.</p>
         </div>
+        {#if push?.supported && !push.granted}
+          <div class="note copper allow">
+            <div>
+              <b>Allow notifications</b>
+              <p>So you hear from Avery when vChat is closed.</p>
+            </div>
+            <button class="btn small" onclick={enablePush}>Allow</button>
+          </div>
+        {/if}
         <p class="fine lockline">{@render icon('lock')} Everything here will be end-to-end encrypted</p>
       {:else}
         <div class="card">
@@ -126,6 +167,29 @@
             </div>
           </div>
         </div>
+        <div class="section">Notifications</div>
+        <div class="card">
+          {#if !push?.supported}
+            <div class="row"><div class="text"><span class="title">Not on this device yet</span><span class="meta">Notifications come to Android first.</span></div></div>
+          {:else if !push.granted}
+            <div class="row">
+              <div class="text"><span class="title">Off</span><span class="meta">vChat can't notify you</span></div>
+              <button class="btn small" onclick={enablePush}>Allow</button>
+            </div>
+          {:else}
+            <div class="row">
+              <div class="text">
+                <span class="title">On</span>
+                <span class="meta">{push.registered ? 'This phone can be woken for new messages' : 'Connecting to vChat…'}</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="text"><span class="title">Test it</span><span class="meta">A notification in 15 seconds, with vChat closed</span></div>
+              <button class="btn small" onclick={testPush}>Send</button>
+            </div>
+          {/if}
+        </div>
+        {#if testNote}<p class="note copper" role="status">{testNote}</p>{/if}
         {#if confirmSignOut}
           <p class="note copper">
             Sign out of this phone? You'll need to approve it again to sign back in.
@@ -137,7 +201,7 @@
         {:else}
           <button class="btn danger" onclick={() => (confirmSignOut = true)}>Sign out of this phone</button>
         {/if}
-        <p class="fine">vChat 0.1 · M0</p>
+        <p class="fine">vChat 0.1 · M1</p>
       {/if}
     </div>
     <nav class="bottombar">
@@ -254,6 +318,25 @@
   .lockline :global(svg) {
     width: 14px;
     height: 14px;
+  }
+  .btn.small {
+    width: auto;
+    height: 38px;
+    padding: 0 16px;
+    border-radius: 12px;
+    font-size: 0.88rem;
+    flex: none;
+  }
+  .allow {
+    align-items: center;
+    margin-top: 18px;
+  }
+  .allow div {
+    flex: 1;
+  }
+  .allow p {
+    margin: 2px 0 0;
+    color: var(--ink-soft);
   }
   .pair {
     display: grid;

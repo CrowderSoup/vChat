@@ -22,6 +22,11 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.137"
 tokio = { version = "=1.43.0", features = ["sync", "rt", "time", "macros", "fs"] }
 reqwest = { version = "=0.11.27", default-features = false, features = ["rustls-tls", "json"] }
+tauri-plugin-vchat-push = { path = "../plugins/push" }
+
+# The push service calls into Rust with no window open (src/android_push.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.21.1"
 
 [profile.release]
 debug = "line-tables-only"

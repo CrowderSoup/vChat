@@ -21,3 +21,4 @@ SECURE_SSL_REDIRECT = False
 SECURE_HSTS_SECONDS = 0
 ALLOWED_HOSTS = ["testserver", "localhost"]
 PUBLIC_URL = "https://vchat.example"
+FCM_SERVICE_ACCOUNT = ""

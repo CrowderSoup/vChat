@@ -46,6 +46,7 @@ INSTALLED_APPS = [
     "apps.users.apps.UsersConfig",
     "apps.accounts.apps.AccountsConfig",
     "apps.devices.apps.DevicesConfig",
+    "apps.push.apps.PushConfig",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -178,6 +179,14 @@ PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
 # how often the phone may ask whether it was approved.
 DEVICE_LOGIN_TTL_SECONDS = env.int("DEVICE_LOGIN_TTL_SECONDS", default=600)
 DEVICE_LOGIN_INTERVAL_SECONDS = env.int("DEVICE_LOGIN_INTERVAL_SECONDS", default=3)
+# The Firebase service account that sends wake-ups (apps/push/fcm.py): its
+# JSON, or the JSON base64-encoded (how the deploy passes it, so its quotes and
+# newlines survive Kamal's env file). Empty: nothing is sent.
+FCM_SERVICE_ACCOUNT = env("FCM_SERVICE_ACCOUNT", default="").strip()
+if FCM_SERVICE_ACCOUNT and not FCM_SERVICE_ACCOUNT.startswith("{"):
+    import base64
+
+    FCM_SERVICE_ACCOUNT = base64.b64decode(FCM_SERVICE_ACCOUNT).decode()
 
 LOGGING = {
     "version": 1,
