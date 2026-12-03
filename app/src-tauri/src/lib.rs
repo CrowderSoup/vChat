@@ -266,3 +266,26 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running vChat");
 }
+
+#[cfg(test)]
+mod tests {
+    /// Tauri decodes the window icon as 8-bit RGBA; a 16-bit PNG panics at
+    /// startup ("invalid icon"), before the window ever shows (v0.1.1 on
+    /// Android). The PNG header: bit depth at byte 24, colour type at 25 (6 = RGBA).
+    #[test]
+    fn icons_are_8_bit_rgba() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
+        let mut files = vec![dir.join("icon.png")];
+        for entry in std::fs::read_dir(dir.join("android")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "png") {
+                files.push(path);
+            }
+        }
+        for path in files {
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[12..16], b"IHDR", "{path:?} isn't a PNG");
+            assert_eq!((bytes[24], bytes[25]), (8, 6), "{path:?} must be 8-bit RGBA");
+        }
+    }
+}
