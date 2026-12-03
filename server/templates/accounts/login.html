@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Sign in · vChat{% endblock %}
+{% block card %}
+  <h1>Sign in</h1>
+  <p class="muted">To approve vChat on your phone, sign in with your vSuite account.</p>
+  {% if configured %}
+    {# allauth starts a sign-in only on POST; a GET shows its own "Continue" page. #}
+    <form method="post" action="{{ start_url }}">{% csrf_token %}
+      <button class="button primary" type="submit">Sign in with Pocket ID</button>
+    </form>
+  {% else %}
+    <p class="notice">Sign-in isn't set up here (POCKET_ID_* settings). For local development, use <code>manage.py createsuperuser</code> and <a href="/admin/login/?next=/link">the admin sign-in</a>.</p>
+  {% endif %}
+{% endblock %}

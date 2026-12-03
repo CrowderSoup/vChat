@@ -1,0 +1,99 @@
+"""Phones (and later computers) signed in to vChat.
+
+A device signs in with a code shown on it and approved on a web page by a
+signed-in person (OAuth's device flow, RFC 8628, in its simplest form). It
+then holds one long-lived bearer token. The server keeps only the token's
+SHA-256, so a database leak doesn't hand out working tokens. Signing out, or
+revoking from the admin, sets `revoked_at` and the token stops working.
+
+In M2 a device also gets its MLS signature key and FCM token here: one
+device is one MLS member.
+"""
+
+import hashlib
+import secrets
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.utils import timezone
+
+TOKEN_PREFIX = "vct_"
+# No vowels (no words), no 0/O/1/I: easy to read off a phone and type.
+USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789"
+
+
+def hash_secret(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def new_token() -> str:
+    return TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def new_user_code() -> str:
+    raw = "".join(secrets.choice(USER_CODE_ALPHABET) for _ in range(8))
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def normalize_user_code(value: str) -> str:
+    raw = "".join(ch for ch in (value or "").upper() if ch.isalnum())
+    return f"{raw[:4]}-{raw[4:8]}" if len(raw) == 8 else ""
+
+
+class Platform(models.TextChoices):
+    ANDROID = "android", "Android"
+    IOS = "ios", "iOS"
+    MACOS = "macos", "macOS"
+    LINUX = "linux", "Linux"
+    CLI = "cli", "Command line"
+
+
+class Device(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="devices")
+    name = models.CharField(max_length=80)
+    platform = models.CharField(max_length=16, choices=Platform.choices)
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.user} · {self.name}"
+
+    @property
+    def active(self) -> bool:
+        return self.revoked_at is None
+
+    def revoke(self):
+        if self.revoked_at is None:
+            self.revoked_at = timezone.now()
+            self.save(update_fields=["revoked_at"])
+
+
+class DeviceLogin(models.Model):
+    """A sign-in in progress: the code on the phone, waiting for approval."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        APPROVED = "approved"
+        DENIED = "denied"
+        CONSUMED = "consumed"
+
+    device_code_hash = models.CharField(max_length=64, unique=True)
+    user_code = models.CharField(max_length=9, unique=True)
+    name = models.CharField(max_length=80)
+    platform = models.CharField(max_length=16, choices=Platform.choices)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE)
+    device = models.OneToOneField(Device, null=True, blank=True, on_delete=models.SET_NULL)
+
+    @property
+    def expired(self) -> bool:
+        return timezone.now() >= self.expires_at

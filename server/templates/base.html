@@ -1,0 +1,22 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{% block title %}vChat{% endblock %}</title>
+  <link rel="icon" href="{% static 'vchat/logo.svg' %}" type="image/svg+xml">
+  <meta name="theme-color" content="#0F766E">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/fonts.css' %}">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/tokens.css' %}">
+  <link rel="stylesheet" href="{% static 'vchat/vchat.css' %}">
+</head>
+<body>
+<main class="wrap">
+  <div class="card">
+    <div class="mark"><img src="{% static 'vchat/logo.svg' %}" alt="">vChat</div>
+    {% for message in messages %}<p class="notice {{ message.tags }}" role="status">{{ message }}</p>{% endfor %}
+    {% block card %}{% endblock %}
+  </div>
+</main>
+</body>
+</html>

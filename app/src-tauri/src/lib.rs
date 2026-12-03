@@ -1,0 +1,268 @@
+//! vChat's app shell. M0: sign this device in and out.
+//!
+//! The window never sees the device token or talks to the network: it calls
+//! the commands below, and Rust does the rest.
+
+mod api;
+mod session;
+
+use api::{Api, Authed, LoginPoll};
+use serde::Serialize;
+use session::{Session, Store};
+use std::time::{Duration, Instant};
+use tauri::{Manager, State, WebviewWindow};
+use tokio::sync::Mutex;
+
+struct AppState {
+    api: Api,
+    store: Store,
+    /// The sign-in in progress, if any: (device_code, poll interval, deadline).
+    pending: Mutex<Option<(String, Duration, Instant)>>,
+}
+
+#[derive(Serialize)]
+pub struct Failure {
+    message: String,
+}
+
+fn failure(message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+    }
+}
+
+fn main_window(window: &WebviewWindow) -> Result<(), Failure> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err(failure("Unsupported window"))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Status {
+    SignedOut,
+    SignedIn {
+        user: api::User,
+        device: api::Device,
+        server: String,
+    },
+}
+
+fn status_of(session: Option<Session>) -> Status {
+    match session {
+        Some(s) => Status::SignedIn {
+            user: s.user,
+            device: s.device,
+            server: s.server,
+        },
+        None => Status::SignedOut,
+    }
+}
+
+/// Signed in or not, from what's saved on this device.
+#[tauri::command]
+fn status(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
+    main_window(&window)?;
+    Ok(status_of(state.store.load()))
+}
+
+/// Ask the server whether this device's token still works. A revoked device
+/// is signed out here too; being offline changes nothing.
+#[tauri::command]
+async fn refresh(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
+    main_window(&window)?;
+    let Some(mut session) = state.store.load() else {
+        return Ok(Status::SignedOut);
+    };
+    match state.api.me(&session.token).await {
+        Ok(Authed::Ok(me)) => {
+            session.user = me.user;
+            session.device = me.device;
+            let _ = state.store.save(&session);
+            Ok(status_of(Some(session)))
+        }
+        Ok(Authed::Unauthorized) => {
+            let _ = state.store.clear();
+            Ok(Status::SignedOut)
+        }
+        Err(_) => Ok(status_of(Some(session))),
+    }
+}
+
+#[derive(Serialize)]
+pub struct SignInStarted {
+    user_code: String,
+    link: String,
+    expires_in: u64,
+}
+
+/// Start signing in: get a code from the server and open the approval page
+/// in the browser. Then call `sign_in_wait`.
+#[tauri::command]
+async fn sign_in_start(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<SignInStarted, Failure> {
+    main_window(&window)?;
+    let name: String = name.trim().chars().take(80).collect();
+    let started = state
+        .api
+        .login_start(&name, platform())
+        .await
+        .map_err(|_| failure("Couldn't reach vChat. Check your connection and try again."))?;
+    *state.pending.lock().await = Some((
+        started.device_code,
+        Duration::from_secs(started.interval.max(1)),
+        Instant::now() + Duration::from_secs(started.expires_in),
+    ));
+    let _ = open(&window, &started.verification_uri_complete);
+    Ok(SignInStarted {
+        user_code: started.user_code,
+        link: started.verification_uri_complete,
+        expires_in: started.expires_in,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum SignInResult {
+    SignedIn { user: api::User },
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+/// Wait for the sign-in to be approved on the web page.
+#[tauri::command]
+async fn sign_in_wait(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<SignInResult, Failure> {
+    main_window(&window)?;
+    loop {
+        let Some((code, interval, deadline)) = state.pending.lock().await.clone() else {
+            return Ok(SignInResult::Cancelled);
+        };
+        if Instant::now() >= deadline {
+            *state.pending.lock().await = None;
+            return Ok(SignInResult::Expired);
+        }
+        tokio::time::sleep(interval).await;
+        // Cancelled (or restarted) while asleep.
+        if state.pending.lock().await.as_ref().map(|p| &p.0) != Some(&code) {
+            return Ok(SignInResult::Cancelled);
+        }
+        // Offline for a moment: keep waiting until the deadline.
+        let Ok(poll) = state.api.login_poll(&code).await else {
+            continue;
+        };
+        match poll {
+            LoginPoll::Pending => continue,
+            LoginPoll::Denied => {
+                *state.pending.lock().await = None;
+                return Ok(SignInResult::Denied);
+            }
+            LoginPoll::Expired => {
+                *state.pending.lock().await = None;
+                return Ok(SignInResult::Expired);
+            }
+            LoginPoll::Approved {
+                token,
+                user,
+                device,
+            } => {
+                *state.pending.lock().await = None;
+                let session = Session {
+                    server: api::server_url(),
+                    token,
+                    user: user.clone(),
+                    device,
+                };
+                state
+                    .store
+                    .save(&session)
+                    .map_err(|_| failure("Signed in, but couldn't save it on this device."))?;
+                return Ok(SignInResult::SignedIn { user });
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn sign_in_cancel(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), Failure> {
+    main_window(&window)?;
+    *state.pending.lock().await = None;
+    Ok(())
+}
+
+/// Open the approval page again (the person closed the browser).
+#[tauri::command]
+fn open_link(window: WebviewWindow, url: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    // Only the server's own pages.
+    if !url.starts_with(&format!("{}/", api::server_url())) {
+        return Err(failure("Not a vChat link"));
+    }
+    open(&window, &url).map_err(|_| failure("Couldn't open the browser"))
+}
+
+/// Sign this device out: the server forgets its token, and so does this
+/// device. Works offline too (the server side then waits for the admin).
+#[tauri::command]
+async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
+    main_window(&window)?;
+    if let Some(session) = state.store.load() {
+        let _ = state.api.sign_out(&session.token).await;
+    }
+    state
+        .store
+        .clear()
+        .map_err(|_| failure("Couldn't sign out on this device"))?;
+    Ok(Status::SignedOut)
+}
+
+fn open(window: &WebviewWindow, url: &str) -> Result<(), tauri_plugin_opener::Error> {
+    use tauri_plugin_opener::OpenerExt;
+    window.opener().open_url(url, None::<&str>)
+}
+
+fn platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            app.manage(AppState {
+                api: Api::new()?,
+                store: Store::new(&dir),
+                pending: Mutex::new(None),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            refresh,
+            sign_in_start,
+            sign_in_wait,
+            sign_in_cancel,
+            open_link,
+            sign_out
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running vChat");
+}

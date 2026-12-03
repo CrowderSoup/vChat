@@ -1,0 +1,108 @@
+name: android
+
+# Builds and signs the Android app on every push to main that touches it, and
+# publishes it as a Forgejo release (v0.1.<run>), which Obtainium watches.
+# On the NUC because Google ships the Android build tools for x86 Linux only.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".forgejo/workflows/android.yml"
+  workflow_dispatch:
+
+jobs:
+  apk:
+    # The NUC only: the Android build tools are x86 Linux only, and the
+    # MacBook runner also takes `docker` jobs.
+    runs-on: docker-amd64
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      CMDLINE_TOOLS: commandlinetools-linux-11076708_latest.zip
+      CMDLINE_TOOLS_SHA256: 2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
+      NDK_VERSION: 27.2.12479018
+      BUILD_TOOLS: 35.0.0
+      # Matches app/ui's @tauri-apps/cli. The cargo-installed CLI, because the
+      # Android project records the command it was generated with and Gradle
+      # calls it back from src-tauri.
+      TAURI_CLI: 2.12.4
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the JDK
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends openjdk-17-jdk-headless unzip
+          echo "JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")" >> "$GITHUB_ENV"
+      - name: Install the Android SDK and NDK
+        run: |
+          curl -fsSLo /tmp/tools.zip "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
+          echo "$CMDLINE_TOOLS_SHA256  /tmp/tools.zip" | sha256sum -c -
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          unzip -q /tmp/tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS" >> "$GITHUB_PATH"
+      - name: Install Rust
+        run: |
+          # Keep in step with app/src-tauri/rust-toolchain.toml.
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain 1.99.1 --target aarch64-linux-android
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install the Tauri CLI
+        run: cargo install --locked "tauri-cli@$TAURI_CLI"
+      - name: Build the UI
+        working-directory: app/ui
+        run: npm ci && npm run build
+      - name: Generate the Android project
+        working-directory: app/src-tauri
+        run: |
+          cargo tauri android init --ci
+          # The launcher icon: adaptive, with a themed (monochrome) layer.
+          cargo tauri icon icons/android/icon.json -o /tmp/icons
+          cp -r /tmp/icons/android/. gen/android/app/src/main/res/
+      - name: Build
+        working-directory: app/src-tauri
+        run: |
+          cargo tauri android build --apk --target aarch64 --ci \
+            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"android\":{\"versionCode\":${{ github.run_number }}}}}"
+      - name: Sign
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -n1)
+          test -n "$apk" || { echo "no release APK built"; exit 1; }
+          test -n "$ANDROID_KEYSTORE_B64" || { echo "No ANDROID_KEYSTORE_B64 secret"; exit 1; }
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/release.jks
+          zipalign -f -p 4 "$apk" /tmp/aligned.apk
+          apksigner sign --ks /tmp/release.jks --ks-key-alias vchat \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --out "vchat-$VERSION.apk" /tmp/aligned.apk
+          rm -f /tmp/release.jks
+          apksigner verify --print-certs "vchat-$VERSION.apk" | grep -i 'SHA-256'
+      - uses: actions/upload-artifact@v3
+        with:
+          name: vchat-apk
+          path: vchat-*.apk
+      - name: Publish the release
+        env:
+          # A token that can write releases: RELEASE_TOKEN if set, else the job's own.
+          TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          body=$(printf '{"tag_name":"v%s","target_commitish":"%s","name":"vChat %s","body":"Android build %s from %s."}' \
+            "$VERSION" "$GITHUB_SHA" "$VERSION" "${{ github.run_number }}" "${GITHUB_SHA:0:12}")
+          id=$(curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+            -d "$body" "$API/releases" | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+          test -n "$id" || { echo "couldn't create the release"; exit 1; }
+          curl -fsS -X POST -H "Authorization: token $TOKEN" \
+            -F "attachment=@vchat-$VERSION.apk;type=application/vnd.android.package-archive" \
+            "$API/releases/$id/assets?name=vchat-$VERSION.apk" > /dev/null
+          echo "Published v$VERSION"

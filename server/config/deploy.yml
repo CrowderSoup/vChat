@@ -1,0 +1,71 @@
+# Kamal deploy config for vChat (vchat.crowdersoup.com).
+#
+# The database (vchat, through its PgBouncer pool), the login, the photo
+# bucket and the DNS record live in crowder-cloud's Terraform
+# (terraform/vchat.tf, docs/vchat.md). Deploys run from Forgejo on every push
+# to main that touches server/, after the tests (.forgejo/workflows/server.yml).
+# The image is built on the droplet (builder.remote): it's amd64, and the
+# laptops that deploy are arm64.
+service: vchat
+image: crowdersoup/vchat
+
+servers:
+  web:
+    hosts:
+      - 64.23.247.60
+
+proxy:
+  ssl: true
+  host: vchat.crowdersoup.com
+  app_port: 8000
+  healthcheck:
+    path: /healthz
+  # /api/events (M2) is an event stream: buffering would hold it back.
+  buffering:
+    responses: false
+
+builder:
+  arch: amd64
+  remote: ssh://deploy@64.23.247.60
+
+registry:
+  server: git.crowdersoup.com
+  username: crowdersoup
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+ssh:
+  user: deploy
+  keys:
+    - ~/.ssh/crowder-cloud
+
+env:
+  clear:
+    ALLOWED_HOSTS: vchat.crowdersoup.com,localhost,127.0.0.1
+    CSRF_TRUSTED_ORIGINS: https://vchat.crowdersoup.com
+    PUBLIC_URL: https://vchat.crowdersoup.com
+    REQUIRE_SECRET_KEY: "true"
+    # Through DigitalOcean's PgBouncer pool (crowder-cloud's
+    # docs/database-users.md). Remove it to connect directly.
+    DATABASE_PORT: "25061"
+    POCKET_ID_URL: https://id.crowdersoup.com
+    # Encrypted photo blobs (M4). Objects under blobs/ expire after 30 days.
+    BLOB_BUCKET: crowdersoup-vchat
+    BLOB_ENDPOINT: https://sfo3.digitaloceanspaces.com
+    # GlitchTip (errors, traces, logs) and Pyroscope (profiles), see
+    # observability/. Each is off while its secret below is empty.
+    SENTRY_ENVIRONMENT: production
+    SENTRY_RELEASE: vchat@<%= `git rev-parse --short=12 HEAD`.strip %>
+    PYROSCOPE_SERVER: https://errors.crowder.cloud/pyroscope
+  secret:
+    - SECRET_KEY
+    - DATABASE_URL
+    - POCKET_ID_CLIENT_ID
+    - POCKET_ID_CLIENT_SECRET
+    # terraform output -raw vchat_spaces_access_key / vchat_spaces_secret_key
+    - BLOB_ACCESS_KEY_ID
+    - BLOB_SECRET_ACCESS_KEY
+    # GlitchTip DSN for a "vchat" project (errors.crowder.cloud). Optional.
+    - SENTRY_DSN
+    # Basic auth for Pyroscope's ingest. Optional.
+    - PYROSCOPE_PASSWORD

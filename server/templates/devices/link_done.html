@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Done · vChat{% endblock %}
+{% block card %}
+  {% if login.status == "approved" or login.status == "consumed" %}
+    <p class="notice ok">{{ login.name }} is signed in.</p>
+    <h1>Go back to vChat</h1>
+    <p class="muted">Switch back to the app on your phone. It finishes on its own.</p>
+  {% else %}
+    <p class="notice error">You didn't approve {{ login.name }}.</p>
+    <p class="muted">It won't be signed in. If that was you, start again on the phone.</p>
+  {% endif %}
+{% endblock %}
