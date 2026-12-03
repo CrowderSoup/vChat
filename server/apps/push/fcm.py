@@ -99,12 +99,9 @@ def wake_later(device_id, seconds: float, before=None):
     `before` runs first, in the same thread (e.g. to queue a notice)."""
 
     def run():
-        from django.db import close_old_connections
-
         from apps.devices.models import Device
 
         try:
-            close_old_connections()
             device = Device.objects.filter(pk=device_id, revoked_at__isnull=True).first()
             if device is None:
                 return
@@ -113,13 +110,22 @@ def wake_later(device_id, seconds: float, before=None):
             wake(device)
         except Exception:
             log.exception("delayed wake failed")
+
+    def in_thread():
+        # Its own database connection: open fresh, closed when done. (Inline,
+        # the caller's connection is left alone.)
+        from django.db import close_old_connections
+
+        close_old_connections()
+        try:
+            run()
         finally:
             close_old_connections()
 
     if seconds <= 0:
         run()
         return
-    timer = threading.Timer(seconds, run)
+    timer = threading.Timer(seconds, in_thread)
     timer.daemon = True
     timer.start()
 
