@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.webkit.WebView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -31,6 +33,29 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         // Before Rust opens the vChat core, which signs with this key.
         PushBridge.ensureKeys()
         remember(activity.intent)
+        watchKeyboard(webView)
+    }
+
+    // The app draws edge to edge, so the WebView isn't resized for the
+    // keyboard and bottom sheets end up under it. Tell the page how tall the
+    // keyboard is (--kb-native, CSS px); +layout.svelte turns it into --kb.
+    private var lastKeyboard = -1f
+
+    private fun watchKeyboard(webView: WebView) {
+        val root = activity.window.decorView
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val insets = ViewCompat.getRootWindowInsets(root) ?: return@addOnGlobalLayoutListener
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val px = ime / root.resources.displayMetrics.density
+            if (px != lastKeyboard) {
+                lastKeyboard = px
+                webView.evaluateJavascript(
+                    "document.documentElement.style.setProperty('--kb-native','${px}px');" +
+                        "window.dispatchEvent(new Event('vchat-keyboard'))",
+                    null,
+                )
+            }
+        }
     }
 
     // A notification tapped while the app was running.

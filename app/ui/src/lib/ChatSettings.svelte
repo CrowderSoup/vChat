@@ -165,7 +165,7 @@
     place-items: center;
   }
   .body {
-    padding: 0 14px 40px;
+    padding: 0 14px calc(40px + var(--kb, 0px));
     display: grid;
     gap: 12px;
   }

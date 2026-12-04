@@ -59,7 +59,7 @@
   .bar {
     position: fixed;
     left: 50%;
-    bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), 108px);
+    bottom: calc(max(calc(96px + env(safe-area-inset-bottom, 0px)), 108px) + var(--kb, 0px));
     transform: translateX(-50%);
     z-index: 45;
     display: flex;

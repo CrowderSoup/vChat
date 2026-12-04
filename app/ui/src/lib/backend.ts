@@ -145,30 +145,59 @@ function toBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-async function encode(source: ImageBitmap, maxEdge: number, quality: number) {
-  const scale = Math.min(1, maxEdge / Math.max(source.width, source.height));
+type Drawable = { source: CanvasImageSource; width: number; height: number; close?: () => void };
+
+async function encode(image: Drawable, maxEdge: number, quality: number) {
+  const scale = Math.min(1, maxEdge / Math.max(image.width, image.height));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(source.width * scale));
-  canvas.height = Math.max(1, Math.round(source.height * scale));
-  canvas.getContext('2d')!.drawImage(source, 0, 0, canvas.width, canvas.height);
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  canvas.getContext('2d')!.drawImage(image.source, 0, 0, canvas.width, canvas.height);
   const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', quality));
-  if (!blob) throw new Error("Couldn't read that photo");
+  if (!blob) throw new Error("Couldn't re-encode the photo");
   return { data: toBase64(await blob.arrayBuffer()), width: canvas.width, height: canvas.height };
+}
+
+/** Decode a picked file, upright. Android WebViews differ in what they
+ * accept, so try the ways in turn: an <img> (applies EXIF orientation by
+ * itself), then createImageBitmap. */
+async function decode(file: File): Promise<Drawable> {
+  const errors: string[] = [];
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight, close: () => URL.revokeObjectURL(url) };
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    errors.push(`img: ${(e as Error)?.message ?? e}`);
+  }
+  for (const options of [{ imageOrientation: 'from-image' } as ImageBitmapOptions, undefined]) {
+    try {
+      const bitmap = await createImageBitmap(file, options);
+      return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() };
+    } catch (e) {
+      errors.push(`bitmap: ${(e as Error)?.message ?? e}`);
+    }
+  }
+  throw new Error(
+    `Couldn't open that photo (${file.type || 'unknown type'}, ${Math.round(file.size / 1024)} KB): ${errors.join('; ')}`,
+  );
 }
 
 /** A picked photo, ready to send: at most 2048 px, re-encoded as JPEG (which
  * drops EXIF, location included), plus a tiny preview. */
 export async function preparePhoto(file: File) {
-  let bitmap: ImageBitmap;
+  if (!file.size) throw new Error('That photo came through empty. Try picking it again.');
+  const image = await decode(file);
   try {
-    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  } catch {
-    throw new Error("That photo's format isn't supported yet. Try a JPEG or PNG.");
+    const full = await encode(image, 2048, 0.85);
+    const preview = await encode(image, 24, 0.5);
+    return { jpeg: full.data, width: full.width, height: full.height, preview: preview.data };
+  } finally {
+    image.close?.();
   }
-  const full = await encode(bitmap, 2048, 0.85);
-  const preview = await encode(bitmap, 24, 0.5);
-  bitmap.close();
-  return { jpeg: full.data, width: full.width, height: full.height, preview: preview.data };
 }
 
 /** "4:52 PM" today, "Mon" this week, "Nov 30" before that. */

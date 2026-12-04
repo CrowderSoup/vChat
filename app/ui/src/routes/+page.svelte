@@ -350,9 +350,10 @@
     padding-top: max(env(safe-area-inset-top, 0px), 28px);
   }
   .convo-screen {
-    /* 100vh first: Android 12's WebView (Chrome 95) has no dvh. */
-    height: 100vh;
-    height: 100dvh;
+    /* 100vh first: Android 12's WebView (Chrome 95) has no dvh. Minus the
+       keyboard (--kb, +layout.svelte), so the composer sits above it. */
+    height: calc(100vh - var(--kb, 0px));
+    height: calc(100dvh - var(--kb, 0px));
     min-height: 0;
   }
   .signin .hero {
