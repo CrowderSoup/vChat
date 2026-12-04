@@ -313,6 +313,9 @@
   }
   .convo {
     flex: 1;
+    /* Without this a flex child grows to fit its messages instead of
+       scrolling, and pushes the composer off the screen. */
+    min-height: 0;
     overflow-y: auto;
     padding: 8px 12px 12px;
     display: flex;
