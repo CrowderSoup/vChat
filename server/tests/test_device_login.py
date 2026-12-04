@@ -95,3 +95,13 @@ def test_user_codes_are_unambiguous(client):
     code = start(client).json()["user_code"]
     assert len(code) == 9 and code[4] == "-"
     assert not set(code) & set("AEIOU01")
+
+
+def test_approve_from_the_server(client, capsys):
+    from django.core.management import call_command
+
+    started = start(client).json()
+    call_command("approve_device_login", started["user_code"].replace("-", "").lower(), "vchat-test-1", "--create-user")
+    assert "approved Pixel 8 as @vchat-test-1" in capsys.readouterr().out
+    done = poll(client, started["device_code"]).json()
+    assert done["status"] == "approved" and done["user"]["handle"] == "vchat-test-1"
