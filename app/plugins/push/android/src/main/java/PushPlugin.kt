@@ -43,9 +43,13 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun watchKeyboard(webView: WebView) {
         val root = activity.window.decorView
-        root.viewTreeObserver.addOnGlobalLayoutListener {
-            val insets = ViewCompat.getRootWindowInsets(root) ?: return@addOnGlobalLayoutListener
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        // Insets lag a layout pass behind (seen on Android 12: the keyboard's
+        // height arrived one change late), so read them after layout
+        // settles: on the next frame, and once more a moment later.
+        val read = Runnable {
+            val insets = ViewCompat.getRootWindowInsets(root) ?: return@Runnable
+            val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val ime = if (visible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
             val px = ime / root.resources.displayMetrics.density
             if (px != lastKeyboard) {
                 lastKeyboard = px
@@ -55,6 +59,10 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
                     null,
                 )
             }
+        }
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            root.post(read)
+            root.postDelayed(read, 250)
         }
     }
 
