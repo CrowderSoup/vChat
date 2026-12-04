@@ -14,6 +14,7 @@ class VchatMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         if (message.data["t"] != "wake") return
         val waiting = try {
+            PushBridge.ensureKeys()
             PushBridge.onWake(applicationInfo.dataDir)
         } catch (e: Throwable) {
             Log.e(TAG, "wake failed", e)

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
+import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -17,6 +18,12 @@ import com.google.firebase.messaging.FirebaseMessaging
 /** What the app's Rust asks of Android: the FCM token and the permission. */
 @TauriPlugin
 class PushPlugin(private val activity: Activity) : Plugin(activity) {
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        // Before Rust opens the vChat core, which signs with this key.
+        PushBridge.ensureKeys()
+    }
 
     @Command
     fun token(invoke: Invoke) {

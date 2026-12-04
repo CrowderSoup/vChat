@@ -9,6 +9,10 @@
 //!     sync                       fetch and process what's waiting; prints events
 //!     chats                      list chats
 //!     messages <chat>            a chat's messages
+//!     queue <chat> <text>        put a message in the outbox (works offline)
+//!     flush                      send the outbox; prints messages whose state changed
+//!     summaries                  the chat list: newest message and unread count
+//!     read <chat>                mark a chat read
 //!     update <chat>              commit fresh keys for this device
 //!     epoch <chat>               this device's MLS epoch for the chat
 //!
@@ -102,6 +106,17 @@ fn main() -> ExitCode {
                 }
             }
             ("chats", []) => print(client.chats()?),
+            ("queue", [chat, text]) => {
+                let chat = chat_id(&mut client, chat)?;
+                print(client.queue_text(&chat, text)?)
+            }
+            ("flush", []) => {
+                for message in client.flush_outbox()? {
+                    print(message);
+                }
+            }
+            ("summaries", []) => print(client.chat_summaries()?),
+            ("read", [chat]) => client.mark_read(chat)?,
             ("messages", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;
                 print(client.messages(&chat)?)

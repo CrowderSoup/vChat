@@ -21,8 +21,12 @@ anyhow = "=1.0.95"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.137"
 tokio = { version = "=1.43.0", features = ["sync", "rt", "time", "macros", "fs"] }
+log = "0.4"
 reqwest = { version = "=0.11.27", default-features = false, features = ["rustls-tls", "json"] }
 tauri-plugin-vchat-push = { path = "../plugins/push" }
+# The client core: MLS, the server's API, local storage (core/crates/vchat-core).
+vchat-core = { path = "../../core/crates/vchat-core" }
+openmls_traits = "=0.6.0"
 
 # The push service calls into Rust with no window open (src/android_push.rs).
 [target.'cfg(target_os = "android")'.dependencies]

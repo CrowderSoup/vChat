@@ -1,14 +1,20 @@
-//! vChat's app shell. M0: sign this device in and out.
+//! vChat's app shell: sign in and out, chats, messages, notifications.
 //!
 //! The window never sees the device token or talks to the network: it calls
-//! the commands below, and Rust does the rest.
+//! the commands below, and Rust does the rest. Chats and messages come from
+//! the device's vChat core (core.rs), shared with the push service.
 
 mod api;
+#[cfg(target_os = "android")]
+mod android_keys;
 #[cfg(target_os = "android")]
 mod android_push;
 // Only the Android push service calls into it, so desktop builds don't use it.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod background;
+mod core;
+mod keys;
+mod live;
 mod session;
 
 use api::{Api, Authed, LoginPoll};
@@ -16,12 +22,15 @@ use serde::Serialize;
 use session::{Session, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use vchat_core::{Chat, ChatSummary, Message};
 use tauri_plugin_vchat_push::PushExt;
 use tokio::sync::Mutex;
 
 struct AppState {
     api: Api,
+    data_dir: PathBuf,
     store: Store,
     /// The sign-in in progress, if any: (device_code, poll interval, deadline).
     pending: Mutex<Option<(String, Duration, Instant)>>,
@@ -195,6 +204,8 @@ async fn sign_in_wait(
                     .save(&session)
                     .map_err(|_| failure("Signed in, but couldn't save it on this device."))?;
                 register_push(window.app_handle().clone());
+                // Make this device's key and register it, in the background.
+                sync_and_emit(window.app_handle(), state.data_dir.clone());
                 return Ok(SignInResult::SignedIn { user });
             }
         }
@@ -224,9 +235,12 @@ fn open_link(window: WebviewWindow, url: String) -> Result<(), Failure> {
 #[tauri::command]
 async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
     main_window(&window)?;
+    live::set(window.app_handle(), state.data_dir.clone(), false);
     if let Some(session) = state.store.load() {
         let _ = state.api.sign_out(&session.token).await;
     }
+    let dir = state.data_dir.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || core::forget(&dir)).await;
     state
         .store
         .clear()
@@ -313,6 +327,109 @@ async fn push_test(
     }
 }
 
+// --- chats (M3) ------------------------------------------------------------
+
+/// Run a core call off the async threads (it blocks on the network and disk).
+async fn blocking<T: Send + 'static>(
+    dir: PathBuf,
+    f: impl FnOnce(&mut vchat_core::Client<keys::AppSigner>) -> Result<T, vchat_core::Error> + Send + 'static,
+) -> Result<T, Failure> {
+    tauri::async_runtime::spawn_blocking(move || core::with(&dir, f))
+        .await
+        .map_err(|_| failure("Something went wrong"))?
+        .map_err(failure)
+}
+
+/// Sync in the background and tell the window something may have changed.
+pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = blocking(dir, |client| client.sync()).await;
+        match result {
+            Ok(events) => {
+                let _ = app.emit("vchat-changed", events);
+            }
+            Err(e) => {
+                let _ = app.emit("vchat-sync-failed", e.message);
+            }
+        }
+    });
+}
+
+/// Flush the outbox in the background, then tell the window.
+fn flush_and_emit(app: &AppHandle, dir: PathBuf) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if blocking(dir, |client| client.flush_outbox()).await.is_ok() {
+            let _ = app.emit("vchat-changed", ());
+        }
+    });
+}
+
+#[tauri::command]
+async fn chats(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<ChatSummary>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), |client| client.chat_summaries()).await
+}
+
+/// A chat's messages; opening it marks it read.
+#[tauri::command]
+async fn messages(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<Vec<Message>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| {
+        client.mark_read(&chat)?;
+        client.messages(&chat)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn start_dm(window: WebviewWindow, state: State<'_, AppState>, handle: String) -> Result<Chat, Failure> {
+    main_window(&window)?;
+    let handle = handle.trim().trim_start_matches('@').to_string();
+    if handle.is_empty() {
+        return Err(failure("Type their handle"));
+    }
+    blocking(state.data_dir.clone(), move |client| client.start_dm(&handle)).await
+}
+
+/// Queue a message (shown at once as pending) and send it in the background.
+#[tauri::command]
+async fn send(window: WebviewWindow, state: State<'_, AppState>, chat: String, text: String) -> Result<Message, Failure> {
+    main_window(&window)?;
+    let text = text.trim().to_string();
+    if text.is_empty() || text.len() > 20_000 {
+        return Err(failure("Messages can be up to 20,000 characters"));
+    }
+    let message = blocking(state.data_dir.clone(), move |client| client.queue_text(&chat, &text)).await?;
+    flush_and_emit(window.app_handle(), state.data_dir.clone());
+    Ok(message)
+}
+
+#[tauri::command]
+async fn retry(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.retry(&message)).await?;
+    let _ = window.app_handle().emit("vchat-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_now(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), Failure> {
+    main_window(&window)?;
+    sync_and_emit(window.app_handle(), state.data_dir.clone());
+    Ok(())
+}
+
+/// The app came to the front (true) or went to the background (false).
+#[tauri::command]
+fn set_live(window: WebviewWindow, state: State<'_, AppState>, on: bool) -> Result<(), Failure> {
+    main_window(&window)?;
+    let on = on && state.store.load().is_some();
+    live::set(window.app_handle(), state.data_dir.clone(), on);
+    Ok(())
+}
+
 fn open(window: &WebviewWindow, url: &str) -> Result<(), tauri_plugin_opener::Error> {
     use tauri_plugin_opener::OpenerExt;
     window.opener().open_url(url, None::<&str>)
@@ -340,6 +457,7 @@ pub fn run() {
             let signed_in = Store::new(&dir).load().is_some();
             app.manage(AppState {
                 api: Api::new()?,
+                data_dir: dir.clone(),
                 store: Store::new(&dir),
                 pending: Mutex::new(None),
                 push_registered: AtomicBool::new(false),
@@ -360,7 +478,14 @@ pub fn run() {
             sign_out,
             push_status,
             push_enable,
-            push_test
+            push_test,
+            chats,
+            messages,
+            start_dm,
+            send,
+            retry,
+            sync_now,
+            set_live
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

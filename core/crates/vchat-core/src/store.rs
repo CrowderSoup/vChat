@@ -71,27 +71,39 @@ impl Store {
             .run_migrations()
             .map_err(|e| Error::Storage(e.to_string()))?;
         let db = open(path)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS vchat_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS vchat_chats (
-                 group_id BLOB PRIMARY KEY,
-                 kind TEXT NOT NULL,
-                 peer_handle TEXT,
-                 title TEXT,
-                 created_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS vchat_messages (
-                 id TEXT PRIMARY KEY,
-                 group_id BLOB NOT NULL REFERENCES vchat_chats(group_id),
-                 sender_handle TEXT NOT NULL,
-                 body TEXT NOT NULL,
-                 kind TEXT NOT NULL,
-                 sent_at INTEGER NOT NULL,
-                 received_at INTEGER NOT NULL,
-                 outgoing INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS vchat_messages_by_chat ON vchat_messages(group_id, received_at);",
-        )?;
+        // vChat's own tables, versioned with user_version.
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS vchat_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                 CREATE TABLE IF NOT EXISTS vchat_chats (
+                     group_id BLOB PRIMARY KEY,
+                     kind TEXT NOT NULL,
+                     peer_handle TEXT,
+                     title TEXT,
+                     created_at INTEGER NOT NULL
+                 );
+                 DROP TABLE IF EXISTS vchat_messages;
+                 CREATE TABLE vchat_messages (
+                     id TEXT PRIMARY KEY,
+                     group_id BLOB NOT NULL REFERENCES vchat_chats(group_id),
+                     sender_handle TEXT NOT NULL,
+                     body TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     received_at INTEGER NOT NULL,
+                     outgoing INTEGER NOT NULL,
+                     -- outgoing: pending (in the outbox), sent, failed
+                     state TEXT NOT NULL DEFAULT 'sent',
+                     read INTEGER NOT NULL DEFAULT 1,
+                     -- outgoing while pending: the AppMessage JSON, so a retry resends the same message
+                     payload BLOB
+                 );
+                 CREATE INDEX IF NOT EXISTS vchat_messages_by_chat ON vchat_messages(group_id, received_at);
+                 CREATE INDEX IF NOT EXISTS vchat_messages_outbox ON vchat_messages(state) WHERE state = 'pending';
+                 PRAGMA user_version = 1;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

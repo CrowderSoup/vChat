@@ -14,6 +14,21 @@ object PushBridge {
     @JvmStatic
     external fun onWake(dataDir: String): String
 
+    /** Give Rust the Keystore signing key (DeviceKeys). Idempotent. */
+    @JvmStatic
+    external fun registerKeys(keys: DeviceKeys)
+
+    @Volatile private var registered = false
+
+    /** Register DeviceKeys once per process. */
+    @JvmStatic
+    fun ensureKeys() {
+        if (!registered) {
+            registerKeys(DeviceKeys())
+            registered = true
+        }
+    }
+
     /** Tell the server about a new FCM token (if signed in). */
     @JvmStatic
     external fun onNewToken(dataDir: String, token: String)

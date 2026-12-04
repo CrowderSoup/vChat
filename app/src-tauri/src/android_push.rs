@@ -2,7 +2,7 @@
 //! (app/plugins/push). The messaging service calls these with no window
 //! open; a panic must never cross into Java, so each is caught.
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -35,4 +35,14 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onNewToken<'lo
     let dir = PathBuf::from(string(&mut env, &data_dir));
     let token = string(&mut env, &token);
     let _ = catch_unwind(AssertUnwindSafe(|| crate::background::on_new_token(&dir, &token)));
+}
+
+/// Kotlin's `DeviceKeys` (the Keystore signing key), for Rust to sign with.
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_registerKeys<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    keys: JObject<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::android_keys::register(&mut env, &keys)));
 }

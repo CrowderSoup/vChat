@@ -2,7 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <application>
+    <!-- Chats, keys and the device token stay on this phone: no cloud backup
+         and no device-to-device transfer (a new phone starts empty, plan
+         decision 2; the signing key can't move anyway). -->
+    <application
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/vchat_data_extraction_rules">
         <!-- FCM wake-ups, delivered even when vChat isn't running. -->
         <service
             android:name="com.crowdersoup.vchat.push.VchatMessagingService"

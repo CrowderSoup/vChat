@@ -46,6 +46,16 @@ pub struct Message {
     pub kind: String,
     pub sent_at: i64,
     pub outgoing: bool,
+    /// Outgoing: "pending" (in the outbox), "sent", or "failed". Incoming: "sent".
+    pub state: String,
+}
+
+/// A chat for the chat list: its newest message and how many are unread.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChatSummary {
+    pub chat: Chat,
+    pub last: Option<Message>,
+    pub unread: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -67,21 +77,33 @@ pub struct Client<S: DeviceSigner> {
 }
 
 impl<S: DeviceSigner> Client<S> {
-    /// Open the device's database and sign in to the server with its token.
-    /// Registers the device's key and key packages the first time.
+    /// Open the device's database. The first time (or after the device
+    /// changed), this needs the server: it learns who the token belongs to,
+    /// and registers the device's key and key packages. After that it works
+    /// offline; [`Self::sync`] finishes anything registration left undone.
     pub fn open(db: &Path, server: &str, token: &str, signer: S) -> Result<Self> {
         let store = Store::open(db)?;
         let api = Api::new(server, token)?;
-        let me = api.me()?;
+        let (handle, device_id) = match (store.meta_string("handle")?, store.meta_string("device_id")?) {
+            (Some(h), Some(d)) => (h, d),
+            _ => {
+                let me = api.me()?;
+                store.set_meta("handle", me.user.handle.as_bytes())?;
+                store.set_meta("device_id", me.device.id.as_bytes())?;
+                (me.user.handle, me.device.id)
+            }
+        };
         let mut client = Self {
             store,
             api,
             signer,
-            handle: me.user.handle,
-            device_id: me.device.id,
+            handle,
+            device_id,
         };
-        client.register()?;
-        Ok(client)
+        match client.register() {
+            Ok(()) | Err(Error::Network(_)) => Ok(client),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn handle(&self) -> &str {
@@ -209,7 +231,7 @@ impl<S: DeviceSigner> Client<S> {
             return Err(e);
         }
         group.merge_pending_commit(&self.store.provider).map_err(mls)?;
-        self.save_chat(&group_id, "dm", Some(&user.handle))
+        self.save_chat(&group_id, "dm", Some(&user.handle), Some(&user.display_name))
     }
 
     /// A key package from the server must be for the device the server says,
@@ -234,16 +256,16 @@ impl<S: DeviceSigner> Client<S> {
         Ok(key_package)
     }
 
-    fn save_chat(&self, group_id: &[u8], kind: &str, peer: Option<&str>) -> Result<Chat> {
+    fn save_chat(&self, group_id: &[u8], kind: &str, peer: Option<&str>, title: Option<&str>) -> Result<Chat> {
         self.store.db.execute(
-            "INSERT OR IGNORE INTO vchat_chats (group_id, kind, peer_handle, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![group_id, kind, peer, now_ms()],
+            "INSERT OR IGNORE INTO vchat_chats (group_id, kind, peer_handle, title, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![group_id, kind, peer, title, now_ms()],
         )?;
         Ok(Chat {
             id: b64(group_id),
             kind: kind.into(),
             peer_handle: peer.map(Into::into),
-            title: None,
+            title: title.map(Into::into),
         })
     }
 
@@ -266,58 +288,157 @@ impl<S: DeviceSigner> Client<S> {
     pub fn messages(&self, chat: &str) -> Result<Vec<Message>> {
         let group_id = unb64(chat)?;
         let mut statement = self.store.db.prepare(
-            "SELECT id, sender_handle, body, kind, sent_at, outgoing FROM vchat_messages
+            "SELECT id, sender_handle, body, kind, sent_at, outgoing, state FROM vchat_messages
              WHERE group_id = ?1 ORDER BY received_at, rowid",
         )?;
-        let rows = statement.query_map([&group_id], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                chat: chat.to_string(),
-                sender_handle: r.get(1)?,
-                body: r.get(2)?,
-                kind: r.get(3)?,
-                sent_at: r.get(4)?,
-                outgoing: r.get::<_, i64>(5)? != 0,
-            })
-        })?;
+        let rows = statement.query_map([&group_id], |r| row_message(r, chat))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The chat list: newest activity first.
+    pub fn chat_summaries(&self) -> Result<Vec<ChatSummary>> {
+        let mut summaries = Vec::new();
+        for chat in self.chats()? {
+            let group_id = unb64(&chat.id)?;
+            let last = self
+                .store
+                .db
+                .query_row(
+                    "SELECT id, sender_handle, body, kind, sent_at, outgoing, state FROM vchat_messages
+                     WHERE group_id = ?1 ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    [&group_id],
+                    |r| row_message(r, &chat.id),
+                )
+                .optional()?;
+            let unread: u32 = self.store.db.query_row(
+                "SELECT count(*) FROM vchat_messages WHERE group_id = ?1 AND read = 0",
+                [&group_id],
+                |r| r.get(0),
+            )?;
+            summaries.push(ChatSummary { chat, last, unread });
+        }
+        summaries.sort_by_key(|s| std::cmp::Reverse(s.last.as_ref().map(|m| m.sent_at).unwrap_or(0)));
+        Ok(summaries)
+    }
+
+    pub fn mark_read(&self, chat: &str) -> Result<()> {
+        self.store
+            .db
+            .execute("UPDATE vchat_messages SET read = 1 WHERE group_id = ?1 AND read = 0", [unb64(chat)?])?;
+        Ok(())
     }
 
     /// Store a message; false if it was already there (delivered twice).
     fn save_message(&self, group_id: &[u8], sender: &str, message: &AppMessage, outgoing: bool) -> Result<bool> {
         let inserted = self.store.db.execute(
-            "INSERT OR IGNORE INTO vchat_messages (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![message.id, group_id, sender, message.body, message.kind, message.client_ts, now_ms(), outgoing as i64],
+            "INSERT OR IGNORE INTO vchat_messages (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sent', ?9)",
+            params![message.id, group_id, sender, message.body, message.kind, message.client_ts, now_ms(), outgoing as i64, outgoing as i64],
         )?;
         Ok(inserted == 1)
     }
 
     // --- sending --------------------------------------------------------------
 
-    /// Send a text message to a chat.
-    pub fn send_text(&mut self, chat: &str, text: &str) -> Result<Message> {
+    /// Put a text message in the outbox; it's shown at once as "pending".
+    /// [`Self::flush_outbox`] sends it.
+    pub fn queue_text(&mut self, chat: &str, text: &str) -> Result<Message> {
         let group_id = unb64(chat)?;
+        self.load(&group_id)?; // a chat we're in
         let message = AppMessage::text(text);
-        let plaintext = serde_json::to_vec(&message).map_err(|e| Error::Mls(e.to_string()))?;
+        let payload = serde_json::to_vec(&message).map_err(|e| Error::Mls(e.to_string()))?;
+        self.store.db.execute(
+            "INSERT INTO vchat_messages (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'pending', 1, ?8)",
+            params![message.id, group_id, self.handle, message.body, message.kind, message.client_ts, now_ms(), payload],
+        )?;
+        let mut queued = self.message_from(chat, &self.handle.clone(), &message, true);
+        queued.state = "pending".into();
+        Ok(queued)
+    }
+
+    /// Send everything in the outbox, oldest first. Stops at the first
+    /// network error (the rest stay pending for next time); a message the
+    /// server or MLS refuses is marked failed and the rest go on. Returns
+    /// the messages whose state changed.
+    pub fn flush_outbox(&mut self) -> Result<Vec<Message>> {
+        let pending: Vec<(String, Vec<u8>, Vec<u8>)> = {
+            let mut statement = self.store.db.prepare(
+                "SELECT id, group_id, payload FROM vchat_messages WHERE state = 'pending' ORDER BY received_at, rowid",
+            )?;
+            let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut changed = Vec::new();
+        for (id, group_id, payload) in pending {
+            let state = match self.send_payload(&group_id, &payload) {
+                Ok(()) => "sent",
+                Err(Error::Network(_)) | Err(Error::Unauthorized) => break,
+                Err(_) => "failed",
+            };
+            self.store.db.execute(
+                "UPDATE vchat_messages SET state = ?1, payload = CASE WHEN ?1 = 'sent' THEN NULL ELSE payload END WHERE id = ?2",
+                params![state, id],
+            )?;
+            if let Some(message) = self.message(&id)? {
+                changed.push(message);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Try a failed message again.
+    pub fn retry(&mut self, message_id: &str) -> Result<Vec<Message>> {
+        self.store.db.execute(
+            "UPDATE vchat_messages SET state = 'pending' WHERE id = ?1 AND state = 'failed' AND payload IS NOT NULL",
+            [message_id],
+        )?;
+        self.flush_outbox()
+    }
+
+    fn message(&self, id: &str) -> Result<Option<Message>> {
+        Ok(self
+            .store
+            .db
+            .query_row(
+                "SELECT id, sender_handle, body, kind, sent_at, outgoing, state, group_id FROM vchat_messages WHERE id = ?1",
+                [id],
+                |r| {
+                    let chat = b64(&r.get::<_, Vec<u8>>(7)?);
+                    row_message(r, &chat)
+                },
+            )
+            .optional()?)
+    }
+
+    fn send_payload(&mut self, group_id: &[u8], plaintext: &[u8]) -> Result<()> {
         for attempt in 0..ATTEMPTS {
-            let mut group = self.load(&group_id)?;
+            let mut group = self.load(group_id)?;
             let out = group
-                .create_message(&self.store.provider, &self.signer, &plaintext)
+                .create_message(&self.store.provider, &self.signer, plaintext)
                 .map_err(mls)?;
             let data = out.tls_serialize_detached().map_err(mls)?;
-            match self.api.send(&group_id, group.epoch().as_u64(), &data) {
-                Ok(()) => {
-                    self.save_message(&group_id, &self.handle.clone(), &message, true)?;
-                    return Ok(self.message_from(chat, &self.handle.clone(), &message, true));
-                }
+            match self.api.send(group_id, group.epoch().as_u64(), &data) {
+                Ok(()) => return Ok(()),
                 Err(Error::Conflict) if attempt + 1 < ATTEMPTS => {
-                    self.sync()?;
+                    self.sync_inner()?;
                 }
                 Err(e) => return Err(e),
             }
         }
         Err(Error::Conflict)
+    }
+
+    /// Send a text message now (queue it and flush the outbox).
+    pub fn send_text(&mut self, chat: &str, text: &str) -> Result<Message> {
+        let queued = self.queue_text(chat, text)?;
+        self.flush_outbox()?;
+        let message = self.message(&queued.id)?.ok_or(Error::NoSuchChat)?;
+        match message.state.as_str() {
+            "sent" => Ok(message),
+            "pending" => Err(Error::Network("queued; will send when back online".into())),
+            _ => Err(Error::Mls("the message couldn't be sent".into())),
+        }
     }
 
     /// A commit that only refreshes this device's keys (post-compromise
@@ -344,7 +465,7 @@ impl<S: DeviceSigner> Client<S> {
                 }
                 Err(Error::Conflict) if attempt + 1 < ATTEMPTS => {
                     group.clear_pending_commit(self.store.provider.storage()).map_err(mls)?;
-                    self.sync()?;
+                    self.sync_inner()?;
                 }
                 Err(e) => {
                     let _ = group.clear_pending_commit(self.store.provider.storage());
@@ -364,14 +485,22 @@ impl<S: DeviceSigner> Client<S> {
             kind: message.kind.clone(),
             sent_at: message.client_ts,
             outgoing,
+            state: "sent".into(),
         }
     }
 
     // --- receiving ------------------------------------------------------------
 
-    /// Fetch and process everything waiting for this device, in order, then
-    /// tell the server it can drop them.
+    /// Fetch and process everything waiting for this device, in order (and
+    /// tell the server it can drop them), then send anything in the outbox.
     pub fn sync(&mut self) -> Result<Vec<Event>> {
+        self.register()?;
+        let events = self.sync_inner()?;
+        let _ = self.flush_outbox();
+        Ok(events)
+    }
+
+    fn sync_inner(&mut self) -> Result<Vec<Event>> {
         let mut events = Vec::new();
         let mut cursor: i64 = self
             .store
@@ -431,7 +560,9 @@ impl<S: DeviceSigner> Client<S> {
             return Err(Error::BadKey("the welcome's sender isn't in the group".into()));
         }
         let group_id = group.group_id().as_slice().to_vec();
-        let chat = self.save_chat(&group_id, "dm", Some(&envelope.sender_handle))?;
+        // Their display name, for the chat list (best effort).
+        let title = self.api.user(&envelope.sender_handle).ok().map(|u| u.display_name);
+        let chat = self.save_chat(&group_id, "dm", Some(&envelope.sender_handle), title.as_deref())?;
         Ok(Some(Event::ChatStarted { chat }))
     }
 
@@ -482,6 +613,19 @@ impl<S: DeviceSigner> Client<S> {
             .optional()?
             .is_some())
     }
+}
+
+fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        chat: chat.to_string(),
+        sender_handle: r.get(1)?,
+        body: r.get(2)?,
+        kind: r.get(3)?,
+        sent_at: r.get(4)?,
+        outgoing: r.get::<_, i64>(5)? != 0,
+        state: r.get(6)?,
+    })
 }
 
 fn identity_of(credential: &Credential) -> Option<String> {

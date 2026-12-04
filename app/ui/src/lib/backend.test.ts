@@ -20,3 +20,21 @@ describe('deviceName', () => {
     expect(deviceName('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15')).toBe('Mac');
   });
 });
+
+import { chatName, when } from './backend';
+
+describe('chatName', () => {
+  it('prefers the display name, then the handle', () => {
+    expect(chatName({ id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery' })).toBe('Avery');
+    expect(chatName({ id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: null })).toBe('@AveryQuinn');
+  });
+});
+
+describe('when', () => {
+  const now = new Date(2026, 11, 4, 15, 0);
+  it('shows a time today and a weekday this week', () => {
+    expect(when(new Date(2026, 11, 4, 9, 5).getTime(), now)).toMatch(/9:05/);
+    expect(when(new Date(2026, 11, 2, 9, 5).getTime(), now)).toMatch(/Wed/);
+    expect(when(new Date(2026, 10, 20, 9, 5).getTime(), now)).toMatch(/Nov/);
+  });
+});

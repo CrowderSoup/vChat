@@ -19,7 +19,7 @@ pub mod error;
 pub mod signer;
 pub mod store;
 
-pub use client::{Chat, Client, Event, Message};
+pub use client::{Chat, ChatSummary, Client, Event, Message};
 pub use error::{Error, Result};
 pub use signer::{DeviceSigner, SoftwareP256};
 

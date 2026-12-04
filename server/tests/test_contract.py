@@ -114,3 +114,32 @@ def test_sending_into_a_moved_on_group_syncs_and_retries(pair):
 def test_unknown_person(pair):
     a, _ = pair
     a.run("dm", "nobody", ok=False)
+
+
+def test_outbox_survives_being_offline(pair):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    online = a.server
+    a.server = "http://127.0.0.1:9"  # nothing listens there
+    [queued] = a.run("queue", chat["id"], "sent while offline")
+    assert queued["state"] == "pending"
+    assert a.run("flush") == []  # still offline: stays pending
+    [summary] = a.run("summaries")[0]
+    assert summary["last"]["state"] == "pending"
+    a.server = online
+    [sent] = a.run("flush")
+    assert sent["id"] == queued["id"] and sent["state"] == "sent"
+    assert z.bodies(z.sync()) == ["sent while offline"]
+
+
+def test_unread_counts(pair):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    a.run("send", chat["id"], "one")
+    a.run("send", chat["id"], "two")
+    z.sync()
+    [[summary]] = z.run("summaries")
+    assert summary["unread"] == 2 and summary["last"]["body"] == "two"
+    assert summary["chat"]["title"] == "Aaron"
+    z.run("read", chat["id"])
+    assert z.run("summaries")[0][0]["unread"] == 0
