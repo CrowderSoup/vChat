@@ -102,3 +102,32 @@ password next to it) on Aaron's laptop. **Back it up** (e.g. Bitwarden): an APK
 signed with a different key won't install over this one, so losing it means
 uninstalling vChat on every phone, which loses its messages. CI gets it from
 the `ANDROID_KEYSTORE_B64` and `ANDROID_KEYSTORE_PASSWORD` secrets.
+
+## Test phones
+
+Two spare phones live on Aaron's laptop for end-to-end testing (they can be
+wiped at will):
+
+| Phone | Android | Account | Connected |
+|---|---|---|---|
+| Pixel 6 (`25091FDF6001Q0`) | 17 | @vchat-test-1 | Wi-Fi debugging (USB when plugged in) |
+| Pixel 4 (`995AFS000005Q1`) | 12, WebView 95 (old on purpose) | @vchat-test-2 | USB |
+
+The test accounts exist only in vChat, not Pocket ID. Sign a phone in by
+tapping Sign in, then approving its code from the server:
+
+```sh
+scripts/prod-manage.sh approve_device_login <CODE> vchat-test-1 --create-user
+```
+
+- `scripts/droid.py SERIAL texts|tap TEXT|type TEXT|wait TEXT|shot FILE`
+  drives a phone over ADB. The Pixel 4's old WebView doesn't expose the page
+  to accessibility, so there use `shot` and coordinates.
+- `scripts/prod-manage.sh <command>` runs `manage.py` in the live container.
+- Push in deep sleep: `adb shell am kill com.crowdersoup.vchat`, screen off,
+  `adb shell dumpsys battery unplug && adb shell dumpsys deviceidle force-idle`,
+  `scripts/prod-manage.sh send_test_push vchat-test-1`, then
+  `adb shell dumpsys notification --noredact | grep -A40 com.crowdersoup.vchat`.
+  Afterwards: `deviceidle unforce`, `battery reset`. Don't `am force-stop`:
+  a force-stopped app gets no FCM until it's opened again.
+- Always pass `-s SERIAL`: Aaron's own phone may be connected too.
