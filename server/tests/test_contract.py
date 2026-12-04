@@ -222,3 +222,49 @@ def test_reactions(pair):
     assert z.run("react", sent["id"], "❤️")[0]["reactions"] == []
     a.sync()
     assert a.run("messages", chat["id"])[0][0]["reactions"] == []
+
+
+def test_linking_a_second_device(pair, live_server, tmp_path, django_user_model):
+    a, z = pair
+    [dm] = a.run("dm", "AveryQuinn")
+    [space] = a.run("space", "Household")
+    a.run("invite", space["id"], "AveryQuinn")
+    z.sync()
+
+    # Aaron signs in on a computer: it's in nothing yet, and shows a code.
+    laptop = Device_(django_user_model.objects.get(username="aaron"), tmp_path / "laptop", live_server)
+    [code] = laptop.run("code")
+    assert code["awaiting"] is True and len(code["code"]) == 7
+
+    # His phone sees it waiting, with the same code (the key the server holds is the laptop's).
+    [pending] = a.run("devices")
+    assert len(pending) == 1 and pending[0]["code"] == code["code"] and pending[0]["platform"] == "cli"
+    a.run("approve", pending[0]["id"])
+    assert a.run("devices") == [[]]
+
+    # The laptop now has the DM and the space's channel, named.
+    laptop.sync()
+    assert laptop.run("code")[0]["awaiting"] is False
+    chats = {c["kind"]: c for c in laptop.run("chats")[0]}
+    assert chats["dm"]["peer_handle"] == "AveryQuinn"
+    assert chats["channel"]["title"] == "general"
+
+    # Avery's message reaches both of Aaron's devices; the laptop's reply
+    # reaches her and shows on his phone as his own.
+    z.run("send", dm["id"], "both of you?")
+    assert a.bodies(a.sync()) == ["both of you?"]
+    assert laptop.bodies(laptop.sync()) == ["both of you?"]
+    laptop.run("send", dm["id"], "yep, from the laptop")
+    assert z.bodies(z.sync()) == ["yep, from the laptop"]
+    [event] = [e for e in a.sync() if e["event"] == "message"]
+    assert event["message"]["outgoing"] is True
+
+
+def test_not_me_signs_the_device_out(pair, live_server, tmp_path, django_user_model):
+    a, _ = pair
+    a.run("dm", "AveryQuinn")
+    intruder = Device_(django_user_model.objects.get(username="aaron"), tmp_path / "intruder", live_server)
+    intruder.run("whoami")
+    [[pending]] = a.run("devices")
+    a.run("reject", pending["id"])
+    intruder.run("sync", ok=False)  # signed out

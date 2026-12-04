@@ -127,6 +127,21 @@ impl Store {
                  PRAGMA user_version = 3;",
             )?;
         }
+        if version < 4 {
+            // Your other devices, and whether you've let them in (M5).
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS vchat_own_devices (
+                     device_id TEXT PRIMARY KEY,
+                     signature_key BLOB NOT NULL,
+                     name TEXT,
+                     platform TEXT,
+                     -- approved: added to your chats; pending: waiting for you; known: was here first
+                     state TEXT NOT NULL,
+                     first_seen INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 4;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

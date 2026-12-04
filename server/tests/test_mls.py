@@ -269,3 +269,20 @@ def test_create_device_command(aaron, capsys):
     call_command("create_device", "aaron", "--name", "laptop")
     token = capsys.readouterr().out.strip()
     assert token.startswith("vct_") and Device.objects.get(name="laptop").token_hash == hash_secret(token)
+
+
+def test_own_devices_carry_names_others_dont(aaron, aaron_phone, avery_phone):
+    laptop = Phone(aaron, "Linux computer").ready()
+    mine = aaron_phone.get("/api/users/aaron").json()["devices"]
+    assert {d["name"] for d in mine} == {"Pixel 10", "Linux computer"}
+    theirs = avery_phone.get("/api/users/aaron").json()["devices"]
+    assert all("name" not in d for d in theirs)
+    assert laptop.device.pk
+
+
+def test_revoke_a_sibling_device(aaron, aaron_phone, avery_phone):
+    laptop = Phone(aaron, "Linux computer").ready()
+    assert avery_phone.post(f"/api/devices/{laptop.device.pk}/revoke").status_code == 404  # not hers
+    assert aaron_phone.post(f"/api/devices/{aaron_phone.device.pk}/revoke").status_code == 404  # not itself
+    assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/revoke").json() == {"status": "revoked"}
+    assert laptop.get("/api/me").status_code == 401

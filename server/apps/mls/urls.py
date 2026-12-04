@@ -7,6 +7,7 @@ urlpatterns = [
     path("api/keypackages", views.key_packages, name="mls-key-packages"),
     path("api/keypackages/claim", views.claim, name="mls-claim"),
     path("api/users/<str:handle>", views.user, name="mls-user"),
+    path("api/devices/<uuid:device_id>/revoke", views.revoke_sibling, name="mls-revoke-sibling"),
     path("api/groups", views.create_group, name="mls-create-group"),
     path("api/groups/commit", views.commit, name="mls-commit"),
     path("api/groups/messages", views.message, name="mls-message"),

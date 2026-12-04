@@ -79,6 +79,26 @@ pub struct Reaction {
     pub handles: Vec<String>,
 }
 
+/// Another device signed in as you, waiting for your OK before it's added to
+/// your chats. Compare `code` with the one it shows.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PendingDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub code: String,
+}
+
+/// A device's 6-digit link code, from its signature key: the new device shows
+/// it, your other device shows what the server says the key is. If a server
+/// swapped in its own key, the codes differ.
+pub fn link_code(signature_key: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(signature_key);
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{:03} {:03}", n / 1000, n % 1000)
+}
+
 /// A chat for the chat list: its newest message and how many are unread.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChatSummary {
@@ -151,6 +171,100 @@ impl<S: DeviceSigner> Client<S> {
 
     pub fn handle(&self) -> &str {
         &self.handle
+    }
+
+    /// This device's link code (to compare with your other device's prompt).
+    pub fn own_link_code(&self) -> String {
+        link_code(&self.signer.public_key())
+    }
+
+    // --- your other devices ---------------------------------------------------
+
+    /// Your other devices the server lists. One that signed in after this
+    /// device is pending until you approve it here; older ones were already
+    /// in your chats when this device joined.
+    pub fn refresh_own_devices(&mut self) -> Result<Vec<PendingDevice>> {
+        let user = self.api.user(&self.handle)?;
+        let listed: BTreeSet<String> = user.devices.iter().map(|d| d.id.clone()).collect();
+        let mine = user.devices.iter().find(|d| d.id == self.device_id).and_then(|d| d.created_at.clone());
+        for device in &user.devices {
+            if device.id == self.device_id {
+                continue;
+            }
+            let key = unb64(&device.signature_key)?;
+            let older = match (&device.created_at, &mine) {
+                (Some(theirs), Some(mine)) => theirs < mine,
+                _ => false,
+            };
+            let state = if older { "known" } else { "pending" };
+            self.store.db.execute(
+                "INSERT INTO vchat_own_devices (device_id, signature_key, name, platform, state, first_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(device_id) DO UPDATE SET name = excluded.name, platform = excluded.platform",
+                params![device.id, key, device.name, device.platform, state, now_ms()],
+            )?;
+        }
+        // Signed out elsewhere: forget them.
+        let known: Vec<String> = {
+            let mut statement = self.store.db.prepare("SELECT device_id FROM vchat_own_devices")?;
+            let rows = statement.query_map([], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for id in known.iter().filter(|id| !listed.contains(*id)) {
+            self.store.db.execute("DELETE FROM vchat_own_devices WHERE device_id = ?1", [id])?;
+        }
+        self.pending_devices()
+    }
+
+    pub fn pending_devices(&self) -> Result<Vec<PendingDevice>> {
+        let mut statement = self.store.db.prepare(
+            "SELECT device_id, signature_key, name, platform FROM vchat_own_devices WHERE state = 'pending' ORDER BY first_seen",
+        )?;
+        let rows = statement.query_map([], |r| {
+            let key: Vec<u8> = r.get(1)?;
+            Ok(PendingDevice {
+                id: r.get(0)?,
+                code: link_code(&key),
+                name: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "Device".into()),
+                platform: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Let a new device of yours in: add it to every chat (and space) this
+    /// device is in. It starts with no history (plan decision 2).
+    pub fn approve_device(&mut self, device_id: &str) -> Result<()> {
+        let only: BTreeSet<String> = [device_id.to_string()].into();
+        for chat in self.all_chats()? {
+            let group_id = unb64(&chat.id)?;
+            let already = self.group_members(&group_id)?.iter().any(|(_, d)| d == device_id);
+            if !already {
+                self.add_to_group(&group_id, &self.handle.clone(), Some(&only))?;
+                self.send_info(&group_id, &chat_info(&chat))?;
+            }
+        }
+        self.store
+            .db
+            .execute("UPDATE vchat_own_devices SET state = 'approved' WHERE device_id = ?1", [device_id])?;
+        Ok(())
+    }
+
+    /// "Not me": sign that device out.
+    pub fn reject_device(&mut self, device_id: &str) -> Result<()> {
+        self.api.revoke_device(device_id)?;
+        self.store.db.execute("DELETE FROM vchat_own_devices WHERE device_id = ?1", [device_id])?;
+        Ok(())
+    }
+
+    /// Whether this device has siblings but isn't in any chat yet: it's
+    /// waiting for one of them to approve it.
+    pub fn awaiting_approval(&self) -> Result<bool> {
+        let siblings: i64 = self
+            .store
+            .db
+            .query_row("SELECT count(*) FROM vchat_own_devices WHERE state = 'known'", [], |r| r.get(0))?;
+        Ok(siblings > 0 && self.all_chats()?.is_empty())
     }
 
     pub fn device_id(&self) -> &str {
@@ -929,6 +1043,7 @@ impl<S: DeviceSigner> Client<S> {
         self.register()?;
         let events = self.sync_inner()?;
         let _ = self.flush_outbox();
+        let _ = self.refresh_own_devices();
         Ok(events)
     }
 
@@ -993,14 +1108,26 @@ impl<S: DeviceSigner> Client<S> {
         }
         let group_id = group.group_id().as_slice().to_vec();
         // Until the group's chat.info arrives (next), it looks like a DM with
-        // whoever added us.
-        let title = self.api.user(&envelope.sender_handle).ok().map(|u| u.display_name);
+        // whoever added us; if that was another device of ours (approving
+        // this one), with the other person in it.
+        let mut peer = envelope.sender_handle.clone();
+        if peer == self.handle {
+            if let Some(other) = group
+                .members()
+                .filter_map(|m| identity_of(&m.credential))
+                .filter_map(|id| id.split('/').next().map(str::to_string))
+                .find(|h| h != &self.handle)
+            {
+                peer = other;
+            }
+        }
+        let title = self.api.user(&peer).ok().map(|u| u.display_name);
         let info = ChatInfo {
             kind: "dm".into(),
             title,
             space: None,
         };
-        let chat = self.save_chat(&group_id, &info, Some(&envelope.sender_handle))?;
+        let chat = self.save_chat(&group_id, &info, Some(&peer))?;
         Ok(Some(Event::ChatStarted { chat }))
     }
 
@@ -1057,7 +1184,9 @@ impl<S: DeviceSigner> Client<S> {
                     }
                     return Ok(None);
                 }
-                if self.save_message(&group_id, &sender, &message, false, "sent")? {
+                // Sent from another of my devices: it's mine (right side, no notification).
+                let mine = sender.eq_ignore_ascii_case(&self.handle);
+                if self.save_message(&group_id, &sender, &message, mine, "sent")? {
                     if let Some(saved) = self.message(&message.id)? {
                         return Ok(Some(Event::Message { message: saved }));
                     }

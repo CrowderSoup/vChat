@@ -24,6 +24,10 @@
 //!     photo <chat> <file.jpg> [caption]   send a photo (any bytes; the phone sends JPEG)
 //!     getphoto <message> <out>   download and decrypt a photo
 //!     react <message> <emoji>    react to a message (again: take it back)
+//!     code                       this device's link code
+//!     devices                    your other devices waiting for approval
+//!     approve <device>           add a new device of yours to all your chats
+//!     reject <device>            sign it out
 //!     update <chat>              commit fresh keys for this device
 //!     epoch <chat>               this device's MLS epoch for the chat
 //!
@@ -156,6 +160,13 @@ fn main() -> ExitCode {
                 client.flush_outbox()?;
                 print(reacted)
             }
+            ("code", []) => {
+                client.refresh_own_devices()?;
+                print(serde_json::json!({ "code": client.own_link_code(), "awaiting": client.awaiting_approval()? }))
+            }
+            ("devices", []) => print(client.refresh_own_devices()?),
+            ("approve", [device]) => client.approve_device(device)?,
+            ("reject", [device]) => client.reject_device(device)?,
             ("update", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;
                 client.update_keys(&chat)?;

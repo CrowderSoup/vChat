@@ -196,11 +196,17 @@ def user(request, handle):
     devices = list(_ready_devices(found)) if found else []
     if not devices:
         return JsonResponse({"error": "not found"}, status=404)
+    own = found.pk == request.user.pk
     return JsonResponse(
         {
             "handle": found.handle,
             "display_name": found.display_name,
-            "devices": [{"id": str(d.id), "signature_key": _b64(d.signature_key)} for d in devices],
+            # Your own devices also say what they are, for "approve this device?".
+            "devices": [
+                {"id": str(d.id), "signature_key": _b64(d.signature_key)}
+                | ({"name": d.name, "platform": d.platform, "created_at": d.created_at.isoformat()} if own else {})
+                for d in devices
+            ],
         }
     )
 
@@ -232,6 +238,19 @@ def claim(request):
     if not claimed:
         return JsonResponse({"error": "not found"}, status=404)
     return JsonResponse({"key_packages": claimed})
+
+
+@csrf_exempt
+@require_POST
+@device_required
+def revoke_sibling(request, device_id):
+    """Sign out another of your own devices ("Not me" on a new-device prompt,
+    or removing one in You)."""
+    device = Device.objects.filter(pk=device_id, user=request.user).exclude(pk=request.device.pk).first()
+    if device is None:
+        return JsonResponse({"error": "not found"}, status=404)
+    device.revoke()
+    return JsonResponse({"status": "revoked"})
 
 
 # --- groups -----------------------------------------------------------------

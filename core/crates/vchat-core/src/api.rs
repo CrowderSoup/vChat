@@ -47,6 +47,14 @@ pub struct UserDevice {
     pub id: String,
     /// Uncompressed SEC1, base64.
     pub signature_key: String,
+    /// Only for your own devices.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// ISO 8601, UTC (own devices only).
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -251,6 +259,12 @@ impl Api {
             return Err(Error::BadKey("the photo is too big".into()));
         }
         Ok(bytes.to_vec())
+    }
+
+    /// Sign out another of your own devices.
+    pub fn revoke_device(&self, id: &str) -> Result<()> {
+        self.post::<serde_json::Value>(&format!("/api/devices/{}/revoke", urlencode(id)), &serde_json::json!({}))
+            .map(|_| ())
     }
 
     pub fn sync(&self, after: i64) -> Result<Vec<Envelope>> {
