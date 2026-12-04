@@ -10,7 +10,7 @@ object PushBridge {
         System.loadLibrary("vchat_app_lib")
     }
 
-    /** Fetch what's waiting for this device; JSON [{"id","title","body"}]. */
+    /** Sync; JSON {"notices": [{"id","title","body","chat"}], "saves": [path]}. */
     @JvmStatic
     external fun onWake(dataDir: String): String
 

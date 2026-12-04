@@ -21,12 +21,26 @@ describe('deviceName', () => {
   });
 });
 
-import { chatName, when } from './backend';
+import { chatName, mentionParts, when, type Chat } from './backend';
+
+const dm: Chat = { id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery', space: null, notify: 'all', save_photos: false };
 
 describe('chatName', () => {
-  it('prefers the display name, then the handle', () => {
-    expect(chatName({ id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery' })).toBe('Avery');
-    expect(chatName({ id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: null })).toBe('@AveryQuinn');
+  it('prefers the display name, then the handle; channels get a #', () => {
+    expect(chatName(dm)).toBe('Avery');
+    expect(chatName({ ...dm, title: null })).toBe('@AveryQuinn');
+    expect(chatName({ ...dm, kind: 'channel', title: 'general' })).toBe('#general');
+  });
+});
+
+describe('mentionParts', () => {
+  it('splits out @mentions, not emails', () => {
+    expect(mentionParts('hi @AveryQuinn, dinner?')).toEqual([
+      { text: 'hi ', mention: false },
+      { text: '@AveryQuinn', mention: true },
+      { text: ', dinner?', mention: false },
+    ]);
+    expect(mentionParts('me@home.com')).toEqual([{ text: 'me@home.com', mention: false }]);
   });
 });
 

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use vchat_core::{Chat, ChatSummary, Message};
+use vchat_core::{Chat, ChatSummary, Event, Message};
 use tauri_plugin_vchat_push::PushExt;
 use tokio::sync::Mutex;
 
@@ -344,9 +344,10 @@ async fn blocking<T: Send + 'static>(
 pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = blocking(dir, |client| client.sync()).await;
+        let result = blocking(dir.clone(), |client| client.sync()).await;
         match result {
             Ok(events) => {
+                auto_save(&app, dir, &events).await;
                 let _ = app.emit("vchat-changed", events);
             }
             Err(e) => {
@@ -354,6 +355,31 @@ pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
             }
         }
     });
+}
+
+/// New photos in chats set to "save photos to phone" go to the gallery.
+async fn auto_save(app: &AppHandle, dir: PathBuf, events: &[Event]) {
+    let ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Message { message } if message.photo.is_some() && !message.outgoing => Some(message.id.clone()),
+            _ => None,
+        })
+        .collect();
+    for id in ids {
+        let saved = blocking(dir.clone(), move |client| {
+            let message = client.message(&id)?.ok_or(vchat_core::Error::NoSuchChat)?;
+            if !client.chat_info(&message.chat)?.save_photos {
+                return Ok(None);
+            }
+            client.photo_file(&id).map(Some)
+        })
+        .await;
+        if let Ok(Some(path)) = saved {
+            let handle = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || handle.push().save_image(&path)).await;
+        }
+    }
 }
 
 /// Flush the outbox in the background, then tell the window.
@@ -404,6 +430,132 @@ async fn send(window: WebviewWindow, state: State<'_, AppState>, chat: String, t
     let message = blocking(state.data_dir.clone(), move |client| client.queue_text(&chat, &text)).await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
+}
+
+// --- spaces, channels, photos (M4) --------------------------------------------
+
+#[tauri::command]
+async fn spaces(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<Chat>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), |client| client.spaces()).await
+}
+
+#[tauri::command]
+async fn create_space(window: WebviewWindow, state: State<'_, AppState>, name: String) -> Result<Chat, Failure> {
+    main_window(&window)?;
+    let name = name.trim().to_string();
+    if name.is_empty() || name.len() > 60 {
+        return Err(failure("Give the space a name"));
+    }
+    blocking(state.data_dir.clone(), move |client| client.create_space(&name)).await
+}
+
+#[tauri::command]
+async fn create_channel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    space: String,
+    name: String,
+) -> Result<Chat, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.create_channel(&space, &name)).await
+}
+
+#[tauri::command]
+async fn invite(window: WebviewWindow, state: State<'_, AppState>, space: String, handle: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    let handle = handle.trim().trim_start_matches('@').to_string();
+    blocking(state.data_dir.clone(), move |client| client.add_to_space(&space, &handle)).await?;
+    let _ = window.app_handle().emit("vchat-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn members(window: WebviewWindow, state: State<'_, AppState>, space: String) -> Result<Vec<String>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.space_members(&space)).await
+}
+
+#[tauri::command]
+async fn chat_info(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<Chat, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.chat_info(&chat)).await
+}
+
+#[tauri::command]
+async fn rename(window: WebviewWindow, state: State<'_, AppState>, chat: String, title: String) -> Result<Chat, Failure> {
+    main_window(&window)?;
+    let renamed = blocking(state.data_dir.clone(), move |client| client.rename(&chat, &title)).await?;
+    let _ = window.app_handle().emit("vchat-changed", ());
+    Ok(renamed)
+}
+
+#[tauri::command]
+async fn set_notify(window: WebviewWindow, state: State<'_, AppState>, chat: String, mode: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.set_notify(&chat, &mode)).await
+}
+
+#[tauri::command]
+async fn set_save_photos(window: WebviewWindow, state: State<'_, AppState>, chat: String, on: bool) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.set_save_photos(&chat, on)).await
+}
+
+fn unbase64(value: &str) -> Result<Vec<u8>, Failure> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| failure("That photo didn't come through"))
+}
+
+/// A photo the window resized and re-encoded (JPEG, no metadata): encrypt,
+/// upload, then send in the background.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn send_photo(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    chat: String,
+    jpeg: String,
+    width: u32,
+    height: u32,
+    preview: String,
+    caption: String,
+) -> Result<Message, Failure> {
+    main_window(&window)?;
+    let (jpeg, preview) = (unbase64(&jpeg)?, unbase64(&preview)?);
+    let message = blocking(state.data_dir.clone(), move |client| {
+        client.queue_photo(&chat, &jpeg, width, height, &preview, caption.trim())
+    })
+    .await
+    .map_err(|e| failure(format!("Couldn't upload the photo. {}", e.message)))?;
+    flush_and_emit(window.app_handle(), state.data_dir.clone());
+    Ok(message)
+}
+
+/// A photo, as a data: URL for an <img>.
+#[tauri::command]
+async fn photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<String, Failure> {
+    use base64::Engine;
+    main_window(&window)?;
+    let jpeg = blocking(state.data_dir.clone(), move |client| client.photo(&message)).await?;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    ))
+}
+
+/// "Save to phone": into the gallery (Pictures/vChat).
+#[tauri::command]
+async fn save_photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    let path = blocking(state.data_dir.clone(), move |client| client.photo_file(&message)).await?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || app.push().save_image(&path))
+        .await
+        .map_err(|_| failure("Couldn't save it"))?
+        .map_err(|_| failure("Couldn't save it to the gallery"))
 }
 
 #[tauri::command]
@@ -507,7 +659,19 @@ pub fn run() {
             retry,
             sync_now,
             set_live,
-            take_open_chat
+            take_open_chat,
+            spaces,
+            create_space,
+            create_channel,
+            invite,
+            members,
+            chat_info,
+            rename,
+            set_notify,
+            set_save_photos,
+            send_photo,
+            photo,
+            save_photo
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

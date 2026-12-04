@@ -27,6 +27,22 @@
     <path d="M20 12a8 8 0 1 1-2.5-5.8" /><path d="M20 4v4h-4" />
   {:else if name === 'close'}
     <path d="M6 6l12 12M18 6L6 18" />
+  {:else if name === 'hash'}
+    <path d="M5 9h14M4 15h14M10 4L8 20M16 4l-2 16" />
+  {:else if name === 'people'}
+    <circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.9 2.6 2.6 3 5.2" />
+  {:else if name === 'bell'}
+    <path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0" />
+  {:else if name === 'bell-off'}
+    <path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0M3 3l18 18" />
+  {:else if name === 'image'}
+    <rect x="3" y="4" width="18" height="16" rx="3" /><circle cx="9" cy="10" r="1.6" /><path d="M4 18l5-5 4 4 3-3 4 4" />
+  {:else if name === 'download'}
+    <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+  {:else if name === 'edit'}
+    <path d="M4 20h4L19 9l-4-4L4 16z" /><path d="M13.5 6.5l4 4" />
+  {:else if name === 'chevron'}
+    <path d="M9 6l6 6-6 6" />
   {:else if name === 'alert'}
     <path d="M12 4l9 16H3z" /><path d="M12 10v4M12 17v.01" />
   {/if}

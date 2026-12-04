@@ -63,6 +63,17 @@ impl<R: Runtime> Push<R> {
             .map_err(|e| e.to_string())
     }
 
+    /// Save a photo file into the gallery (Pictures/vChat).
+    pub fn save_image(&self, path: &std::path::Path) -> Result<(), String> {
+        self.handle
+            .run_mobile_plugin::<serde::de::IgnoredAny>(
+                "saveImage",
+                std::collections::HashMap::from([("path", path.to_string_lossy().to_string())]),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// The chat a tapped notification asked to open, once.
     pub fn take_open_chat(&self) -> Option<String> {
         self.handle
@@ -95,6 +106,9 @@ impl<R: Runtime> Push<R> {
     }
     pub fn take_open_chat(&self) -> Option<String> {
         None
+    }
+    pub fn save_image(&self, _path: &std::path::Path) -> Result<(), String> {
+        Err("saving to the gallery is Android-only for now".into())
     }
 }
 

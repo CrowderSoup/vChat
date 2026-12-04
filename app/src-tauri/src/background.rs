@@ -30,42 +30,63 @@ fn notice_id(key: &str) -> i32 {
     (hash & 0x7fff_ffff) as i32
 }
 
-/// Sync, and return what to notify about: JSON `[{"id","title","body","chat"}]`,
-/// `[]` if nothing (or signed out, or offline).
+#[derive(Serialize, Default)]
+struct Wake {
+    notices: Vec<Notice>,
+    /// Decrypted photos to save to the gallery (chats with "save photos" on).
+    saves: Vec<String>,
+}
+
+/// Sync, and say what to notify about and which photos to save:
+/// JSON `{"notices": [{"id","title","body","chat"}], "saves": [path]}`.
 pub fn on_wake(data_dir: &Path) -> String {
-    let mut notices = Vec::new();
+    let mut wake = Wake::default();
 
     // New messages, decrypted on this phone.
     let synced = crate::core::with(data_dir, |client| {
         let events = client.sync()?;
-        let titles: std::collections::HashMap<String, String> = client
-            .chats()?
-            .into_iter()
-            .map(|c| (c.id.clone(), c.title.or(c.peer_handle).unwrap_or_else(|| "vChat".into())))
-            .collect();
-        Ok(events
-            .into_iter()
-            .filter_map(|event| match event {
+        let mut found = Wake::default();
+        for event in events {
+            let Event::Message { message } = event else { continue };
+            let Ok(chat) = client.chat_info(&message.chat) else { continue };
+            if message.photo.is_some() && chat.save_photos && !message.outgoing {
+                if let Ok(path) = client.photo_file(&message.id) {
+                    found.saves.push(path.to_string_lossy().into_owned());
+                }
+            }
+            if !client.should_notify(&message)? {
+                continue;
+            }
+            let name = chat.title.clone().or(chat.peer_handle.clone()).unwrap_or_else(|| "vChat".into());
+            let text = if message.kind == "photo" {
+                if message.body.is_empty() { "📷 Photo".to_string() } else { format!("📷 {}", message.body) }
+            } else {
+                message.body.clone()
+            };
+            let (title, body) = if chat.kind == "channel" {
+                (format!("#{name}"), format!("{}: {text}", message.sender_handle))
+            } else {
+                (name, text)
+            };
+            found.notices.push(Notice {
                 // One notification per chat: a newer message replaces it.
-                Event::Message { message } if !message.outgoing => Some(Notice {
-                    id: notice_id(&message.chat),
-                    title: titles.get(&message.chat).cloned().unwrap_or(message.sender_handle),
-                    body: message.body,
-                    chat: message.chat,
-                }),
-                _ => None,
-            })
-            .collect::<Vec<_>>())
+                id: notice_id(&message.chat),
+                title,
+                body,
+                chat: message.chat,
+            });
+        }
+        Ok(found)
     });
     match synced {
-        Ok(found) => notices.extend(found),
+        Ok(found) => wake = found,
         Err(e) => log::warn!("sync after wake failed: {e}"),
     }
 
     // Test notices (You → Test it).
     if let (Some(session), Some(rt), Ok(api)) = (Store::new(data_dir).load(), runtime(), Api::new()) {
         if let Ok(Authed::Ok(test)) = rt.block_on(api.claim_notices(&session.token)) {
-            notices.extend(test.into_iter().map(|n| Notice {
+            wake.notices.extend(test.into_iter().map(|n| Notice {
                 id: n.id as i32,
                 title: n.title,
                 body: n.body,
@@ -73,7 +94,7 @@ pub fn on_wake(data_dir: &Path) -> String {
             }));
         }
     }
-    serde_json::to_string(&notices).unwrap_or_else(|_| "[]".into())
+    serde_json::to_string(&wake).unwrap_or_else(|_| "{}".into())
 }
 
 /// Register a new FCM token with the server, if signed in.
@@ -91,7 +112,7 @@ mod tests {
     #[test]
     fn signed_out_wakes_to_nothing() {
         let dir = std::env::temp_dir().join(format!("vchat-wake-{}", std::process::id()));
-        assert_eq!(super::on_wake(&dir), "[]");
+        assert_eq!(super::on_wake(&dir), r#"{"notices":[],"saves":[]}"#);
         super::on_new_token(&dir, "fcm-1"); // no session: nothing to do, no panic
     }
 

@@ -10,6 +10,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -17,6 +18,11 @@ import app.tauri.plugin.Plugin
 import com.google.firebase.messaging.FirebaseMessaging
 
 /** What the app's Rust asks of Android: the FCM token and the permission. */
+@InvokeArg
+class SaveArgs {
+    lateinit var path: String
+}
+
 @TauriPlugin
 class PushPlugin(private val activity: Activity) : Plugin(activity) {
 
@@ -37,6 +43,12 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
             openChat = it
             intent.removeExtra(Notifications.EXTRA_OPEN_CHAT)
         }
+    }
+
+    @Command
+    fun saveImage(invoke: Invoke) {
+        val path = invoke.parseArgs(SaveArgs::class.java).path
+        if (PhotoSaver.save(activity, path)) invoke.resolve(JSObject()) else invoke.reject("couldn't save")
     }
 
     /** The chat a tapped notification asked to open, once. */

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import ChatList from '#lib/ChatList.svelte';
+  import ChatSettings from '#lib/ChatSettings.svelte';
+  import PhotoViewer from '#lib/PhotoViewer.svelte';
   import Conversation from '#lib/Conversation.svelte';
   import Icon from '#lib/Icon.svelte';
   import NewChat from '#lib/NewChat.svelte';
@@ -25,6 +27,9 @@
   let openChat = $state<Chat | null>(null);
   let newChat = $state(false);
   let summaries = $state<ChatSummary[]>([]);
+  let spaces = $state<Chat[]>([]);
+  let settingsOpen = $state(false);
+  let viewing = $state<Message | null>(null);
   let messages = $state<Message[]>([]);
   let syncError = $state('');
   let confirmSignOut = $state(false);
@@ -40,8 +45,12 @@
   async function reload() {
     if (status?.state !== 'signed_in') return;
     try {
-      summaries = await call('chats');
-      if (openChat) messages = await call('messages', { chat: openChat.id });
+      [summaries, spaces] = await Promise.all([call('chats'), call('spaces')]);
+      if (openChat) {
+        const fresh = summaries.find((s) => s.chat.id === openChat!.id);
+        if (fresh) openChat = fresh.chat;
+        messages = await call('messages', { chat: openChat.id });
+      }
       syncError = '';
     } catch (e) {
       syncError = (e as { message?: string })?.message ?? '';
@@ -130,6 +139,7 @@
     confirmSignOut = false;
     openChat = null;
     summaries = [];
+    spaces = [];
     messages = [];
   }
 
@@ -153,6 +163,7 @@
   async function open(chatId: string) {
     const summary = summaries.find((s) => s.chat.id === chatId);
     openChat = summary?.chat ?? null;
+    settingsOpen = false;
     messages = openChat ? await call('messages', { chat: chatId }) : [];
     summaries = summaries.map((s) => (s.chat.id === chatId ? { ...s, unread: 0 } : s));
   }
@@ -162,7 +173,7 @@
     tab = 'chats';
     await reload();
     if (!summaries.some((s) => s.chat.id === chat.id)) {
-      summaries = [{ chat, last: null, unread: 0 }, ...summaries];
+      summaries = [{ chat, last: null, unread: 0, space_title: null }, ...summaries];
     }
     await open(chat.id);
   }
@@ -171,10 +182,21 @@
     messages = [...messages, message];
   }
 
-  // Android's back button / gesture closes the chat first.
+  function spaceTitle(chat: Chat | null): string | null {
+    return chat?.space ? (spaces.find((s) => s.id === chat.space)?.title ?? null) : null;
+  }
+
+  function changed(chat: Chat) {
+    openChat = chat;
+    summaries = summaries.map((s) => (s.chat.id === chat.id ? { ...s, chat } : s));
+  }
+
+  // Android's back button / gesture closes the photo, then settings, then the chat.
   onMount(() => {
     const onPop = () => {
-      if (openChat) openChat = null;
+      if (viewing) viewing = null;
+      else if (settingsOpen) settingsOpen = false;
+      else if (openChat) openChat = null;
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -182,6 +204,9 @@
   $effect(() => {
     if (openChat && history.state?.chat !== openChat.id) history.pushState({ chat: openChat.id }, '');
   });
+  function pushLayer(layer: string) {
+    history.pushState({ chat: openChat?.id, layer }, '');
+  }
 </script>
 
 {#if status === null}
@@ -219,9 +244,19 @@
     <Conversation
       chat={openChat}
       {messages}
+      me={status.user.handle}
+      spaceTitle={spaceTitle(openChat)}
       onback={() => history.back()}
       onsent={sent}
+      oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
+      onphoto={(m) => ((viewing = m), pushLayer('photo'))}
     />
+    {#if settingsOpen}
+      <ChatSettings chat={openChat} spaceTitle={spaceTitle(openChat)} onclose={() => history.back()} onchanged={changed} />
+    {/if}
+    {#if viewing}
+      <PhotoViewer message={viewing} onclose={() => history.back()} />
+    {/if}
   </main>
 {:else}
   <main class="screen app">
@@ -238,7 +273,7 @@
             <button class="btn small" onclick={enablePush}>Allow</button>
           </div>
         {/if}
-        <ChatList {summaries} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+        <ChatList {summaries} {spaces} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
       {:else}
         <div class="card">
           <div class="row">
@@ -291,7 +326,7 @@
         {:else}
           <button class="btn danger" onclick={() => (confirmSignOut = true)}>Sign out of this phone</button>
         {/if}
-        <p class="fine">vChat 0.1 · M3 · {status.server.replace('https://', '')}</p>
+        <p class="fine">vChat 0.1 · M4 · {status.server.replace('https://', '')}</p>
       {/if}
     </div>
     <nav class="bottombar">
@@ -306,7 +341,7 @@
   </main>
 {/if}
 {#if newChat && signedIn}
-  <NewChat onclose={() => (newChat = false)} onstarted={started} />
+  <NewChat {spaces} onclose={() => (newChat = false)} onstarted={started} />
 {/if}
 
 <style>

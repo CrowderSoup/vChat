@@ -1,48 +1,88 @@
 <script lang="ts">
-  // Design screen 3: chats, newest first. Bold with a count when unread.
+  // Design screen 3: each space with its channels, then direct messages.
+  // Bold with a count when unread; a muted bell when notifications are down.
   import Icon from './Icon.svelte';
-  import { chatName, when, type ChatSummary } from './backend.ts';
+  import { chatName, when, type Chat, type ChatSummary } from './backend.ts';
 
   let {
     summaries,
+    spaces,
     me,
     onopen,
     onnew,
-  }: { summaries: ChatSummary[]; me: string; onopen: (chat: string) => void; onnew: () => void } = $props();
+  }: {
+    summaries: ChatSummary[];
+    spaces: Chat[];
+    me: string;
+    onopen: (chat: string) => void;
+    onnew: () => void;
+  } = $props();
+
+  const dms = $derived(summaries.filter((s) => s.chat.kind !== 'channel'));
+  const groups = $derived(
+    spaces.map((space) => ({
+      space,
+      channels: summaries
+        .filter((s) => s.chat.space === space.id)
+        .sort((a, b) => (a.chat.title ?? '').localeCompare(b.chat.title ?? '')),
+    })),
+  );
 
   function preview(s: ChatSummary): string {
-    if (!s.last) return 'No messages yet';
-    const who = s.last.outgoing ? 'You: ' : '';
-    return who + s.last.body;
+    if (!s.last) return s.chat.kind === 'channel' ? 'No messages yet' : 'Say hi';
+    const body = s.last.kind === 'photo' ? `📷 ${s.last.body || 'Photo'}` : s.last.body;
+    if (s.last.outgoing) return `You: ${body}`;
+    return s.chat.kind === 'channel' ? `${s.last.sender_handle}: ${body}` : body;
   }
 </script>
 
-{#if summaries.length === 0}
+{#snippet row(s: ChatSummary)}
+  <li>
+    <button class="row" class:unread={s.unread > 0} onclick={() => onopen(s.chat.id)}>
+      {#if s.chat.kind === 'channel'}
+        <span class="badge"><Icon name="hash" /></span>
+      {:else}
+        <span class="av">{chatName(s.chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
+      {/if}
+      <span class="text">
+        <span class="title">
+          {s.chat.kind === 'channel' ? s.chat.title : chatName(s.chat)}
+          {#if s.chat.notify !== 'all'}<Icon name="bell-off" size={13} />{/if}
+        </span>
+        <span class="meta">{preview(s)}</span>
+      </span>
+      <span class="side">
+        {#if s.last}<span>{when(s.last.sent_at)}</span>{/if}
+        {#if s.unread > 0}<span class="count" aria-label="{s.unread} unread">{s.unread}</span>{/if}
+      </span>
+    </button>
+  </li>
+{/snippet}
+
+{#if summaries.length === 0 && spaces.length === 0}
   <div class="empty">
     <div class="logo"><Icon name="chat" size={32} /></div>
     <h2>No chats yet</h2>
-    <p>Start one with someone's handle, like @{me === 'AveryQuinn' ? 'CrowderSoup' : 'AveryQuinn'}.</p>
-    <button class="btn" onclick={onnew}><Icon name="plus" size={18} />New chat</button>
+    <p>Message someone by their handle, or make a space for the family, like “Household”.</p>
+    <button class="btn" onclick={onnew}><Icon name="plus" size={18} />New</button>
   </div>
 {:else}
-  <div class="section">Direct messages</div>
-  <ul class="card">
-    {#each summaries as s (s.chat.id)}
-      <li>
-        <button class="row" class:unread={s.unread > 0} onclick={() => onopen(s.chat.id)}>
-          <span class="av">{chatName(s.chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
-          <span class="text">
-            <span class="title">{chatName(s.chat)}</span>
-            <span class="meta">{preview(s)}</span>
-          </span>
-          <span class="side">
-            {#if s.last}<span>{when(s.last.sent_at)}</span>{/if}
-            {#if s.unread > 0}<span class="count" aria-label="{s.unread} unread">{s.unread}</span>{/if}
-          </span>
-        </button>
-      </li>
-    {/each}
-  </ul>
+  {#each groups as group (group.space.id)}
+    <div class="section"><Icon name="people" size={13} /> {group.space.title}</div>
+    <ul class="card">
+      {#each group.channels as s (s.chat.id)}
+        {@render row(s)}
+      {/each}
+    </ul>
+  {/each}
+  {#if dms.length > 0}
+    <div class="section">Direct messages</div>
+    <ul class="card">
+      {#each dms as s (s.chat.id)}
+        {@render row(s)}
+      {/each}
+    </ul>
+  {/if}
 {/if}
 <p class="fine lockline"><Icon name="lock" size={14} /> Everything here is end-to-end encrypted</p>
 
@@ -62,12 +102,18 @@
     text-align: left;
     cursor: pointer;
   }
-  .row .meta {
+  .row .title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .row .title {
+  .row .title :global(svg) {
+    color: var(--ink-subtle);
+  }
+  .row .meta {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -78,6 +124,21 @@
   .row.unread .meta {
     color: var(--ink-soft);
     font-weight: 600;
+  }
+  .badge {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: var(--teal-soft);
+    color: var(--teal);
+  }
+  .section {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   .side {
     display: flex;

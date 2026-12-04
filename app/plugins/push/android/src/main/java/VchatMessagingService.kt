@@ -3,6 +3,7 @@ package com.crowdersoup.vchat.push
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import org.json.JSONObject
 
 /**
  * FCM delivers here even when vChat is closed. A push only ever says "wake"
@@ -15,12 +16,15 @@ class VchatMessagingService : FirebaseMessagingService() {
         if (message.data["t"] != "wake") return
         val waiting = try {
             PushBridge.ensureKeys()
-            PushBridge.onWake(applicationInfo.dataDir)
+            JSONObject(PushBridge.onWake(applicationInfo.dataDir))
         } catch (e: Throwable) {
             Log.e(TAG, "wake failed", e)
-            "[]"
+            JSONObject()
         }
-        Notifications.show(this, waiting)
+        waiting.optJSONArray("saves")?.let { saves ->
+            for (i in 0 until saves.length()) PhotoSaver.save(this, saves.getString(i))
+        }
+        Notifications.show(this, waiting.optJSONArray("notices")?.toString() ?: "[]")
     }
 
     override fun onNewToken(token: String) {

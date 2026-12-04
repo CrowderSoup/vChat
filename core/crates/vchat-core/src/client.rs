@@ -706,6 +706,12 @@ impl<S: DeviceSigner> Client<S> {
         Ok(jpeg)
     }
 
+    /// The decrypted photo as a file on this phone (for saving to the gallery).
+    pub fn photo_file(&self, message_id: &str) -> Result<PathBuf> {
+        self.photo(message_id)?;
+        Ok(self.photo_path(message_id))
+    }
+
     fn photo_path(&self, message_id: &str) -> PathBuf {
         let safe: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         self.photos.join(format!("{safe}.jpg"))

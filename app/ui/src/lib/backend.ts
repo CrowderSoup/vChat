@@ -14,7 +14,16 @@ export type SignInResult =
   | { result: 'denied' }
   | { result: 'expired' }
   | { result: 'cancelled' };
-export type Chat = { id: string; kind: string; peer_handle: string | null; title: string | null };
+export type Chat = {
+  id: string;
+  kind: 'dm' | 'channel' | 'space' | string;
+  peer_handle: string | null;
+  title: string | null;
+  space: string | null;
+  notify: 'all' | 'mentions' | 'none' | string;
+  save_photos: boolean;
+};
+export type PhotoRef = { blob: string; width: number; height: number; preview: string; size: number };
 export type Message = {
   id: string;
   chat: string;
@@ -24,8 +33,10 @@ export type Message = {
   sent_at: number;
   outgoing: boolean;
   state: 'pending' | 'sent' | 'failed';
+  mentions: string[];
+  photo: PhotoRef | null;
 };
-export type ChatSummary = { chat: Chat; last: Message | null; unread: number };
+export type ChatSummary = { chat: Chat; last: Message | null; unread: number; space_title: string | null };
 
 type Commands = {
   status: [Record<string, never>, Status];
@@ -46,6 +57,21 @@ type Commands = {
   sync_now: [Record<string, never>, null];
   set_live: [{ on: boolean }, null];
   take_open_chat: [Record<string, never>, string | null];
+  spaces: [Record<string, never>, Chat[]];
+  create_space: [{ name: string }, Chat];
+  create_channel: [{ space: string; name: string }, Chat];
+  invite: [{ space: string; handle: string }, null];
+  members: [{ space: string }, string[]];
+  chat_info: [{ chat: string }, Chat];
+  rename: [{ chat: string; title: string }, Chat];
+  set_notify: [{ chat: string; mode: string }, null];
+  set_save_photos: [{ chat: string; on: boolean }, null];
+  send_photo: [
+    { chat: string; jpeg: string; width: number; height: number; preview: string; caption: string },
+    Message,
+  ];
+  photo: [{ message: string }, string];
+  save_photo: [{ message: string }, null];
 };
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -71,9 +97,60 @@ export async function onChanged(callback: () => void): Promise<() => void> {
   return () => fakeListeners.delete(callback);
 }
 
-/** The name a chat goes by: their display name, else their handle. */
+/** The name a chat goes by: "#general" for a channel, else their display
+ * name, else their handle. */
 export function chatName(chat: Chat): string {
+  if (chat.kind === 'channel') return `#${chat.title ?? 'channel'}`;
   return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : 'Chat');
+}
+
+/** Split a message into text and @mentions, for highlighting. */
+export function mentionParts(body: string): { text: string; mention: boolean }[] {
+  const parts: { text: string; mention: boolean }[] = [];
+  const re = /@[A-Za-z0-9_.-]*[A-Za-z0-9_-]/g;
+  let last = 0;
+  for (const match of body.matchAll(re)) {
+    const at = match.index ?? 0;
+    if (at > 0 && !/\s/.test(body[at - 1])) continue;
+    if (at > last) parts.push({ text: body.slice(last, at), mention: false });
+    parts.push({ text: match[0], mention: true });
+    last = at + match[0].length;
+  }
+  if (last < body.length) parts.push({ text: body.slice(last), mention: false });
+  return parts;
+}
+
+function toBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+async function encode(source: ImageBitmap, maxEdge: number, quality: number) {
+  const scale = Math.min(1, maxEdge / Math.max(source.width, source.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(source.width * scale));
+  canvas.height = Math.max(1, Math.round(source.height * scale));
+  canvas.getContext('2d')!.drawImage(source, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', quality));
+  if (!blob) throw new Error("Couldn't read that photo");
+  return { data: toBase64(await blob.arrayBuffer()), width: canvas.width, height: canvas.height };
+}
+
+/** A picked photo, ready to send: at most 2048 px, re-encoded as JPEG (which
+ * drops EXIF, location included), plus a tiny preview. */
+export async function preparePhoto(file: File) {
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    throw new Error("That photo's format isn't supported yet. Try a JPEG or PNG.");
+  }
+  const full = await encode(bitmap, 2048, 0.85);
+  const preview = await encode(bitmap, 24, 0.5);
+  bitmap.close();
+  return { jpeg: full.data, width: full.width, height: full.height, preview: preview.data };
 }
 
 /** "4:52 PM" today, "Mon" this week, "Nov 30" before that. */
@@ -104,7 +181,17 @@ let fakeGranted = false;
 let fakeCancelled = false;
 const fakeListeners = new Set<() => void>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const fakeChat: Chat = { id: 'chat-avery', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery' };
+const fakeChat: Chat = {
+  id: 'chat-avery',
+  kind: 'dm',
+  peer_handle: 'AveryQuinn',
+  title: 'Avery',
+  space: null,
+  notify: 'all',
+  save_photos: false,
+};
+const fakeSpace: Chat = { ...fakeChat, id: 'space-1', kind: 'space', peer_handle: null, title: 'Household' };
+const fakeGeneral: Chat = { ...fakeChat, id: 'chan-1', kind: 'channel', peer_handle: null, title: 'general', space: 'space-1' };
 const minute = 60_000;
 const fakeMessages: Message[] = [
   ['AveryQuinn', 'Are we still doing tacos tonight?', 6, false],
@@ -119,6 +206,8 @@ const fakeMessages: Message[] = [
   sent_at: Date.now() - (ago as number) * minute,
   outgoing: outgoing as boolean,
   state: 'sent',
+  mentions: [],
+  photo: null,
 }));
 let fakeUnread = 1;
 
@@ -153,7 +242,16 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
     case 'push_test':
       return { scheduled_in: 15, push: true };
     case 'chats':
-      return [{ chat: fakeChat, last: fakeMessages[fakeMessages.length - 1], unread: fakeUnread }];
+      return [
+        { chat: fakeGeneral, last: null, unread: 0, space_title: 'Household' },
+        { chat: fakeChat, last: fakeMessages[fakeMessages.length - 1], unread: fakeUnread, space_title: null },
+      ];
+    case 'spaces':
+      return [fakeSpace];
+    case 'members':
+      return ['AveryQuinn', 'aaron'];
+    case 'chat_info':
+      return [fakeChat, fakeGeneral, fakeSpace].find((c) => c.id === a.chat) ?? fakeChat;
     case 'messages':
       fakeUnread = 0;
       return fakeMessages.filter((m) => m.chat === a.chat);
@@ -169,6 +267,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         sent_at: Date.now(),
         outgoing: true,
         state: 'pending',
+        mentions: [],
+        photo: null,
       };
       fakeMessages.push(message);
       setTimeout(() => {

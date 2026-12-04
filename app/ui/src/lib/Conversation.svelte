@@ -1,21 +1,39 @@
 <script lang="ts">
-  // Design screen 5: a DM. Sending shows a clock (in the outbox), then one
-  // check once the server has it; a failed message is outlined in red, tap
-  // to retry.
+  // Design screens 5 (a DM) and 6 (a channel). Sending shows a clock (in the
+  // outbox), then one check once the server has it; a failed message is
+  // outlined in red, tap to retry. In a channel: who sent what, and
+  // @mentions of you get a teal edge. Photos load (decrypt) when shown.
   import { tick } from 'svelte';
   import Icon from './Icon.svelte';
-  import { call, chatName, type Chat, type Message } from './backend.ts';
+  import PhotoBubble from './PhotoBubble.svelte';
+  import { call, chatName, mentionParts, preparePhoto, type Chat, type Message } from './backend.ts';
 
   let {
     chat,
     messages,
+    me,
+    spaceTitle,
     onback,
     onsent,
-  }: { chat: Chat; messages: Message[]; onback: () => void; onsent: (m: Message) => void } = $props();
+    oninfo,
+    onphoto,
+  }: {
+    chat: Chat;
+    messages: Message[];
+    me: string;
+    spaceTitle: string | null;
+    onback: () => void;
+    onsent: (m: Message) => void;
+    oninfo: () => void;
+    onphoto: (m: Message) => void;
+  } = $props();
 
   let text = $state('');
   let error = $state('');
+  let uploading = $state(false);
   let list: HTMLElement | undefined = $state();
+  let picker: HTMLInputElement | undefined = $state();
+  const channel = $derived(chat.kind === 'channel');
 
   function time(ms: number) {
     return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -28,6 +46,10 @@
     const yesterday = new Date(today.getTime() - 86_400_000);
     if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
     return date.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
+  }
+
+  function mentionsMe(m: Message) {
+    return !m.outgoing && m.mentions.some((h) => h.toLowerCase() === me.toLowerCase());
   }
 
   // Keep the newest message in view.
@@ -50,6 +72,25 @@
     }
   }
 
+  async function sendPhoto(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    error = '';
+    uploading = true;
+    try {
+      const photo = await preparePhoto(file);
+      const caption = text.trim();
+      onsent(await call('send_photo', { chat: chat.id, caption, ...photo }));
+      text = '';
+    } catch (e) {
+      error = (e as { message?: string })?.message ?? "Couldn't send the photo.";
+    } finally {
+      uploading = false;
+    }
+  }
+
   async function retry(m: Message) {
     if (m.state === 'failed') await call('retry', { message: m.id });
   }
@@ -57,11 +98,23 @@
 
 <header class="bar">
   <button class="iconbtn" onclick={onback} aria-label="Back to chats"><Icon name="back" /></button>
-  <span class="av small">{chatName(chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
-  <span class="who">
-    <h1>{chatName(chat)}</h1>
-    <span class="sub"><Icon name="lock" size={12} /> Encrypted{chat.peer_handle ? ` · @${chat.peer_handle}` : ''}</span>
-  </span>
+  <button class="who" onclick={oninfo} aria-label="Chat settings">
+    {#if channel}
+      <span class="badge"><Icon name="hash" size={18} /></span>
+    {:else}
+      <span class="av small">{chatName(chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
+    {/if}
+    <span class="names">
+      <h1>{channel ? `# ${chat.title}` : chatName(chat)}</h1>
+      <span class="sub">
+        <Icon name="lock" size={12} />
+        {#if channel}{spaceTitle ?? 'Space'}{:else}Encrypted{chat.peer_handle ? ` · @${chat.peer_handle}` : ''}{/if}
+      </span>
+    </span>
+  </button>
+  <button class="iconbtn" onclick={oninfo} aria-label="Notifications for this chat">
+    <Icon name={chat.notify === 'all' ? 'bell' : 'bell-off'} />
+  </button>
 </header>
 
 <div class="convo" bind:this={list}>
@@ -72,11 +125,23 @@
     <div class="line" class:me={m.outgoing}>
       <button
         class="msg {m.state}"
-        disabled={m.state !== 'failed'}
-        onclick={() => retry(m)}
+        class:mentioned={mentionsMe(m)}
+        class:has-photo={m.photo}
+        disabled={m.state !== 'failed' && !m.photo}
+        onclick={() => (m.state === 'failed' ? retry(m) : m.photo && onphoto(m))}
         aria-label={m.state === 'failed' ? `Not sent: ${m.body}. Tap to retry.` : undefined}
       >
-        <span class="body">{m.body}</span>
+        {#if channel && !m.outgoing && (i === 0 || messages[i - 1].sender_handle !== m.sender_handle || messages[i - 1].outgoing)}
+          <span class="sender">{m.sender_handle}</span>
+        {/if}
+        {#if m.photo}<PhotoBubble message={m} />{/if}
+        {#if m.body}
+          <span class="body">
+            {#each mentionParts(m.body) as part, j (j)}
+              {#if part.mention}<span class="mention">{part.text}</span>{:else}{part.text}{/if}
+            {/each}
+          </span>
+        {/if}
         <span class="t">
           {#if m.outgoing && m.state === 'pending'}
             Sending <Icon name="clock" size={12} />
@@ -91,17 +156,24 @@
     </div>
   {/each}
   {#if messages.length === 0}
-    <p class="fine start">Say hi to {chatName(chat)}. Only the two of you can read this chat.</p>
+    <p class="fine start">
+      {channel ? `This is the start of #${chat.title}.` : `Say hi to ${chatName(chat)}.`} Only people in it can read it.
+    </p>
   {/if}
 </div>
 
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
+  {#if uploading}<p class="fine">Encrypting and uploading the photo…</p>{/if}
   <div class="fields">
+    <button type="button" class="round" onclick={() => picker?.click()} aria-label="Send a photo" disabled={uploading}>
+      <Icon name="image" />
+    </button>
+    <input bind:this={picker} type="file" accept="image/*" hidden onchange={sendPhoto} />
     <textarea
       bind:value={text}
       rows="1"
-      placeholder="Message {chatName(chat)}"
+      placeholder="Message {channel ? `#${chat.title}` : chatName(chat)}"
       aria-label="Message"
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey && window.matchMedia('(pointer: fine)').matches) {
@@ -119,8 +191,8 @@
     flex: none;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 12px 10px;
+    gap: 6px;
+    padding: 8px 8px 10px;
     border-bottom: 1px solid var(--line-soft);
   }
   .iconbtn {
@@ -134,6 +206,23 @@
     place-items: center;
     flex: none;
   }
+  .who {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border: 0;
+    background: none;
+    color: inherit;
+    text-align: left;
+    padding: 0;
+  }
+  .names {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .av.small {
     width: 32px;
     height: 32px;
@@ -141,12 +230,17 @@
     background: var(--coll-plum-soft);
     color: var(--coll-plum);
   }
-  .who {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
+  .badge {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    background: var(--teal-soft);
+    color: var(--teal);
   }
-  .who h1 {
+  .names h1 {
     margin: 0;
     font-size: 1.05rem;
     line-height: 1.2;
@@ -203,9 +297,39 @@
   .msg:disabled {
     opacity: 1;
   }
+  .msg.has-photo {
+    padding: 4px 4px 6px;
+    cursor: pointer;
+  }
+  .msg.has-photo .body,
+  .msg.has-photo .sender {
+    padding: 4px 8px 0;
+  }
+  .msg.has-photo .t {
+    padding: 0 8px;
+  }
+  .msg.mentioned {
+    border-color: var(--teal);
+    box-shadow: inset 3px 0 0 var(--teal);
+  }
+  .sender {
+    font: 800 0.74rem/1.3 var(--font-ui);
+    color: var(--coll-plum);
+  }
   .body {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .mention {
+    background: var(--mark);
+    color: var(--teal-strong);
+    border-radius: 6px;
+    padding: 0 3px;
+    font-weight: 700;
+  }
+  .me .mention {
+    background: rgba(255, 255, 255, 0.22);
+    color: inherit;
   }
   .t {
     display: flex;
@@ -229,7 +353,6 @@
     opacity: 0.85;
   }
   .me .msg.pending {
-    background: var(--teal);
     opacity: 0.6;
   }
   .me .msg.failed {
@@ -237,6 +360,7 @@
     color: var(--ink);
     border: 1.5px solid var(--danger);
     cursor: pointer;
+    opacity: 1;
   }
   .me .msg.failed .t {
     color: var(--danger);
@@ -271,6 +395,7 @@
     font: 500 0.95rem/1.35 var(--font-ui);
     color: var(--ink);
     outline: none;
+    min-width: 0;
   }
   textarea:focus {
     border-color: var(--teal);
@@ -281,12 +406,15 @@
     border-radius: 50%;
     display: grid;
     place-items: center;
-    border: 0;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink-soft);
     flex: none;
   }
   .send {
     background: var(--teal);
     color: var(--on-teal);
+    border: 0;
   }
   .send:disabled {
     opacity: 0.5;
