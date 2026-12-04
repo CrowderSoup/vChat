@@ -13,6 +13,7 @@ dependencies = [
     "pyroscope-io==1.4.0",
     "google-auth>=2.35",
     "requests>=2.32",
+    "boto3>=1.36",
 ]
 
 [dependency-groups]

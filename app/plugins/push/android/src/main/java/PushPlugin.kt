@@ -2,6 +2,7 @@ package com.crowdersoup.vchat.push
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.webkit.WebView
@@ -23,6 +24,32 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         // Before Rust opens the vChat core, which signs with this key.
         PushBridge.ensureKeys()
+        remember(activity.intent)
+    }
+
+    // A notification tapped while the app was running.
+    override fun onNewIntent(intent: Intent) {
+        remember(intent)
+    }
+
+    private fun remember(intent: Intent?) {
+        intent?.getStringExtra(Notifications.EXTRA_OPEN_CHAT)?.let {
+            openChat = it
+            intent.removeExtra(Notifications.EXTRA_OPEN_CHAT)
+        }
+    }
+
+    /** The chat a tapped notification asked to open, once. */
+    @Command
+    fun takeOpenChat(invoke: Invoke) {
+        val result = JSObject()
+        result.put("chat", openChat ?: "")
+        openChat = null
+        invoke.resolve(result)
+    }
+
+    companion object {
+        @Volatile private var openChat: String? = null
     }
 
     @Command

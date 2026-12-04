@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Get vChat{% endblock %}
+{% block card %}
+  <h1>Get vChat</h1>
+  {% if release %}
+    <p class="muted">The Android app, version <b>{{ release.version }}</b>.</p>
+    <a class="button primary" href="{% url 'app-latest' %}">Download for Android</a>
+    <p class="small">Open the file on your phone and allow installing from this source when asked. Then open vChat and sign in as @{{ request.user.handle }}.</p>
+    <div class="who" style="display:block">
+      <b>Updates with Obtainium</b>
+      <p class="small">In Obtainium: Add app → paste this link → Source: HTML. It's yours alone; it only downloads the app.</p>
+      <input type="text" readonly value="{{ obtainium }}" onclick="this.select()" style="font-size:.8rem;letter-spacing:0;text-transform:none;height:44px">
+    </div>
+  {% else %}
+    <p class="notice">No app has been published here yet.</p>
+  {% endif %}
+{% endblock %}

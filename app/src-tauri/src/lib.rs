@@ -421,6 +421,16 @@ async fn sync_now(window: WebviewWindow, state: State<'_, AppState>) -> Result<(
     Ok(())
 }
 
+/// The chat a tapped notification asked to open, if any (once).
+#[tauri::command]
+async fn take_open_chat(window: WebviewWindow) -> Result<Option<String>, Failure> {
+    main_window(&window)?;
+    let app = window.app_handle().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || app.push().take_open_chat())
+        .await
+        .unwrap_or(None))
+}
+
 /// The app came to the front (true) or went to the background (false).
 #[tauri::command]
 fn set_live(window: WebviewWindow, state: State<'_, AppState>, on: bool) -> Result<(), Failure> {
@@ -496,7 +506,8 @@ pub fn run() {
             send,
             retry,
             sync_now,
-            set_live
+            set_live,
+            take_open_chat
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

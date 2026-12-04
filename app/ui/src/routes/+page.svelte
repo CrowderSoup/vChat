@@ -49,6 +49,17 @@
     }
   }
 
+  /** A tapped notification asked to open a chat. */
+  async function openFromNotification() {
+    if (status?.state !== 'signed_in') return;
+    const chat = await call('take_open_chat');
+    if (!chat) return;
+    await reload();
+    tab = 'chats';
+    newChat = false;
+    await open(chat);
+  }
+
   function setLive(on: boolean) {
     if (status?.state === 'signed_in') call('set_live', { on });
   }
@@ -62,6 +73,7 @@
       await reload();
       await refreshPush();
       setLive(document.visibilityState === 'visible');
+      await openFromNotification();
     })();
     // On screen: a live connection to the server. Hidden: close it, so
     // push notifications take over.
@@ -70,7 +82,7 @@
       setLive(visible);
       if (visible) {
         refreshPush();
-        reload();
+        reload().then(openFromNotification);
       }
     };
     document.addEventListener('visibilitychange', onVisible);

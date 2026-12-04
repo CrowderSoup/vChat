@@ -23,5 +23,6 @@ urlpatterns = [
     path("", include("apps.devices.urls")),
     path("", include("apps.push.urls")),
     path("", include("apps.mls.urls")),
+    path("", include("apps.releases.urls")),
     path("admin/", admin.site.urls),
 ]

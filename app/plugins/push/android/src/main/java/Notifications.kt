@@ -15,6 +15,7 @@ import org.json.JSONArray
 
 object Notifications {
     private const val CHANNEL = "messages"
+    const val EXTRA_OPEN_CHAT = "vchat_open_chat"
 
     private fun channel(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return
@@ -69,9 +70,6 @@ object Notifications {
         if (!manager.areNotificationsEnabled()) return
 
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
-        val open = launch?.let {
-            PendingIntent.getActivity(context, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        }
         for (i in 0 until items.length()) {
             val item = items.getJSONObject(i)
             // Lock-screen previews are off by default (plan decision 11): with
@@ -83,6 +81,11 @@ object Notifications {
                 .build()
             val chat = item.optString("chat")
             val id = item.optInt("id", i)
+            // Tapping it opens this chat (PushPlugin.takeOpenChat).
+            val open = launch?.let {
+                val intent = Intent(it).putExtra(EXTRA_OPEN_CHAT, chat)
+                PendingIntent.getActivity(context, id, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            }
             val builder = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_vchat)
                 .setColor(0xFF0F766E.toInt())

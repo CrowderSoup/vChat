@@ -45,6 +45,7 @@ type Commands = {
   retry: [{ message: string }, null];
   sync_now: [Record<string, never>, null];
   set_live: [{ on: boolean }, null];
+  take_open_chat: [Record<string, never>, string | null];
 };
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

@@ -77,6 +77,7 @@ jobs:
       BLOB_SECRET_ACCESS_KEY: ${{ secrets.BLOB_SECRET_ACCESS_KEY }}
       # Base64 of the Firebase service account JSON. Empty: no wake-ups.
       FCM_SERVICE_ACCOUNT: ${{ secrets.FCM_SERVICE_ACCOUNT }}
+      RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
       # Optional: empty sends nothing to GlitchTip or Pyroscope.
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       PYROSCOPE_PASSWORD: ${{ secrets.PYROSCOPE_PASSWORD }}

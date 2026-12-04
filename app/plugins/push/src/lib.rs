@@ -26,6 +26,12 @@ struct TokenResponse {
 
 #[cfg(target_os = "android")]
 #[derive(Debug, Deserialize)]
+struct OpenChatResponse {
+    chat: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
 struct PermissionResponse {
     granted: bool,
 }
@@ -57,6 +63,15 @@ impl<R: Runtime> Push<R> {
             .map_err(|e| e.to_string())
     }
 
+    /// The chat a tapped notification asked to open, once.
+    pub fn take_open_chat(&self) -> Option<String> {
+        self.handle
+            .run_mobile_plugin::<OpenChatResponse>("takeOpenChat", ())
+            .ok()
+            .map(|r| r.chat)
+            .filter(|c| !c.is_empty())
+    }
+
     /// Ask for the notification permission (Android 13+). Returns at once;
     /// check `permission` again when the app comes back to the front.
     pub fn request_permission(&self) -> Result<(), String> {
@@ -77,6 +92,9 @@ impl<R: Runtime> Push<R> {
     }
     pub fn request_permission(&self) -> Result<(), String> {
         Ok(())
+    }
+    pub fn take_open_chat(&self) -> Option<String> {
+        None
     }
 }
 

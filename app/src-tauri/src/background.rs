@@ -21,10 +21,10 @@ fn runtime() -> Option<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().ok()
 }
 
-/// A stable notification id for a message.
-fn notice_id(message_id: &str) -> i32 {
+/// A stable notification id for a chat.
+fn notice_id(key: &str) -> i32 {
     let mut hash: u32 = 2166136261;
-    for b in message_id.bytes() {
+    for b in key.bytes() {
         hash = (hash ^ b as u32).wrapping_mul(16777619);
     }
     (hash & 0x7fff_ffff) as i32
@@ -46,8 +46,9 @@ pub fn on_wake(data_dir: &Path) -> String {
         Ok(events
             .into_iter()
             .filter_map(|event| match event {
+                // One notification per chat: a newer message replaces it.
                 Event::Message { message } if !message.outgoing => Some(Notice {
-                    id: notice_id(&message.id),
+                    id: notice_id(&message.chat),
                     title: titles.get(&message.chat).cloned().unwrap_or(message.sender_handle),
                     body: message.body,
                     chat: message.chat,

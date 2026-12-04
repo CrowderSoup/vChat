@@ -22,3 +22,7 @@ SECURE_HSTS_SECONDS = 0
 ALLOWED_HOSTS = ["testserver", "localhost"]
 PUBLIC_URL = "https://vchat.example"
 FCM_SERVICE_ACCOUNT = ""
+BLOB_BUCKET = ""
+BLOB_ACCESS_KEY_ID = ""
+BLOB_LOCAL_DIR = tempfile.mkdtemp(prefix="vchat-blobs-")
+RELEASE_UPLOAD_KEY = "test-release-key"

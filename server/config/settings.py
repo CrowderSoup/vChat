@@ -48,6 +48,7 @@ INSTALLED_APPS = [
     "apps.devices.apps.DevicesConfig",
     "apps.push.apps.PushConfig",
     "apps.mls.apps.MlsConfig",
+    "apps.releases.apps.ReleasesConfig",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -180,6 +181,18 @@ PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
 # how often the phone may ask whether it was approved.
 DEVICE_LOGIN_TTL_SECONDS = env.int("DEVICE_LOGIN_TTL_SECONDS", default=600)
 DEVICE_LOGIN_INTERVAL_SECONDS = env.int("DEVICE_LOGIN_INTERVAL_SECONDS", default=3)
+# The vChat bucket (apps/blobs/storage.py): encrypted photos and app releases.
+BLOB_BUCKET = env("BLOB_BUCKET", default="")
+BLOB_ENDPOINT = env("BLOB_ENDPOINT", default="https://sfo3.digitaloceanspaces.com")
+BLOB_REGION = env("BLOB_REGION", default="sfo3")
+BLOB_ACCESS_KEY_ID = env("BLOB_ACCESS_KEY_ID", default="")
+BLOB_SECRET_ACCESS_KEY = env("BLOB_SECRET_ACCESS_KEY", default="")
+BLOB_LOCAL_DIR = env("BLOB_LOCAL_DIR", default=str(BASE_DIR / "var" / "blobs"))
+# CI's key for publishing an APK to the download page (apps/releases).
+RELEASE_UPLOAD_KEY = env("RELEASE_UPLOAD_KEY", default="")
+# The biggest APK the server accepts.
+RELEASE_MAX_BYTES = 200 * 1024 * 1024
+
 # The Firebase service account that sends wake-ups (apps/push/fcm.py): its
 # JSON, or the JSON base64-encoded (how the deploy passes it, so its quotes and
 # newlines survive Kamal's env file). Empty: nothing is sent.

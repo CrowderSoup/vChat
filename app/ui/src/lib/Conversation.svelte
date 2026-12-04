@@ -246,7 +246,8 @@
   }
   .composer {
     flex: none;
-    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    /* Old WebViews report no inset: clear the gesture bar anyway. */
+    padding: 8px 10px max(calc(10px + env(safe-area-inset-bottom, 0px)), 22px);
     display: grid;
     gap: 8px;
     border-top: 1px solid var(--line-soft);

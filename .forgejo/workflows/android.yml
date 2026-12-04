@@ -106,3 +106,12 @@ jobs:
             -F "attachment=@vchat-$VERSION.apk;type=application/vnd.android.package-archive" \
             "$API/releases/$id/assets?name=vchat-$VERSION.apk" > /dev/null
           echo "Published v$VERSION"
+      - name: Publish to the download page (vchat.crowdersoup.com/app)
+        env:
+          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
+        run: |
+          test -n "$RELEASE_UPLOAD_KEY" || { echo "No RELEASE_UPLOAD_KEY: skipping"; exit 0; }
+          curl -fsS -X POST -H "X-Release-Key: $RELEASE_UPLOAD_KEY" \
+            -F "apk=@vchat-$VERSION.apk;type=application/vnd.android.package-archive" \
+            --form-string "version=$VERSION" --form-string "version_code=${{ github.run_number }}" \
+            https://vchat.crowdersoup.com/api/releases
