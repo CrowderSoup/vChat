@@ -225,10 +225,12 @@
     border-bottom-right-radius: 6px;
   }
   .me .msg .t {
-    color: color-mix(in srgb, var(--on-teal) 75%, transparent);
+    color: var(--on-teal);
+    opacity: 0.85;
   }
   .me .msg.pending {
-    background: color-mix(in srgb, var(--teal) 55%, var(--paper));
+    background: var(--teal);
+    opacity: 0.6;
   }
   .me .msg.failed {
     background: var(--card);

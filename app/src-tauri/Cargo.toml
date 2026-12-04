@@ -31,6 +31,8 @@ openmls_traits = "=0.6.0"
 # The push service calls into Rust with no window open (src/android_push.rs).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.21.1"
+# log::info! etc. to logcat, tag "vChat".
+android_logger = "0.14"
 
 [profile.release]
 debug = "line-tables-only"

@@ -18,6 +18,7 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onWake<'local>
     _class: JClass<'local>,
     data_dir: JString<'local>,
 ) -> jstring {
+    crate::init_logging();
     let dir = PathBuf::from(string(&mut env, &data_dir));
     let json = catch_unwind(AssertUnwindSafe(|| crate::background::on_wake(&dir))).unwrap_or_else(|_| "[]".into());
     env.new_string(json)

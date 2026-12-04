@@ -447,8 +447,19 @@ fn platform() -> &'static str {
     }
 }
 
+/// Rust's logs to logcat (tag "vChat") on Android. Never log a token.
+pub(crate) fn init_logging() {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("vChat"),
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_logging();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_vchat_push::init())
