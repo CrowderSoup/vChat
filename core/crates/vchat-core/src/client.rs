@@ -1,14 +1,21 @@
 //! A signed-in device: its MLS groups, its chats, and the server.
 //!
-//! One MLS group per chat; a DM is a two-member group (one member per
-//! device). The server orders commits per group: a commit or message is sent
-//! for the group's current epoch, and if someone else got there first the
-//! server answers 409, this device syncs (processing their commit) and tries
-//! again. A device never applies its own commit until the server accepted it.
+//! One MLS group per chat. A DM is a two-person group; a **space**
+//! ("Household") is a hidden roster group of its members, and each of its
+//! **channels** is its own group with the same members. Every device is its
+//! own member. What a chat is (DM, space, channel; its name; a channel's
+//! space) travels inside the group as a `chat.info` message, so the server
+//! never learns it.
+//!
+//! The server orders commits per group: a commit or message is sent for the
+//! group's current epoch, and if someone else got there first the server
+//! answers 409, this device syncs (processing their commit) and tries again.
+//! A device never applies its own commit until the server accepted it.
 
 use crate::api::{b64, unb64, Api, CommitRequest, Envelope};
-use crate::envelope::{now_ms, AppMessage};
+use crate::envelope::{now_ms, AppMessage, ChatInfo, PhotoRef};
 use crate::error::{mls, Error, Result};
+use crate::photo;
 use crate::signer::DeviceSigner;
 use crate::store::Store;
 use crate::CIPHERSUITE;
@@ -17,7 +24,8 @@ use openmls::prelude::*;
 use openmls_traits::OpenMlsProvider;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// How many past epochs' keys to keep, so a message sent just before a
 /// commit still decrypts after it.
@@ -28,13 +36,23 @@ const KEY_PACKAGE_BATCH: usize = 20;
 /// Tries for a send or commit that keeps losing the race.
 const ATTEMPTS: usize = 4;
 
+const CHAT_COLS: &str = "group_id, kind, peer_handle, title, space, notify, save_photos";
+const MESSAGE_COLS: &str = "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Chat {
     /// Base64 of the MLS group id.
     pub id: String,
+    /// "dm", "space" (a space's roster, not shown as a chat) or "channel".
     pub kind: String,
     pub peer_handle: Option<String>,
     pub title: Option<String>,
+    /// A channel's space.
+    pub space: Option<String>,
+    /// "all", "mentions" or "none".
+    pub notify: String,
+    /// Save this chat's incoming photos to the phone (off by default).
+    pub save_photos: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -43,11 +61,14 @@ pub struct Message {
     pub chat: String,
     pub sender_handle: String,
     pub body: String,
+    /// "text" or "photo" (body = caption).
     pub kind: String,
     pub sent_at: i64,
     pub outgoing: bool,
     /// Outgoing: "pending" (in the outbox), "sent", or "failed". Incoming: "sent".
     pub state: String,
+    pub mentions: Vec<String>,
+    pub photo: Option<PhotoRef>,
 }
 
 /// A chat for the chat list: its newest message and how many are unread.
@@ -56,6 +77,8 @@ pub struct ChatSummary {
     pub chat: Chat,
     pub last: Option<Message>,
     pub unread: u32,
+    /// A channel's space's name.
+    pub space_title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -74,6 +97,14 @@ pub struct Client<S: DeviceSigner> {
     signer: S,
     handle: String,
     device_id: String,
+    photos: PathBuf,
+}
+
+/// Someone's devices, ready to be added to a group.
+struct Invitee {
+    handle: String,
+    devices: Vec<String>,
+    key_packages: Vec<KeyPackage>,
 }
 
 impl<S: DeviceSigner> Client<S> {
@@ -93,12 +124,14 @@ impl<S: DeviceSigner> Client<S> {
                 (me.user.handle, me.device.id)
             }
         };
+        let photos = db.parent().unwrap_or(Path::new(".")).join("photos");
         let mut client = Self {
             store,
             api,
             signer,
             handle,
             device_id,
+            photos,
         };
         match client.register() {
             Ok(()) | Err(Error::Network(_)) => Ok(client),
@@ -175,63 +208,36 @@ impl<S: DeviceSigner> Client<S> {
             .build()
     }
 
-    // --- chats --------------------------------------------------------------
+    // --- people -------------------------------------------------------------
 
-    /// Start a DM with `handle` (every one of their devices), or return the
-    /// one we already have.
-    pub fn start_dm(&mut self, handle: &str) -> Result<Chat> {
-        if handle.eq_ignore_ascii_case(&self.handle) {
-            return Err(Error::NoSuchUser(handle.into()));
-        }
-        if let Some(chat) = self.chats()?.into_iter().find(|c| {
-            c.kind == "dm" && c.peer_handle.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(handle))
-        }) {
-            return Ok(chat);
-        }
+    /// One fresh key package for each of `handle`'s devices (or just
+    /// `only` of them), checked against the keys their devices registered.
+    fn invitee(&self, handle: &str, only: Option<&BTreeSet<String>>) -> Result<Invitee> {
         let user = self.api.user(handle)?;
         let claimed = self.api.claim_key_packages(&user.handle)?;
-        if claimed.is_empty() {
-            return Err(Error::NoSuchUser(handle.into()));
-        }
-        let mut key_packages = Vec::new();
-        let mut devices = Vec::new();
+        let mut invitee = Invitee {
+            handle: user.handle.clone(),
+            devices: Vec::new(),
+            key_packages: Vec::new(),
+        };
         for item in &claimed {
+            if only.is_some_and(|set| !set.contains(&item.device_id)) {
+                continue;
+            }
             let device = user
                 .devices
                 .iter()
                 .find(|d| d.id == item.device_id)
                 .ok_or_else(|| Error::BadKey(format!("unknown device {}", item.device_id)))?;
-            key_packages.push(self.verify_key_package(&user.handle, device, &item.key_package)?);
-            devices.push(item.device_id.clone());
+            invitee
+                .key_packages
+                .push(self.verify_key_package(&user.handle, device, &item.key_package)?);
+            invitee.devices.push(item.device_id.clone());
         }
-
-        let mut group_id = [0u8; 16];
-        getrandom::getrandom(&mut group_id).map_err(|e| Error::Mls(e.to_string()))?;
-        self.api.create_group(&group_id)?;
-        let mut group = MlsGroup::builder()
-            .with_group_id(GroupId::from_slice(&group_id))
-            .ciphersuite(CIPHERSUITE)
-            .use_ratchet_tree_extension(true)
-            .max_past_epochs(MAX_PAST_EPOCHS)
-            .build(&self.store.provider, &self.signer, self.credential())
-            .map_err(mls)?;
-        let (commit, welcome, _) = group
-            .add_members(&self.store.provider, &self.signer, &key_packages)
-            .map_err(mls)?;
-        let request = CommitRequest {
-            group_id: b64(&group_id),
-            epoch: group.epoch().as_u64(),
-            commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
-            welcome: Some(b64(&welcome.tls_serialize_detached().map_err(mls)?)),
-            add_devices: &devices,
-            remove_devices: &[],
-        };
-        if let Err(e) = self.api.commit(&request) {
-            let _ = group.clear_pending_commit(self.store.provider.storage());
-            return Err(e);
+        if invitee.devices.is_empty() {
+            return Err(Error::NoSuchUser(handle.into()));
         }
-        group.merge_pending_commit(&self.store.provider).map_err(mls)?;
-        self.save_chat(&group_id, "dm", Some(&user.handle), Some(&user.display_name))
+        Ok(invitee)
     }
 
     /// A key package from the server must be for the device the server says,
@@ -256,47 +262,325 @@ impl<S: DeviceSigner> Client<S> {
         Ok(key_package)
     }
 
-    fn save_chat(&self, group_id: &[u8], kind: &str, peer: Option<&str>, title: Option<&str>) -> Result<Chat> {
-        self.store.db.execute(
-            "INSERT OR IGNORE INTO vchat_chats (group_id, kind, peer_handle, title, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![group_id, kind, peer, title, now_ms()],
-        )?;
-        Ok(Chat {
-            id: b64(group_id),
-            kind: kind.into(),
-            peer_handle: peer.map(Into::into),
-            title: title.map(Into::into),
-        })
+    /// Everyone in a group but this device: handle → device ids.
+    fn group_members(&self, group_id: &[u8]) -> Result<Vec<(String, String)>> {
+        let group = self.load(group_id)?;
+        let mut members = Vec::new();
+        for member in group.members() {
+            if let Some(id) = identity_of(&member.credential) {
+                if let Some((handle, device)) = id.split_once('/') {
+                    if device != self.device_id {
+                        members.push((handle.to_string(), device.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(members)
     }
 
-    pub fn chats(&self) -> Result<Vec<Chat>> {
+    // --- making groups ------------------------------------------------------------
+
+    /// A new group with these people in it (none is fine: a space before
+    /// anyone joins), announced with `info`.
+    fn new_group(&mut self, invitees: Vec<Invitee>, info: ChatInfo) -> Result<Chat> {
+        let mut group_id = [0u8; 16];
+        getrandom::getrandom(&mut group_id).map_err(|e| Error::Mls(e.to_string()))?;
+        self.api.create_group(&group_id)?;
+        let mut group = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&group_id))
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(MAX_PAST_EPOCHS)
+            .build(&self.store.provider, &self.signer, self.credential())
+            .map_err(mls)?;
+        let key_packages: Vec<KeyPackage> = invitees.iter().flat_map(|i| i.key_packages.clone()).collect();
+        if !key_packages.is_empty() {
+            let devices: Vec<String> = invitees.iter().flat_map(|i| i.devices.clone()).collect();
+            let (commit, welcome, _) = group
+                .add_members(&self.store.provider, &self.signer, &key_packages)
+                .map_err(mls)?;
+            let request = CommitRequest {
+                group_id: b64(&group_id),
+                epoch: group.epoch().as_u64(),
+                commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
+                welcome: Some(b64(&welcome.tls_serialize_detached().map_err(mls)?)),
+                add_devices: &devices,
+                remove_devices: &[],
+            };
+            if let Err(e) = self.api.commit(&request) {
+                let _ = group.clear_pending_commit(self.store.provider.storage());
+                return Err(e);
+            }
+            group.merge_pending_commit(&self.store.provider).map_err(mls)?;
+        }
+        let peer = (info.kind == "dm").then(|| invitees.first().map(|i| i.handle.clone())).flatten();
+        let chat = self.save_chat(&group_id, &info, peer.as_deref())?;
+        if !key_packages.is_empty() {
+            self.send_info(&group_id, &info)?;
+        }
+        Ok(chat)
+    }
+
+    fn send_info(&mut self, group_id: &[u8], info: &ChatInfo) -> Result<()> {
+        let payload = serde_json::to_vec(&AppMessage::info(info.clone())).map_err(|e| Error::Mls(e.to_string()))?;
+        self.send_payload(group_id, &payload)
+    }
+
+    /// Add people (all their devices) to an existing group.
+    fn add_to_group(&mut self, group_id: &[u8], handle: &str, only: Option<&BTreeSet<String>>) -> Result<()> {
+        for attempt in 0..ATTEMPTS {
+            let invitee = self.invitee(handle, only)?;
+            let mut group = self.load(group_id)?;
+            let (commit, welcome, _) = group
+                .add_members(&self.store.provider, &self.signer, &invitee.key_packages)
+                .map_err(mls)?;
+            let request = CommitRequest {
+                group_id: b64(group_id),
+                epoch: group.epoch().as_u64(),
+                commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
+                welcome: Some(b64(&welcome.tls_serialize_detached().map_err(mls)?)),
+                add_devices: &invitee.devices,
+                remove_devices: &[],
+            };
+            match self.api.commit(&request) {
+                Ok(()) => {
+                    group.merge_pending_commit(&self.store.provider).map_err(mls)?;
+                    return Ok(());
+                }
+                Err(Error::Conflict) if attempt + 1 < ATTEMPTS => {
+                    group.clear_pending_commit(self.store.provider.storage()).map_err(mls)?;
+                    self.sync_inner()?;
+                }
+                Err(e) => {
+                    let _ = group.clear_pending_commit(self.store.provider.storage());
+                    return Err(e);
+                }
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    // --- chats ----------------------------------------------------------------
+
+    /// Start a DM with `handle` (every one of their devices), or return the
+    /// one we already have.
+    pub fn start_dm(&mut self, handle: &str) -> Result<Chat> {
+        if handle.eq_ignore_ascii_case(&self.handle) {
+            return Err(Error::NoSuchUser(handle.into()));
+        }
+        if let Some(chat) = self.chats()?.into_iter().find(|c| {
+            c.kind == "dm" && c.peer_handle.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(handle))
+        }) {
+            return Ok(chat);
+        }
+        let invitee = self.invitee(handle, None)?;
+        let title = self.api.user(&invitee.handle).ok().map(|u| u.display_name);
+        let mut chat = self.new_group(
+            vec![invitee],
+            ChatInfo {
+                kind: "dm".into(),
+                title: None,
+                space: None,
+            },
+        )?;
+        if let Some(title) = title {
+            self.store
+                .db
+                .execute("UPDATE vchat_chats SET title = ?1 WHERE group_id = ?2", params![title, unb64(&chat.id)?])?;
+            chat.title = Some(title);
+        }
+        Ok(chat)
+    }
+
+    /// A new space with one channel, #general. Add people with [`Self::add_to_space`].
+    pub fn create_space(&mut self, name: &str) -> Result<Chat> {
+        let space = self.new_group(
+            Vec::new(),
+            ChatInfo {
+                kind: "space".into(),
+                title: Some(name.trim().into()),
+                space: None,
+            },
+        )?;
+        self.create_channel(&space.id, "general")?;
+        Ok(space)
+    }
+
+    pub fn spaces(&self) -> Result<Vec<Chat>> {
+        Ok(self.all_chats()?.into_iter().filter(|c| c.kind == "space").collect())
+    }
+
+    /// A space's channels.
+    pub fn channels(&self, space: &str) -> Result<Vec<Chat>> {
+        Ok(self
+            .all_chats()?
+            .into_iter()
+            .filter(|c| c.kind == "channel" && c.space.as_deref() == Some(space))
+            .collect())
+    }
+
+    /// The people in a space (handles), this device's person included.
+    pub fn space_members(&self, space: &str) -> Result<Vec<String>> {
+        let mut handles: BTreeSet<String> = self
+            .group_members(&unb64(space)?)?
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .collect();
+        handles.insert(self.handle.clone());
+        Ok(handles.into_iter().collect())
+    }
+
+    /// A new channel in a space, with everyone in the space.
+    pub fn create_channel(&mut self, space: &str, name: &str) -> Result<Chat> {
+        let name = name.trim().trim_start_matches('#').to_lowercase().replace(' ', "-");
+        if name.is_empty() || name.len() > 40 {
+            return Err(Error::Mls("channel names are 1–40 characters".into()));
+        }
+        let space_id = unb64(space)?;
+        let mut by_handle: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+        for (handle, device) in self.group_members(&space_id)? {
+            by_handle.entry(handle).or_default().insert(device);
+        }
+        let mut invitees = Vec::new();
+        for (handle, devices) in &by_handle {
+            invitees.push(self.invitee(handle, Some(devices))?);
+        }
+        self.new_group(
+            invitees,
+            ChatInfo {
+                kind: "channel".into(),
+                title: Some(name),
+                space: Some(space.to_string()),
+            },
+        )
+    }
+
+    /// Add someone to a space: to its roster and every channel.
+    pub fn add_to_space(&mut self, space: &str, handle: &str) -> Result<()> {
+        if self.space_members(space)?.iter().any(|h| h.eq_ignore_ascii_case(handle)) {
+            return Ok(());
+        }
+        let space_id = unb64(space)?;
+        let space_chat = self.chat(&space_id)?.ok_or(Error::NoSuchChat)?;
+        self.add_to_group(&space_id, handle, None)?;
+        self.send_info(&space_id, &chat_info(&space_chat))?;
+        for channel in self.channels(space)? {
+            let id = unb64(&channel.id)?;
+            self.add_to_group(&id, handle, None)?;
+            self.send_info(&id, &chat_info(&channel))?;
+        }
+        Ok(())
+    }
+
+    /// Rename a channel or space, for everyone in it.
+    pub fn rename(&mut self, chat: &str, title: &str) -> Result<Chat> {
+        let group_id = unb64(chat)?;
+        let mut current = self.chat(&group_id)?.ok_or(Error::NoSuchChat)?;
+        if current.kind == "dm" {
+            return Err(Error::Mls("a DM can't be renamed".into()));
+        }
+        let title = if current.kind == "channel" {
+            title.trim().trim_start_matches('#').to_lowercase().replace(' ', "-")
+        } else {
+            title.trim().to_string()
+        };
+        current.title = Some(title.clone());
+        self.send_info(&group_id, &chat_info(&current))?;
+        self.store
+            .db
+            .execute("UPDATE vchat_chats SET title = ?1 WHERE group_id = ?2", params![title, group_id])?;
+        Ok(current)
+    }
+
+    /// "all", "mentions" or "none" (stays on this phone).
+    pub fn set_notify(&self, chat: &str, mode: &str) -> Result<()> {
+        if !matches!(mode, "all" | "mentions" | "none") {
+            return Err(Error::Mls("notify is all, mentions or none".into()));
+        }
+        self.store
+            .db
+            .execute("UPDATE vchat_chats SET notify = ?1 WHERE group_id = ?2", params![mode, unb64(chat)?])?;
+        Ok(())
+    }
+
+    pub fn set_save_photos(&self, chat: &str, on: bool) -> Result<()> {
+        self.store.db.execute(
+            "UPDATE vchat_chats SET save_photos = ?1 WHERE group_id = ?2",
+            params![on as i64, unb64(chat)?],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a new incoming message should make a notification.
+    pub fn should_notify(&self, message: &Message) -> Result<bool> {
+        let Some(chat) = self.chat(&unb64(&message.chat)?)? else {
+            return Ok(false);
+        };
+        Ok(!message.outgoing
+            && match chat.notify.as_str() {
+                "none" => false,
+                "mentions" => self.mentions_me(message),
+                _ => true,
+            })
+    }
+
+    pub fn mentions_me(&self, message: &Message) -> bool {
+        message.mentions.iter().any(|h| h.eq_ignore_ascii_case(&self.handle))
+    }
+
+    fn save_chat(&self, group_id: &[u8], info: &ChatInfo, peer: Option<&str>) -> Result<Chat> {
+        let space = info.space.as_deref().map(unb64).transpose()?;
+        self.store.db.execute(
+            "INSERT OR IGNORE INTO vchat_chats (group_id, kind, peer_handle, title, space, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![group_id, info.kind, peer, info.title, space, now_ms()],
+        )?;
+        self.chat(group_id)?.ok_or(Error::NoSuchChat)
+    }
+
+    fn chat(&self, group_id: &[u8]) -> Result<Option<Chat>> {
+        Ok(self
+            .store
+            .db
+            .query_row(
+                &format!("SELECT {CHAT_COLS} FROM vchat_chats WHERE group_id = ?1"),
+                [group_id],
+                row_chat,
+            )
+            .optional()?)
+    }
+
+    fn all_chats(&self) -> Result<Vec<Chat>> {
         let mut statement = self
             .store
             .db
-            .prepare("SELECT group_id, kind, peer_handle, title FROM vchat_chats ORDER BY created_at")?;
-        let rows = statement.query_map([], |r| {
-            Ok(Chat {
-                id: b64(&r.get::<_, Vec<u8>>(0)?),
-                kind: r.get(1)?,
-                peer_handle: r.get(2)?,
-                title: r.get(3)?,
-            })
-        })?;
+            .prepare(&format!("SELECT {CHAT_COLS} FROM vchat_chats ORDER BY created_at"))?;
+        let rows = statement.query_map([], row_chat)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// DMs and channels (not spaces' rosters).
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        Ok(self.all_chats()?.into_iter().filter(|c| c.kind != "space").collect())
+    }
+
+    pub fn chat_info(&self, chat: &str) -> Result<Chat> {
+        self.chat(&unb64(chat)?)?.ok_or(Error::NoSuchChat)
     }
 
     pub fn messages(&self, chat: &str) -> Result<Vec<Message>> {
         let group_id = unb64(chat)?;
-        let mut statement = self.store.db.prepare(
-            "SELECT id, sender_handle, body, kind, sent_at, outgoing, state FROM vchat_messages
-             WHERE group_id = ?1 ORDER BY received_at, rowid",
-        )?;
+        let mut statement = self.store.db.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1 ORDER BY received_at, rowid"
+        ))?;
         let rows = statement.query_map([&group_id], |r| row_message(r, chat))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The chat list: newest activity first.
     pub fn chat_summaries(&self) -> Result<Vec<ChatSummary>> {
+        let spaces: std::collections::HashMap<String, Option<String>> =
+            self.spaces()?.into_iter().map(|s| (s.id, s.title)).collect();
         let mut summaries = Vec::new();
         for chat in self.chats()? {
             let group_id = unb64(&chat.id)?;
@@ -304,8 +588,10 @@ impl<S: DeviceSigner> Client<S> {
                 .store
                 .db
                 .query_row(
-                    "SELECT id, sender_handle, body, kind, sent_at, outgoing, state FROM vchat_messages
-                     WHERE group_id = ?1 ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    &format!(
+                        "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1
+                         ORDER BY received_at DESC, rowid DESC LIMIT 1"
+                    ),
                     [&group_id],
                     |r| row_message(r, &chat.id),
                 )
@@ -315,7 +601,13 @@ impl<S: DeviceSigner> Client<S> {
                 [&group_id],
                 |r| r.get(0),
             )?;
-            summaries.push(ChatSummary { chat, last, unread });
+            let space_title = chat.space.as_ref().and_then(|s| spaces.get(s).cloned().flatten());
+            summaries.push(ChatSummary {
+                chat,
+                last,
+                unread,
+                space_title,
+            });
         }
         summaries.sort_by_key(|s| std::cmp::Reverse(s.last.as_ref().map(|m| m.sent_at).unwrap_or(0)));
         Ok(summaries)
@@ -329,32 +621,99 @@ impl<S: DeviceSigner> Client<S> {
     }
 
     /// Store a message; false if it was already there (delivered twice).
-    fn save_message(&self, group_id: &[u8], sender: &str, message: &AppMessage, outgoing: bool) -> Result<bool> {
+    fn save_message(&self, group_id: &[u8], sender: &str, message: &AppMessage, outgoing: bool, state: &str) -> Result<bool> {
+        let payload = (state == "pending")
+            .then(|| serde_json::to_vec(message))
+            .transpose()
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let photo = message
+            .photo
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Mls(e.to_string()))?;
         let inserted = self.store.db.execute(
-            "INSERT OR IGNORE INTO vchat_messages (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sent', ?9)",
-            params![message.id, group_id, sender, message.body, message.kind, message.client_ts, now_ms(), outgoing as i64, outgoing as i64],
+            "INSERT OR IGNORE INTO vchat_messages
+               (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                message.id,
+                group_id,
+                sender,
+                message.body,
+                message.kind,
+                message.client_ts,
+                now_ms(),
+                outgoing as i64,
+                state,
+                outgoing as i64,
+                payload,
+                serde_json::to_string(&message.mentions).unwrap_or_else(|_| "[]".into()),
+                photo,
+            ],
         )?;
         Ok(inserted == 1)
     }
 
     // --- sending --------------------------------------------------------------
 
+    fn queue(&mut self, chat: &str, message: AppMessage) -> Result<Message> {
+        let group_id = unb64(chat)?;
+        self.load(&group_id)?; // a chat we're in
+        self.save_message(&group_id, &self.handle.clone(), &message, true, "pending")?;
+        self.message(&message.id)?.ok_or(Error::NoSuchChat)
+    }
+
     /// Put a text message in the outbox; it's shown at once as "pending".
     /// [`Self::flush_outbox`] sends it.
     pub fn queue_text(&mut self, chat: &str, text: &str) -> Result<Message> {
-        let group_id = unb64(chat)?;
-        self.load(&group_id)?; // a chat we're in
-        let message = AppMessage::text(text);
-        let payload = serde_json::to_vec(&message).map_err(|e| Error::Mls(e.to_string()))?;
-        self.store.db.execute(
-            "INSERT INTO vchat_messages (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'pending', 1, ?8)",
-            params![message.id, group_id, self.handle, message.body, message.kind, message.client_ts, now_ms(), payload],
-        )?;
-        let mut queued = self.message_from(chat, &self.handle.clone(), &message, true);
-        queued.state = "pending".into();
-        Ok(queued)
+        self.queue(chat, AppMessage::text(text))
+    }
+
+    /// Encrypt a photo (JPEG, already resized and without metadata), upload
+    /// the ciphertext, and put the message in the outbox. Needs the network
+    /// for the upload.
+    pub fn queue_photo(
+        &mut self,
+        chat: &str,
+        jpeg: &[u8],
+        width: u32,
+        height: u32,
+        preview: &[u8],
+        caption: &str,
+    ) -> Result<Message> {
+        let sealed = photo::seal(jpeg)?;
+        let (blob, put_url) = self.api.create_blob(sealed.ciphertext.len() as u64)?;
+        self.api.put_bytes(&put_url, sealed.ciphertext.clone())?;
+        let reference = photo::reference(&sealed, blob, width, height, preview);
+        let message = AppMessage::photo(caption, reference);
+        self.cache_photo(&message.id, jpeg)?;
+        self.queue(chat, message)
+    }
+
+    /// A photo message's picture (JPEG): from this phone's cache, or
+    /// downloaded, checked and decrypted, then cached.
+    pub fn photo(&self, message_id: &str) -> Result<Vec<u8>> {
+        if let Ok(bytes) = std::fs::read(self.photo_path(message_id)) {
+            return Ok(bytes);
+        }
+        let message = self.message(message_id)?.ok_or(Error::NoSuchChat)?;
+        let reference = message.photo.ok_or(Error::NoSuchChat)?;
+        let url = self.api.blob_url(&reference.blob)?;
+        let ciphertext = self.api.get_bytes(&url, photo::MAX_BYTES)?;
+        let jpeg = photo::open(&ciphertext, &reference)?;
+        self.cache_photo(message_id, &jpeg)?;
+        Ok(jpeg)
+    }
+
+    fn photo_path(&self, message_id: &str) -> PathBuf {
+        let safe: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        self.photos.join(format!("{safe}.jpg"))
+    }
+
+    fn cache_photo(&self, message_id: &str, jpeg: &[u8]) -> Result<()> {
+        std::fs::create_dir_all(&self.photos).map_err(|e| Error::Storage(e.to_string()))?;
+        std::fs::write(self.photo_path(message_id), jpeg).map_err(|e| Error::Storage(e.to_string()))
     }
 
     /// Send everything in the outbox, oldest first. Stops at the first
@@ -396,15 +755,15 @@ impl<S: DeviceSigner> Client<S> {
         self.flush_outbox()
     }
 
-    fn message(&self, id: &str) -> Result<Option<Message>> {
+    pub fn message(&self, id: &str) -> Result<Option<Message>> {
         Ok(self
             .store
             .db
             .query_row(
-                "SELECT id, sender_handle, body, kind, sent_at, outgoing, state, group_id FROM vchat_messages WHERE id = ?1",
+                &format!("SELECT {MESSAGE_COLS}, group_id FROM vchat_messages WHERE id = ?1"),
                 [id],
                 |r| {
-                    let chat = b64(&r.get::<_, Vec<u8>>(7)?);
+                    let chat = b64(&r.get::<_, Vec<u8>>(9)?);
                     row_message(r, &chat)
                 },
             )
@@ -432,8 +791,18 @@ impl<S: DeviceSigner> Client<S> {
     /// Send a text message now (queue it and flush the outbox).
     pub fn send_text(&mut self, chat: &str, text: &str) -> Result<Message> {
         let queued = self.queue_text(chat, text)?;
+        self.finish_send(&queued.id)
+    }
+
+    /// Send a photo now (see [`Self::queue_photo`]).
+    pub fn send_photo(&mut self, chat: &str, jpeg: &[u8], width: u32, height: u32, caption: &str) -> Result<Message> {
+        let queued = self.queue_photo(chat, jpeg, width, height, &[], caption)?;
+        self.finish_send(&queued.id)
+    }
+
+    fn finish_send(&mut self, id: &str) -> Result<Message> {
         self.flush_outbox()?;
-        let message = self.message(&queued.id)?.ok_or(Error::NoSuchChat)?;
+        let message = self.message(id)?.ok_or(Error::NoSuchChat)?;
         match message.state.as_str() {
             "sent" => Ok(message),
             "pending" => Err(Error::Network("queued; will send when back online".into())),
@@ -474,19 +843,6 @@ impl<S: DeviceSigner> Client<S> {
             }
         }
         Err(Error::Conflict)
-    }
-
-    fn message_from(&self, chat: &str, sender: &str, message: &AppMessage, outgoing: bool) -> Message {
-        Message {
-            id: message.id.clone(),
-            chat: chat.to_string(),
-            sender_handle: sender.to_string(),
-            body: message.body.clone(),
-            kind: message.kind.clone(),
-            sent_at: message.client_ts,
-            outgoing,
-            state: "sent".into(),
-        }
     }
 
     // --- receiving ------------------------------------------------------------
@@ -560,10 +916,39 @@ impl<S: DeviceSigner> Client<S> {
             return Err(Error::BadKey("the welcome's sender isn't in the group".into()));
         }
         let group_id = group.group_id().as_slice().to_vec();
-        // Their display name, for the chat list (best effort).
+        // Until the group's chat.info arrives (next), it looks like a DM with
+        // whoever added us.
         let title = self.api.user(&envelope.sender_handle).ok().map(|u| u.display_name);
-        let chat = self.save_chat(&group_id, "dm", Some(&envelope.sender_handle), title.as_deref())?;
+        let info = ChatInfo {
+            kind: "dm".into(),
+            title,
+            space: None,
+        };
+        let chat = self.save_chat(&group_id, &info, Some(&envelope.sender_handle))?;
         Ok(Some(Event::ChatStarted { chat }))
+    }
+
+    /// What a group is, from one of its members.
+    fn apply_info(&self, group_id: &[u8], info: &ChatInfo) -> Result<()> {
+        match info.kind.as_str() {
+            // A DM keeps its peer and their display name.
+            "dm" => self
+                .store
+                .db
+                .execute("UPDATE vchat_chats SET kind = 'dm' WHERE group_id = ?1", [group_id])?,
+            "space" | "channel" => {
+                let space = match (&info.kind[..], &info.space) {
+                    ("channel", Some(space)) => Some(unb64(space)?),
+                    _ => None,
+                };
+                self.store.db.execute(
+                    "UPDATE vchat_chats SET kind = ?1, title = ?2, space = ?3, peer_handle = NULL WHERE group_id = ?4",
+                    params![info.kind, info.title, space, group_id],
+                )?
+            }
+            _ => 0,
+        };
+        Ok(())
     }
 
     fn process_group_message(&mut self, envelope: &Envelope) -> Result<Option<Event>> {
@@ -583,10 +968,16 @@ impl<S: DeviceSigner> Client<S> {
             ProcessedMessageContent::ApplicationMessage(app) => {
                 let message: AppMessage =
                     serde_json::from_slice(&app.into_bytes()).map_err(|e| Error::Mls(e.to_string()))?;
-                if self.save_message(&group_id, &sender, &message, false)? {
-                    return Ok(Some(Event::Message {
-                        message: self.message_from(&envelope.group_id, &sender, &message, false),
-                    }));
+                if message.kind == "chat.info" {
+                    if let Some(info) = &message.info {
+                        self.apply_info(&group_id, info)?;
+                    }
+                    return Ok(None);
+                }
+                if self.save_message(&group_id, &sender, &message, false, "sent")? {
+                    if let Some(saved) = self.message(&message.id)? {
+                        return Ok(Some(Event::Message { message: saved }));
+                    }
                 }
                 Ok(None)
             }
@@ -605,17 +996,33 @@ impl<S: DeviceSigner> Client<S> {
 
     /// Whether this device holds the chat's MLS group.
     pub fn has_group(&self, chat: &str) -> Result<bool> {
-        let group_id = unb64(chat)?;
-        Ok(self
-            .store
-            .db
-            .query_row("SELECT 1 FROM vchat_chats WHERE group_id = ?1", [&group_id], |_| Ok(()))
-            .optional()?
-            .is_some())
+        Ok(self.chat(&unb64(chat)?)?.is_some())
     }
 }
 
+fn chat_info(chat: &Chat) -> ChatInfo {
+    ChatInfo {
+        kind: chat.kind.clone(),
+        title: chat.title.clone(),
+        space: chat.space.clone(),
+    }
+}
+
+fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
+    Ok(Chat {
+        id: b64(&r.get::<_, Vec<u8>>(0)?),
+        kind: r.get(1)?,
+        peer_handle: r.get(2)?,
+        title: r.get(3)?,
+        space: r.get::<_, Option<Vec<u8>>>(4)?.map(|s| b64(&s)),
+        notify: r.get(5)?,
+        save_photos: r.get::<_, i64>(6)? != 0,
+    })
+}
+
 fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
+    let mentions: String = r.get(7)?;
+    let photo: Option<String> = r.get(8)?;
     Ok(Message {
         id: r.get(0)?,
         chat: chat.to_string(),
@@ -625,6 +1032,8 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
         sent_at: r.get(4)?,
         outgoing: r.get::<_, i64>(5)? != 0,
         state: r.get(6)?,
+        mentions: serde_json::from_str(&mentions).unwrap_or_default(),
+        photo: photo.and_then(|p| serde_json::from_str(&p).ok()),
     })
 }
 

@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "apps.push.apps.PushConfig",
     "apps.mls.apps.MlsConfig",
     "apps.releases.apps.ReleasesConfig",
+    "apps.blobs.apps.BlobsConfig",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",

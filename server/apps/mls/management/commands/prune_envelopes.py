@@ -14,5 +14,10 @@ class Command(BaseCommand):
     help = "Delete undelivered envelopes older than 30 days."
 
     def handle(self, *args, **options):
-        deleted, _ = Envelope.objects.filter(created_at__lt=timezone.now() - timedelta(days=KEEP_DAYS)).delete()
-        self.stdout.write(f"deleted {deleted}")
+        cutoff = timezone.now() - timedelta(days=KEEP_DAYS)
+        deleted, _ = Envelope.objects.filter(created_at__lt=cutoff).delete()
+        # The bucket expires the photos themselves; drop their records too.
+        from apps.blobs.models import Blob
+
+        blobs, _ = Blob.objects.filter(created_at__lt=cutoff).delete()
+        self.stdout.write(f"deleted {deleted} envelopes, {blobs} photo records")

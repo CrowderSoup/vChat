@@ -193,6 +193,66 @@ impl Api {
         .map(|_| ())
     }
 
+    /// Room in the bucket for an encrypted photo: its id and a URL to PUT
+    /// exactly `size` bytes to.
+    pub fn create_blob(&self, size: u64) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+            put_url: String,
+        }
+        let created: Created = self.post("/api/blobs", &serde_json::json!({ "size": size }))?;
+        Ok((created.id, created.put_url))
+    }
+
+    /// A short-lived URL to download an encrypted photo.
+    pub fn blob_url(&self, id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Url {
+            get_url: String,
+        }
+        Ok(self.get::<Url>(&format!("/api/blobs/{}", urlencode(id)))?.get_url)
+    }
+
+    /// PUT bytes to a presigned bucket URL (no bearer token: it's not ours).
+    pub fn put_bytes(&self, url: &str, bytes: Vec<u8>) -> Result<()> {
+        let response = self
+            .http
+            .put(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(Error::Server {
+                status: response.status().as_u16(),
+                body: "the upload was refused".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get_bytes(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        let response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(Error::Server {
+                status: response.status().as_u16(),
+                body: "the photo is gone".into(),
+            });
+        }
+        let bytes = response.bytes().map_err(|e| Error::Network(e.to_string()))?;
+        if bytes.len() > limit {
+            return Err(Error::BadKey("the photo is too big".into()));
+        }
+        Ok(bytes.to_vec())
+    }
+
     pub fn sync(&self, after: i64) -> Result<Vec<Envelope>> {
         Ok(self.get::<EnvelopeList>(&format!("/api/sync?after={after}"))?.envelopes)
     }

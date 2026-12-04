@@ -143,3 +143,61 @@ def test_unread_counts(pair):
     assert summary["chat"]["title"] == "Aaron"
     z.run("read", chat["id"])
     assert z.run("summaries")[0][0]["unread"] == 0
+
+
+def test_space_channels_mentions(pair):
+    a, z = pair
+    [space] = a.run("space", "Household")
+    assert space["kind"] == "space" and space["title"] == "Household"
+    [[general]] = a.run("channels", space["id"])
+    assert general["title"] == "general" and general["space"] == space["id"]
+
+    a.run("invite", space["id"], "AveryQuinn")
+    z.sync()
+    [[z_space]] = z.run("spaces")
+    assert z_space["title"] == "Household"
+    [[z_general]] = z.run("channels", z_space["id"])
+    assert z_general["title"] == "general"
+    assert z.run("members", z_space["id"]) == [["AveryQuinn", "aaron"]]
+
+    a.run("send", general["id"], "dinner? @AveryQuinn")
+    [event] = [e for e in z.sync() if e["event"] == "message"]
+    assert event["message"]["mentions"] == ["AveryQuinn"]
+
+    # A channel Avery makes reaches Aaron, named and in the space.
+    [groceries] = z.run("channel", z_space["id"], "Groceries")
+    assert groceries["title"] == "groceries"
+    a.sync()
+    titles = sorted(c["title"] for c in a.run("channels", space["id"])[0])
+    assert titles == ["general", "groceries"]
+    z.run("send", groceries["id"], "milk")
+    assert a.bodies(a.sync()) == ["milk"]
+
+    # Summaries carry the space's name; the space itself isn't a chat.
+    [summaries] = a.run("summaries")
+    assert {s["chat"]["kind"] for s in summaries} == {"channel"}
+    assert {s["space_title"] for s in summaries} == {"Household"}
+
+    a.run("rename", groceries["id"], "shopping list")
+    z.sync()
+    assert "shopping-list" in [c["title"] for c in z.run("channels", z_space["id"])[0]]
+
+
+def test_photos_are_encrypted_end_to_end(pair, tmp_path, settings):
+    a, z = pair
+    settings.PUBLIC_URL = a.server  # no bucket here: blob URLs point back at the test server
+    [chat] = a.run("dm", "AveryQuinn")
+    picture = tmp_path / "sunrise.jpg"
+    picture.write_bytes(b"\xff\xd8 JPEG CANARY-PHOTO " * 200)
+    [sent] = a.run("photo", chat["id"], str(picture), "Sunrise on the run")
+    assert sent["kind"] == "photo" and sent["body"] == "Sunrise on the run" and sent["photo"]["blob"]
+    [event] = [e for e in z.sync() if e["event"] == "message"]
+    assert event["message"]["photo"]["sha256"] == sent["photo"]["sha256"]
+    out = tmp_path / "got.jpg"
+    z.run("getphoto", event["message"]["id"], str(out))
+    assert out.read_bytes() == picture.read_bytes()
+    # The bucket only ever had ciphertext.
+    from pathlib import Path
+
+    stored = b"".join(p.read_bytes() for p in Path(settings.BLOB_LOCAL_DIR).rglob("*") if p.is_file())
+    assert stored and b"CANARY-PHOTO" not in stored

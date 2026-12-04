@@ -104,6 +104,17 @@ impl Store {
                  PRAGMA user_version = 1;",
             )?;
         }
+        if version < 2 {
+            // M4: spaces and channels, notification settings, mentions, photos.
+            db.execute_batch(
+                "ALTER TABLE vchat_chats ADD COLUMN space BLOB;
+                 ALTER TABLE vchat_chats ADD COLUMN notify TEXT NOT NULL DEFAULT 'all';
+                 ALTER TABLE vchat_chats ADD COLUMN save_photos INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE vchat_messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE vchat_messages ADD COLUMN photo TEXT;
+                 PRAGMA user_version = 2;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

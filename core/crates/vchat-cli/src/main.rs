@@ -13,6 +13,16 @@
 //!     flush                      send the outbox; prints messages whose state changed
 //!     summaries                  the chat list: newest message and unread count
 //!     read <chat>                mark a chat read
+//!     space <name>               make a space (with #general); prints it
+//!     spaces                     list spaces
+//!     channels <space>           a space's channels
+//!     channel <space> <name>     add a channel to a space
+//!     invite <space> <handle>    add someone to a space (and all its channels)
+//!     members <space>            the people in a space
+//!     rename <chat> <title>      rename a channel or space
+//!     notify <chat> <all|mentions|none>
+//!     photo <chat> <file.jpg> [caption]   send a photo (any bytes; the phone sends JPEG)
+//!     getphoto <message> <out>   download and decrypt a photo
 //!     update <chat>              commit fresh keys for this device
 //!     epoch <chat>               this device's MLS epoch for the chat
 //!
@@ -120,6 +130,25 @@ fn main() -> ExitCode {
             ("messages", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;
                 print(client.messages(&chat)?)
+            }
+            ("space", [name]) => print(client.create_space(name)?),
+            ("spaces", []) => print(client.spaces()?),
+            ("channels", [space]) => print(client.channels(space)?),
+            ("channel", [space, name]) => print(client.create_channel(space, name)?),
+            ("invite", [space, handle]) => client.add_to_space(space, handle.trim_start_matches('@'))?,
+            ("members", [space]) => print(client.space_members(space)?),
+            ("rename", [chat, title]) => print(client.rename(chat, title)?),
+            ("notify", [chat, mode]) => client.set_notify(chat, mode)?,
+            ("photo", [chat, file, rest @ ..]) => {
+                let chat = chat_id(&mut client, chat)?;
+                let bytes = std::fs::read(file).map_err(|e| Error::Storage(e.to_string()))?;
+                let caption = rest.first().map(String::as_str).unwrap_or("");
+                print(client.send_photo(&chat, &bytes, 1, 1, caption)?)
+            }
+            ("getphoto", [message, out]) => {
+                let bytes = client.photo(message)?;
+                std::fs::write(out, &bytes).map_err(|e| Error::Storage(e.to_string()))?;
+                print(serde_json::json!({ "bytes": bytes.len() }))
             }
             ("update", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;
