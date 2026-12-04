@@ -7,6 +7,9 @@ photo saving off by default).
 
 - Server: `cd server && uv run pytest -q && uv run python manage.py makemigrations --check --dry-run`.
 - App: `cd app/ui && npm run check && npm test`; `cd app/src-tauri && cargo test`.
+- Core: `cd core && cargo test && cargo build -p vchat-cli`, then the contract:
+  `cd server && VCHAT_CLI=$PWD/../core/target/debug/vchat uv run pytest tests/test_contract.py`.
+  Change the server's API and `vchat-core` in the same commit.
 - The server must never see message content, channel names or photos in the
   clear. Anything it stores about a message is ciphertext or routing metadata.
 - The webview never holds the device token or talks to the network; Rust does,

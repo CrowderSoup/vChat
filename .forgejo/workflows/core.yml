@@ -1,0 +1,57 @@
+name: core
+
+# The client core (core/: vchat-core, vchat-cli) and the contract between it
+# and the server: the real CLI against Django on Postgres. Runs when either
+# side changes, so neither can drift from the other.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "server/**"
+      - ".forgejo/workflows/core.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - "server/**"
+      - ".forgejo/workflows/core.yml"
+
+jobs:
+  contract:
+    runs-on: docker
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vchat
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/vchat
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and uv
+        run: |
+          # Keep in step with core/rust-toolchain.toml.
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+          curl -LsSf https://astral.sh/uv/0.12.24/install.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Core tests
+        working-directory: core
+        run: cargo test --locked
+      - name: Build the CLI
+        working-directory: core
+        run: cargo build --locked -p vchat-cli
+      - name: Contract tests (the CLI against the server)
+        working-directory: server
+        run: |
+          uv sync --locked
+          VCHAT_CLI="$GITHUB_WORKSPACE/core/target/debug/vchat" uv run pytest -q tests/test_contract.py
+          # Fail rather than skip if the binary went missing.
+          VCHAT_CLI="$GITHUB_WORKSPACE/core/target/debug/vchat" uv run pytest -q tests/test_contract.py -rs | grep -q skipped && exit 1 || true

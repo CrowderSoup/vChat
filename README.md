@@ -12,10 +12,42 @@ and published privately at https://crowdersoup.vpages.site/vchat-first-pass/.
 | Folder | What |
 |---|---|
 | `server/` | Django 6 on uvicorn: device sign-in now; MLS delivery, push and photo blobs next. Deployed with Kamal on every push to main that touches it. |
+| `core/` | The client core in Rust: `vchat-core` (MLS with OpenMLS, P-256; the server API; local SQLite) and `vchat-cli` (a command-line device). The app will use `vchat-core` from M3. |
 | `app/` | The app: Tauri v2 (`app/src-tauri`, Rust) and Svelte 5 (`app/ui`). Built for Android in CI; also runs on Linux and macOS. |
 | `design/` | The mockups. |
 
-## Where we are: M0 (skeleton)
+## Where we are
+
+- **M0** (skeleton): done. **M1** (push spike): FCM wake-ups reach a closed app; done.
+- **M2** (MLS core + delivery service): `vchat-core`, `vchat-cli`, and the
+  server's `apps/mls`. Two CLI devices DM each other end to end encrypted.
+
+### The delivery service (server/apps/mls)
+
+The server never parses MLS. It stores each device's key packages (one-time,
+plus one last-resort) for others to claim, each group's membership (which
+devices to deliver to) and **epoch**, and each device's undelivered
+envelopes until it acknowledges them (`POST /api/ack`; anything left after
+30 days goes, `manage.py prune_envelopes`). A commit or message is accepted
+only for the group's current epoch, otherwise **409**: the device syncs
+(processing what it missed) and retries, so commits never fork. New
+envelopes wake the recipient: `/api/events` (SSE, in-process) if its app is
+open, FCM otherwise.
+
+### Try it with two CLI devices
+
+```sh
+cd server && DEBUG=true uv run python manage.py migrate
+uv run python manage.py create_device aaron --create-user        # prints a token
+uv run python manage.py create_device AveryQuinn --create-user
+uv run uvicorn config.asgi:application --port 8000
+cd ../core && cargo build -p vchat-cli
+export VCHAT_SERVER=http://127.0.0.1:8000
+VCHAT_TOKEN=<aaron's> target/debug/vchat --state /tmp/aaron send @AveryQuinn "milk?"
+VCHAT_TOKEN=<avery's> target/debug/vchat --state /tmp/avery sync
+```
+
+## M0: the skeleton
 
 - **Server**: `/healthz`, Pocket ID sign-in for the web pages, and **device
   sign-in**. A phone asks for a code (`POST /api/login/start`), opens

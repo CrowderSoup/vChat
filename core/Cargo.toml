@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/vchat-core", "crates/vchat-cli"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.90"
+publish = false

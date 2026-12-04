@@ -1,0 +1,233 @@
+//! The vChat server's API for a signed-in device (bearer device token).
+//! The server's side is `server/apps/mls`. Every MLS blob travels as base64.
+
+use crate::error::{Error, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::time::Duration;
+
+pub fn b64(bytes: &[u8]) -> String {
+    B64.encode(bytes)
+}
+
+pub fn unb64(text: &str) -> Result<Vec<u8>> {
+    B64.decode(text).map_err(|e| Error::Server {
+        status: 0,
+        body: format!("bad base64 from the server: {e}"),
+    })
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Me {
+    pub user: UserInfo,
+    pub device: DeviceInfo,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UserInfo {
+    pub handle: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UserDevices {
+    pub handle: String,
+    pub display_name: String,
+    pub devices: Vec<UserDevice>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UserDevice {
+    pub id: String,
+    /// Uncompressed SEC1, base64.
+    pub signature_key: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClaimedKeyPackage {
+    pub device_id: String,
+    pub key_package: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Envelope {
+    pub id: i64,
+    pub group_id: String,
+    /// "welcome", "commit" or "application".
+    pub kind: String,
+    pub epoch: u64,
+    pub sender_handle: String,
+    pub sender_device: String,
+    pub data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnvelopeList {
+    envelopes: Vec<Envelope>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeyPackageCount {
+    pub available: u32,
+}
+
+#[derive(Serialize)]
+pub struct CommitRequest<'a> {
+    pub group_id: String,
+    pub epoch: u64,
+    pub commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub welcome: Option<String>,
+    pub add_devices: &'a [String],
+    pub remove_devices: &'a [String],
+}
+
+pub struct Api {
+    base: String,
+    token: String,
+    http: reqwest::blocking::Client,
+}
+
+impl Api {
+    pub fn new(base: &str, token: &str) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(concat!("vChat-core/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            http,
+        })
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .http
+            .get(format!("{}{}", self.base, path))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        read(response)
+    }
+
+    fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let response = self
+            .http
+            .post(format!("{}{}", self.base, path))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        read(response)
+    }
+
+    pub fn me(&self) -> Result<Me> {
+        self.get("/api/me")
+    }
+
+    /// Register this device's signature key (once; it can't change).
+    pub fn register_signature_key(&self, public_key: &[u8]) -> Result<()> {
+        self.post::<serde_json::Value>(
+            "/api/devices/current/mls",
+            &serde_json::json!({ "signature_key": b64(public_key) }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn upload_key_packages(&self, key_packages: &[Vec<u8>], last_resort: Option<&[u8]>) -> Result<u32> {
+        let body = serde_json::json!({
+            "key_packages": key_packages.iter().map(|k| b64(k)).collect::<Vec<_>>(),
+            "last_resort": last_resort.map(b64),
+        });
+        Ok(self.post::<KeyPackageCount>("/api/keypackages", &body)?.available)
+    }
+
+    pub fn key_package_count(&self) -> Result<u32> {
+        Ok(self.get::<KeyPackageCount>("/api/keypackages")?.available)
+    }
+
+    pub fn user(&self, handle: &str) -> Result<UserDevices> {
+        match self.get(&format!("/api/users/{}", urlencode(handle))) {
+            Err(Error::Server { status: 404, .. }) => Err(Error::NoSuchUser(handle.into())),
+            other => other,
+        }
+    }
+
+    /// One key package for each of `handle`'s devices.
+    pub fn claim_key_packages(&self, handle: &str) -> Result<Vec<ClaimedKeyPackage>> {
+        #[derive(Deserialize)]
+        struct Claimed {
+            key_packages: Vec<ClaimedKeyPackage>,
+        }
+        match self.post::<Claimed>("/api/keypackages/claim", &serde_json::json!({ "handle": handle })) {
+            Err(Error::Server { status: 404, .. }) => Err(Error::NoSuchUser(handle.into())),
+            other => Ok(other?.key_packages),
+        }
+    }
+
+    pub fn create_group(&self, group_id: &[u8]) -> Result<()> {
+        self.post::<serde_json::Value>("/api/groups", &serde_json::json!({ "group_id": b64(group_id) }))
+            .map(|_| ())
+    }
+
+    /// Send a commit for `epoch`. [`Error::Conflict`] if the group has moved on.
+    pub fn commit(&self, request: &CommitRequest) -> Result<()> {
+        self.post::<serde_json::Value>("/api/groups/commit", request).map(|_| ())
+    }
+
+    /// Send an application message for `epoch`. [`Error::Conflict`] if stale.
+    pub fn send(&self, group_id: &[u8], epoch: u64, data: &[u8]) -> Result<()> {
+        self.post::<serde_json::Value>(
+            "/api/groups/messages",
+            &serde_json::json!({ "group_id": b64(group_id), "epoch": epoch, "data": b64(data) }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn sync(&self, after: i64) -> Result<Vec<Envelope>> {
+        Ok(self.get::<EnvelopeList>(&format!("/api/sync?after={after}"))?.envelopes)
+    }
+
+    pub fn ack(&self, up_to: i64) -> Result<()> {
+        self.post::<serde_json::Value>("/api/ack", &serde_json::json!({ "up_to": up_to }))
+            .map(|_| ())
+    }
+}
+
+fn read<T: DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(Error::Unauthorized);
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        return Err(Error::Conflict);
+    }
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        return Err(Error::Server {
+            status: status.as_u16(),
+            body: body.chars().take(300).collect(),
+        });
+    }
+    response.json().map_err(|e| Error::Network(e.to_string()))
+}
+
+/// Handles in a URL path.
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}

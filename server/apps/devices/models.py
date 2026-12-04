@@ -58,6 +58,8 @@ class Device(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    # This device's MLS signature key: uncompressed P-256 (65 bytes), set once.
+    signature_key = models.BinaryField(null=True, blank=True)
     # Firebase Cloud Messaging registration token, for wake-ups (apps/push).
     fcm_token = models.CharField(max_length=4096, blank=True)
     fcm_token_updated_at = models.DateTimeField(null=True, blank=True)

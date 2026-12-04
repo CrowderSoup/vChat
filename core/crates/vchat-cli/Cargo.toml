@@ -1,0 +1,16 @@
+[package]
+name = "vchat-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "A command-line vChat device: for development and the server's contract tests."
+
+[[bin]]
+name = "vchat"
+path = "src/main.rs"
+
+[dependencies]
+vchat-core = { path = "../vchat-core" }
+serde_json = "=1.0.137"
+serde = "=1.0.228"
