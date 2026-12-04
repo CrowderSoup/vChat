@@ -6,6 +6,7 @@
   import { tick } from 'svelte';
   import Icon from './Icon.svelte';
   import PhotoBubble from './PhotoBubble.svelte';
+  import ReactionBar from './ReactionBar.svelte';
   import { call, chatName, mentionParts, preparePhoto, type Chat, type Message } from './backend.ts';
 
   let {
@@ -33,6 +34,29 @@
   let uploading = $state(false);
   let list: HTMLElement | undefined = $state();
   let picker: HTMLInputElement | undefined = $state();
+  let reacting = $state<Message | null>(null);
+  let pressTimer: ReturnType<typeof setTimeout> | undefined;
+  let pressed = false;
+
+  // Long-press (or right-click) a message to react.
+  function pressStart(m: Message) {
+    pressed = false;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      pressed = true;
+      reacting = m;
+      navigator.vibrate?.(15);
+    }, 420);
+  }
+  function pressEnd() {
+    clearTimeout(pressTimer);
+  }
+
+  async function react(m: Message, emoji: string) {
+    reacting = null;
+    const updated = await call('react', { message: m.id, emoji });
+    messages = messages.map((x) => (x.id === m.id ? { ...x, reactions: updated.reactions } : x));
+  }
   const channel = $derived(chat.kind === 'channel');
 
   function time(ms: number) {
@@ -127,8 +151,19 @@
         class="msg {m.state}"
         class:mentioned={mentionsMe(m)}
         class:has-photo={m.photo}
-        disabled={m.state !== 'failed' && !m.photo}
-        onclick={() => (m.state === 'failed' ? retry(m) : m.photo && onphoto(m))}
+        onpointerdown={() => m.state === 'sent' && pressStart(m)}
+        onpointerup={pressEnd}
+        onpointerleave={pressEnd}
+        onpointercancel={pressEnd}
+        oncontextmenu={(e) => {
+          e.preventDefault();
+          if (m.state === 'sent') reacting = m;
+        }}
+        onclick={() => {
+          if (pressed) return;
+          if (m.state === 'failed') retry(m);
+          else if (m.photo) onphoto(m);
+        }}
         aria-label={m.state === 'failed' ? `Not sent: ${m.body}. Tap to retry.` : undefined}
       >
         {#if channel && !m.outgoing && (i === 0 || messages[i - 1].sender_handle !== m.sender_handle || messages[i - 1].outgoing)}
@@ -154,6 +189,18 @@
         </span>
       </button>
     </div>
+    {#if m.reactions.length}
+      <div class="reactions" class:me={m.outgoing}>
+        {#each m.reactions as r (r.emoji)}
+          <button
+            class="chip"
+            class:mine={r.handles.some((h) => h.toLowerCase() === me.toLowerCase())}
+            onclick={() => react(m, r.emoji)}
+            aria-label="{r.emoji} from {r.handles.join(', ')}"
+          >{r.emoji}{#if r.handles.length > 1}<span>{r.handles.length}</span>{/if}</button>
+        {/each}
+      </div>
+    {/if}
   {/each}
   {#if messages.length === 0}
     <p class="fine start">
@@ -161,6 +208,14 @@
     </p>
   {/if}
 </div>
+
+{#if reacting}
+  <ReactionBar
+    mine={reacting.reactions.filter((r) => r.handles.some((h) => h.toLowerCase() === me.toLowerCase())).map((r) => r.emoji)}
+    onpick={(emoji) => reacting && react(reacting, emoji)}
+    onclose={() => (reacting = null)}
+  />
+{/if}
 
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
@@ -294,8 +349,40 @@
     flex-direction: column;
     cursor: default;
   }
-  .msg:disabled {
-    opacity: 1;
+  .msg {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .reactions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: -2px 0 2px 8px;
+  }
+  .reactions.me {
+    justify-content: flex-end;
+    margin: -2px 8px 2px 0;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    font: 600 0.9rem/1 var(--font-ui);
+    color: var(--ink-soft);
+  }
+  .chip span {
+    font-size: 0.74rem;
+  }
+  .chip.mine {
+    border-color: var(--teal);
+    background: var(--teal-soft);
+    color: var(--teal-strong);
   }
   .msg.has-photo {
     padding: 4px 4px 6px;

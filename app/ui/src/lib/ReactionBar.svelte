@@ -1,0 +1,106 @@
+<script lang="ts">
+  // Long-press a message: six quick reactions, or + for any emoji from the
+  // phone's own emoji keyboard (skin tones and families included).
+  import Icon from './Icon.svelte';
+  import { firstEmoji, QUICK_REACTIONS } from './backend.ts';
+
+  let {
+    mine,
+    onpick,
+    onclose,
+  }: { mine: string[]; onpick: (emoji: string) => void; onclose: () => void } = $props();
+
+  let typing = $state(false);
+  let typed = $state('');
+  let field: HTMLInputElement | undefined = $state();
+
+  function more() {
+    typing = true;
+    setTimeout(() => field?.focus(), 30);
+  }
+
+  function input() {
+    const emoji = firstEmoji(typed);
+    if (emoji) onpick(emoji);
+    else if (typed.trim()) typed = ''; // letters: ignore, keep waiting for an emoji
+  }
+</script>
+
+<div class="scrim" onclick={onclose} role="presentation"></div>
+<div class="bar" role="dialog" aria-label="React">
+  {#if typing}
+    <input
+      bind:this={field}
+      bind:value={typed}
+      oninput={input}
+      class="any"
+      placeholder="Pick any emoji"
+      aria-label="Any emoji"
+      autocomplete="off"
+      autocorrect="off"
+      spellcheck="false"
+    />
+    <button class="iconbtn" onclick={onclose} aria-label="Cancel"><Icon name="close" /></button>
+  {:else}
+    {#each QUICK_REACTIONS as emoji (emoji)}
+      <button class="emoji" class:mine={mine.includes(emoji)} onclick={() => onpick(emoji)} aria-label="React {emoji}">{emoji}</button>
+    {/each}
+    <button class="more" onclick={more} aria-label="Any emoji"><Icon name="plus" size={20} /></button>
+  {/if}
+</div>
+
+<style>
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.12);
+  }
+  .bar {
+    position: fixed;
+    left: 50%;
+    bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), 108px);
+    transform: translateX(-50%);
+    z-index: 45;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 6px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-lg);
+    width: max-content;
+    max-width: calc(100vw - 24px);
+  }
+  .emoji,
+  .more,
+  .iconbtn {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    border: 0;
+    background: none;
+    font-size: 1.6rem;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    color: var(--ink-soft);
+  }
+  .emoji.mine {
+    background: var(--teal-soft);
+  }
+  .more {
+    background: var(--line-soft);
+  }
+  .any {
+    width: 220px;
+    height: 46px;
+    border: 0;
+    outline: 0;
+    background: none;
+    padding: 0 14px;
+    font: 600 1.1rem/1 var(--font-ui);
+    color: var(--ink);
+  }
+</style>

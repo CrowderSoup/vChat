@@ -21,7 +21,7 @@ describe('deviceName', () => {
   });
 });
 
-import { chatName, mentionParts, when, type Chat } from './backend';
+import { chatName, firstEmoji, mentionParts, when, type Chat } from './backend';
 
 const dm: Chat = { id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery', space: null, notify: 'all', save_photos: false };
 
@@ -50,5 +50,18 @@ describe('when', () => {
     expect(when(new Date(2026, 11, 4, 9, 5).getTime(), now)).toMatch(/9:05/);
     expect(when(new Date(2026, 11, 2, 9, 5).getTime(), now)).toMatch(/Wed/);
     expect(when(new Date(2026, 10, 20, 9, 5).getTime(), now)).toMatch(/Nov/);
+  });
+});
+
+describe('firstEmoji', () => {
+  it('keeps one whole emoji, skin tones and ZWJ families included', () => {
+    expect(firstEmoji('👍🏽 nice')).toBe('👍🏽');
+    expect(firstEmoji('👨‍👩‍👧')).toBe('👨‍👩‍👧');
+    expect(firstEmoji('🇺🇸')).toBe('🇺🇸');
+    expect(firstEmoji('❤️')).toBe('❤️');
+  });
+  it('refuses letters', () => {
+    expect(firstEmoji('ok')).toBeNull();
+    expect(firstEmoji('  ')).toBeNull();
   });
 });

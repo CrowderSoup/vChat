@@ -35,6 +35,7 @@ export type Message = {
   state: 'pending' | 'sent' | 'failed';
   mentions: string[];
   photo: PhotoRef | null;
+  reactions: { emoji: string; handles: string[] }[];
 };
 export type ChatSummary = { chat: Chat; last: Message | null; unread: number; space_title: string | null };
 
@@ -72,6 +73,7 @@ type Commands = {
   ];
   photo: [{ message: string }, string];
   save_photo: [{ message: string }, null];
+  react: [{ message: string; emoji: string }, Message];
 };
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -102,6 +104,22 @@ export async function onChanged(callback: () => void): Promise<() => void> {
 export function chatName(chat: Chat): string {
   if (chat.kind === 'channel') return `#${chat.title ?? 'channel'}`;
   return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : 'Chat');
+}
+
+/** The reactions everyone gets one tap away; anything else via the keyboard. */
+export const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+/** The first emoji in what was typed (one grapheme: 👨‍👩‍👧 and 👍🏽 count as
+ * one), or null if it isn't an emoji. */
+export function firstEmoji(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const first =
+    typeof Intl !== 'undefined' && 'Segmenter' in Intl
+      ? (new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(trimmed)[Symbol.iterator]().next().value
+          ?.segment ?? '')
+      : Array.from(trimmed)[0];
+  return /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first) ? first : null;
 }
 
 /** Split a message into text and @mentions, for highlighting. */
@@ -208,6 +226,7 @@ const fakeMessages: Message[] = [
   state: 'sent',
   mentions: [],
   photo: null,
+  reactions: i === 0 ? [{ emoji: '❤️', handles: ['aaron'] }] : [],
 }));
 let fakeUnread = 1;
 
@@ -257,6 +276,15 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return fakeMessages.filter((m) => m.chat === a.chat);
     case 'start_dm':
       return fakeChat;
+    case 'react': {
+      const m = fakeMessages.find((x) => x.id === a.message)!;
+      const existing = m.reactions.find((r) => r.emoji === a.emoji);
+      if (existing?.handles.includes('aaron')) existing.handles = existing.handles.filter((h) => h !== 'aaron');
+      else if (existing) existing.handles.push('aaron');
+      else m.reactions.push({ emoji: a.emoji, handles: ['aaron'] });
+      m.reactions = m.reactions.filter((r) => r.handles.length);
+      return m;
+    }
     case 'send': {
       const message: Message = {
         id: `m${fakeMessages.length}`,
@@ -269,6 +297,7 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         state: 'pending',
         mentions: [],
         photo: null,
+        reactions: [],
       };
       fakeMessages.push(message);
       setTimeout(() => {

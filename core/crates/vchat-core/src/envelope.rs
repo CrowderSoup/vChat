@@ -2,9 +2,10 @@
 //! (roster changes, agent messages) can come later; an unknown type is
 //! shown as "update vChat to see this message".
 //!
-//! Types: `text`, `photo` (body = caption), `chat.info` (what a chat is: a
-//! DM, a space, or a channel in a space, and its name; never shown as a
-//! message). The server never sees any of it.
+//! Types: `text`, `photo` (body = caption), `reaction` (body = the emoji,
+//! `target` = the message, `remove` to take it back), `chat.info` (what a
+//! chat is: a DM, a space, or a channel in a space, and its name; never
+//! shown as a message). The server never sees any of it.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,12 @@ pub struct AppMessage {
     pub photo: Option<PhotoRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<ChatInfo>,
+    /// A reaction's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// A reaction taken back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove: bool,
 }
 
 /// An encrypted photo in the bucket, and what it takes to read it. The key
@@ -69,7 +76,16 @@ impl AppMessage {
             mentions: Vec::new(),
             photo: None,
             info: None,
+            target: None,
+            remove: false,
         }
+    }
+
+    pub fn reaction(target: &str, emoji: &str, remove: bool) -> Self {
+        let mut message = Self::new("reaction", emoji);
+        message.target = Some(target.into());
+        message.remove = remove;
+        message
     }
 
     pub fn text(body: &str) -> Self {

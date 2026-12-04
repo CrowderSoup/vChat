@@ -115,6 +115,18 @@ impl Store {
                  PRAGMA user_version = 2;",
             )?;
         }
+        if version < 3 {
+            // Reactions: one row per person per emoji per message.
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS vchat_reactions (
+                     message_id TEXT NOT NULL,
+                     handle TEXT NOT NULL,
+                     emoji TEXT NOT NULL,
+                     PRIMARY KEY (message_id, handle, emoji)
+                 );
+                 PRAGMA user_version = 3;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

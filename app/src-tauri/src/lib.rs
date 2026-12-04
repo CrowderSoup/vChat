@@ -558,6 +558,19 @@ async fn save_photo(window: WebviewWindow, state: State<'_, AppState>, message: 
         .map_err(|_| failure("Couldn't save it to the gallery"))
 }
 
+/// React to a message (again with the same emoji: take it back).
+#[tauri::command]
+async fn react(window: WebviewWindow, state: State<'_, AppState>, message: String, emoji: String) -> Result<Message, Failure> {
+    main_window(&window)?;
+    let emoji = emoji.trim().to_string();
+    if emoji.is_empty() || emoji.chars().count() > 32 {
+        return Err(failure("Pick one emoji"));
+    }
+    let reacted = blocking(state.data_dir.clone(), move |client| client.react(&message, &emoji)).await?;
+    flush_and_emit(window.app_handle(), state.data_dir.clone());
+    Ok(reacted)
+}
+
 #[tauri::command]
 async fn retry(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
     main_window(&window)?;
@@ -671,7 +684,8 @@ pub fn run() {
             set_save_photos,
             send_photo,
             photo,
-            save_photo
+            save_photo,
+            react
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

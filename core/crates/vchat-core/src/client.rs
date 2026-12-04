@@ -69,6 +69,14 @@ pub struct Message {
     pub state: String,
     pub mentions: Vec<String>,
     pub photo: Option<PhotoRef>,
+    /// Who reacted with what, oldest emoji first.
+    pub reactions: Vec<Reaction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub handles: Vec<String>,
 }
 
 /// A chat for the chat list: its newest message and how many are unread.
@@ -87,6 +95,8 @@ pub enum Event {
     /// Someone added this device to a chat.
     ChatStarted { chat: Chat },
     Message { message: Message },
+    /// Someone reacted (or took a reaction back) to a message.
+    Reaction { chat: String, message: String },
     /// A message or commit that couldn't be processed (M5: "Repair chat").
     Undecryptable { chat: String, reason: String },
 }
@@ -571,10 +581,66 @@ impl<S: DeviceSigner> Client<S> {
     pub fn messages(&self, chat: &str) -> Result<Vec<Message>> {
         let group_id = unb64(chat)?;
         let mut statement = self.store.db.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1 ORDER BY received_at, rowid"
+            "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1 AND kind != 'reaction' ORDER BY received_at, rowid"
         ))?;
         let rows = statement.query_map([&group_id], |r| row_message(r, chat))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut messages: Vec<Message> = rows.collect::<std::result::Result<_, _>>()?;
+        for message in &mut messages {
+            message.reactions = self.reactions(&message.id)?;
+        }
+        Ok(messages)
+    }
+
+    fn reactions(&self, message_id: &str) -> Result<Vec<Reaction>> {
+        let mut statement = self
+            .store
+            .db
+            .prepare("SELECT emoji, handle FROM vchat_reactions WHERE message_id = ?1 ORDER BY rowid")?;
+        let rows = statement.query_map([message_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut reactions: Vec<Reaction> = Vec::new();
+        for row in rows {
+            let (emoji, handle) = row?;
+            match reactions.iter_mut().find(|r| r.emoji == emoji) {
+                Some(r) => r.handles.push(handle),
+                None => reactions.push(Reaction { emoji, handles: vec![handle] }),
+            }
+        }
+        Ok(reactions)
+    }
+
+    fn apply_reaction(&self, sender: &str, message: &AppMessage) -> Result<Option<String>> {
+        let Some(target) = &message.target else { return Ok(None) };
+        // Any one emoji: ZWJ sequences (👨‍👩‍👧) and skin tones run to a dozen code points.
+        let emoji: String = message.body.chars().take(32).collect();
+        if emoji.is_empty() {
+            return Ok(None);
+        }
+        if message.remove {
+            self.store.db.execute(
+                "DELETE FROM vchat_reactions WHERE message_id = ?1 AND handle = ?2 AND emoji = ?3",
+                params![target, sender, emoji],
+            )?;
+        } else {
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO vchat_reactions (message_id, handle, emoji) VALUES (?1, ?2, ?3)",
+                params![target, sender, emoji],
+            )?;
+        }
+        Ok(Some(target.clone()))
+    }
+
+    /// React to a message (or take your reaction back): shown at once, sent
+    /// through the outbox.
+    pub fn react(&mut self, message_id: &str, emoji: &str) -> Result<Message> {
+        let target = self.message(message_id)?.ok_or(Error::NoSuchChat)?;
+        let mine = self
+            .reactions(message_id)?
+            .iter()
+            .any(|r| r.emoji == emoji && r.handles.iter().any(|h| h == &self.handle));
+        let reaction = AppMessage::reaction(message_id, emoji, mine);
+        self.apply_reaction(&self.handle.clone(), &reaction)?;
+        self.queue(&target.chat, reaction)?;
+        self.message(message_id)?.ok_or(Error::NoSuchChat)
     }
 
     /// The chat list: newest activity first.
@@ -589,7 +655,7 @@ impl<S: DeviceSigner> Client<S> {
                 .db
                 .query_row(
                     &format!(
-                        "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1
+                        "SELECT {MESSAGE_COLS} FROM vchat_messages WHERE group_id = ?1 AND kind != 'reaction'
                          ORDER BY received_at DESC, rowid DESC LIMIT 1"
                     ),
                     [&group_id],
@@ -597,7 +663,7 @@ impl<S: DeviceSigner> Client<S> {
                 )
                 .optional()?;
             let unread: u32 = self.store.db.query_row(
-                "SELECT count(*) FROM vchat_messages WHERE group_id = ?1 AND read = 0",
+                "SELECT count(*) FROM vchat_messages WHERE group_id = ?1 AND read = 0 AND kind != 'reaction'",
                 [&group_id],
                 |r| r.get(0),
             )?;
@@ -773,7 +839,11 @@ impl<S: DeviceSigner> Client<S> {
                     row_message(r, &chat)
                 },
             )
-            .optional()?)
+            .optional()?
+            .map(|mut m| {
+                m.reactions = self.reactions(&m.id).unwrap_or_default();
+                m
+            }))
     }
 
     fn send_payload(&mut self, group_id: &[u8], plaintext: &[u8]) -> Result<()> {
@@ -974,6 +1044,13 @@ impl<S: DeviceSigner> Client<S> {
             ProcessedMessageContent::ApplicationMessage(app) => {
                 let message: AppMessage =
                     serde_json::from_slice(&app.into_bytes()).map_err(|e| Error::Mls(e.to_string()))?;
+                if message.kind == "reaction" {
+                    // Reactions are stored as their own rows, never shown as messages.
+                    return Ok(self.apply_reaction(&sender, &message)?.map(|target| Event::Reaction {
+                        chat: envelope.group_id.clone(),
+                        message: target,
+                    }));
+                }
                 if message.kind == "chat.info" {
                     if let Some(info) = &message.info {
                         self.apply_info(&group_id, info)?;
@@ -1040,6 +1117,7 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
         state: r.get(6)?,
         mentions: serde_json::from_str(&mentions).unwrap_or_default(),
         photo: photo.and_then(|p| serde_json::from_str(&p).ok()),
+        reactions: Vec::new(),
     })
 }
 

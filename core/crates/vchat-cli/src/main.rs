@@ -23,6 +23,7 @@
 //!     notify <chat> <all|mentions|none>
 //!     photo <chat> <file.jpg> [caption]   send a photo (any bytes; the phone sends JPEG)
 //!     getphoto <message> <out>   download and decrypt a photo
+//!     react <message> <emoji>    react to a message (again: take it back)
 //!     update <chat>              commit fresh keys for this device
 //!     epoch <chat>               this device's MLS epoch for the chat
 //!
@@ -149,6 +150,11 @@ fn main() -> ExitCode {
                 let bytes = client.photo(message)?;
                 std::fs::write(out, &bytes).map_err(|e| Error::Storage(e.to_string()))?;
                 print(serde_json::json!({ "bytes": bytes.len() }))
+            }
+            ("react", [message, emoji]) => {
+                let reacted = client.react(message, emoji)?;
+                client.flush_outbox()?;
+                print(reacted)
             }
             ("update", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;

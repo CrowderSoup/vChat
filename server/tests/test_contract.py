@@ -201,3 +201,24 @@ def test_photos_are_encrypted_end_to_end(pair, tmp_path, settings):
 
     stored = b"".join(p.read_bytes() for p in Path(settings.BLOB_LOCAL_DIR).rglob("*") if p.is_file())
     assert stored and b"CANARY-PHOTO" not in stored
+
+
+def test_reactions(pair):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    [sent] = a.run("send", chat["id"], "tacos tonight?")
+    z.sync()
+    [reacted] = z.run("react", sent["id"], "❤️")
+    assert reacted["reactions"] == [{"emoji": "❤️", "handles": ["AveryQuinn"]}]
+    events = a.sync()
+    assert {"event": "reaction", "chat": chat["id"], "message": sent["id"]} in events
+    [[mine]] = a.run("messages", chat["id"])
+    assert mine["reactions"] == [{"emoji": "❤️", "handles": ["AveryQuinn"]}]
+    # Reactions aren't messages: not in the chat, not unread, not the preview.
+    assert [m["body"] for m in a.run("messages", chat["id"])[0]] == ["tacos tonight?"]
+    [[summary]] = a.run("summaries")
+    assert summary["unread"] == 0 and summary["last"]["body"] == "tacos tonight?"
+    # Reacting again with the same emoji takes it back, for everyone.
+    assert z.run("react", sent["id"], "❤️")[0]["reactions"] == []
+    a.sync()
+    assert a.run("messages", chat["id"])[0][0]["reactions"] == []
