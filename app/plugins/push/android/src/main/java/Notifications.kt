@@ -9,6 +9,8 @@ import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
+import android.content.Intent
 import org.json.JSONArray
 
 object Notifications {
@@ -25,7 +27,39 @@ object Notifications {
         manager.createNotificationChannel(channel)
     }
 
-    /** Post each item of `json` ([{"id","title","body"}]). */
+    private fun broadcast(context: Context, action: String, chat: String, id: Int, mutable: Boolean): PendingIntent {
+        val intent = Intent(context, ReplyReceiver::class.java)
+            .setAction(action)
+            .putExtra(ReplyReceiver.EXTRA_CHAT, chat)
+            .putExtra(ReplyReceiver.EXTRA_NOTIFICATION, id)
+        // RemoteInput fills in the reply, so the Reply intent must be mutable.
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (mutable && Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getBroadcast(context, (action + id).hashCode(), intent, flags)
+    }
+
+    private fun replyAction(context: Context, chat: String, id: Int): NotificationCompat.Action {
+        val input = RemoteInput.Builder(ReplyReceiver.KEY_REPLY).setLabel("Reply").build()
+        return NotificationCompat.Action.Builder(0, "Reply", broadcast(context, ReplyReceiver.ACTION_REPLY, chat, id, mutable = true))
+            .addRemoteInput(input)
+            .setAllowGeneratedReplies(false)
+            .build()
+    }
+
+    /** The reply didn't go out (offline): say so on the notification. */
+    @SuppressLint("MissingPermission")
+    fun replyFailed(context: Context, id: Int) {
+        val manager = NotificationManagerCompat.from(context)
+        val notification = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_vchat)
+            .setContentTitle("vChat")
+            .setContentText("Your reply will send when you're back online.")
+            .setAutoCancel(true)
+            .build()
+        try { manager.notify(id, notification) } catch (e: SecurityException) {}
+    }
+
+    /** Post each item of `json` ([{"id","title","body","chat"}]). */
     @SuppressLint("MissingPermission")
     fun show(context: Context, json: String) {
         val items = try { JSONArray(json) } catch (e: Exception) { JSONArray() }
@@ -47,7 +81,9 @@ object Notifications {
                 .setContentTitle("vChat")
                 .setContentText("New message")
                 .build()
-            val notification = NotificationCompat.Builder(context, CHANNEL)
+            val chat = item.optString("chat")
+            val id = item.optInt("id", i)
+            val builder = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_vchat)
                 .setColor(0xFF0F766E.toInt())
                 .setContentTitle(item.optString("title", "vChat"))
@@ -59,9 +95,15 @@ object Notifications {
                 .setPublicVersion(public)
                 .setAutoCancel(true)
                 .apply { if (open != null) setContentIntent(open) }
-                .build()
+            if (chat.isNotEmpty()) {
+                builder.addAction(replyAction(context, chat, id))
+                builder.addAction(
+                    NotificationCompat.Action.Builder(0, "Mark as read", broadcast(context, ReplyReceiver.ACTION_READ, chat, id, mutable = false)).build()
+                )
+            }
+            val notification = builder.build()
             try {
-                manager.notify(item.optInt("id", i), notification)
+                manager.notify(id, notification)
             } catch (e: SecurityException) {
                 Log.w("vChatPush", "notification permission missing", e)
             }

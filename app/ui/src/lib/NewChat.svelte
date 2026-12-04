@@ -1,5 +1,6 @@
 <script lang="ts">
   // Design screen 4: message someone by their exact handle (no directory).
+  import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { call, type Chat } from './backend.ts';
 
@@ -7,6 +8,12 @@
   let handle = $state('');
   let busy = $state(false);
   let error = $state('');
+  let field: HTMLInputElement | undefined = $state();
+
+  // autofocus alone doesn't bring up the keyboard in Android's WebView.
+  onMount(() => {
+    setTimeout(() => field?.focus(), 50);
+  });
 
   async function start(event: SubmitEvent) {
     event.preventDefault();
@@ -31,14 +38,13 @@
   </div>
   <label class="input">
     <span aria-hidden="true">@</span>
-    <!-- svelte-ignore a11y_autofocus -->
     <input
+      bind:this={field}
       bind:value={handle}
       placeholder="handle"
       autocapitalize="off"
       autocomplete="off"
       spellcheck="false"
-      autofocus
       aria-label="Their handle"
     />
   </label>

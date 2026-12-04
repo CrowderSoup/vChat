@@ -3,7 +3,7 @@
 //! open; a panic must never cross into Java, so each is caught.
 
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -46,4 +46,47 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_registerKeys<'
     keys: JObject<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| crate::android_keys::register(&mut env, &keys)));
+}
+
+/// Reply from a notification: queue it and send now. True once the server
+/// has it; false leaves it in the outbox for the next sync.
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_reply<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+    chat: JString<'local>,
+    text: JString<'local>,
+) -> jboolean {
+    crate::init_logging();
+    let dir = PathBuf::from(string(&mut env, &data_dir));
+    let chat = string(&mut env, &chat);
+    let text = string(&mut env, &text);
+    let sent = catch_unwind(AssertUnwindSafe(|| {
+        crate::core::with(&dir, |client| {
+            let queued = client.queue_text(&chat, &text)?;
+            let changed = client.flush_outbox()?;
+            Ok(changed.iter().any(|m| m.id == queued.id && m.state == "sent"))
+        })
+    }));
+    match sent {
+        Ok(Ok(true)) => JNI_TRUE,
+        Ok(Err(e)) => {
+            log::warn!("reply failed: {e}");
+            JNI_FALSE
+        }
+        _ => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_markRead<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+    chat: JString<'local>,
+) {
+    let dir = PathBuf::from(string(&mut env, &data_dir));
+    let chat = string(&mut env, &chat);
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::core::with(&dir, |client| client.mark_read(&chat))));
 }

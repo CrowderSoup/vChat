@@ -80,7 +80,8 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
             _ => {}
         }
         let wait = Duration::from_secs(backoff);
-        backoff = (backoff * 2).min(30);
+        // Short: after airplane mode, the outbox should go out within seconds.
+        backoff = (backoff * 2).min(8);
         tokio::select! {
             _ = stop.changed() => return,
             _ = tokio::time::sleep(wait) => {}

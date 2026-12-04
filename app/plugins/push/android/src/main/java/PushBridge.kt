@@ -29,6 +29,14 @@ object PushBridge {
         }
     }
 
+    /** Encrypt and send a reply from a notification. True once the server has it. */
+    @JvmStatic
+    external fun reply(dataDir: String, chat: String, text: String): Boolean
+
+    /** Mark a chat read (from a notification). */
+    @JvmStatic
+    external fun markRead(dataDir: String, chat: String)
+
     /** Tell the server about a new FCM token (if signed in). */
     @JvmStatic
     external fun onNewToken(dataDir: String, token: String)
