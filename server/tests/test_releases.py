@@ -37,3 +37,18 @@ def test_ci_publishes_and_people_download(client, signed_in):
 
 def test_app_page_needs_sign_in(client):
     assert client.get("/app").status_code == 302
+
+
+def test_desktop_builds(client, signed_in):
+    response = client.post(
+        "/api/releases",
+        {"apk": SimpleUploadedFile("vChat-0.1.50-arm64.dmg", b"dmg"), "version": "0.1.50", "version_code": 50, "platform": "macos"},
+        headers={"X-Release-Key": "test-release-key"},
+    )
+    assert response.status_code == 201
+    page = signed_in.get("/app")
+    assert b"macOS (Apple silicon)" in page.content and b"0.1.50" in page.content
+    assert signed_in.get("/app/latest/macos").status_code == 302
+    assert signed_in.get("/app/latest/linux-aarch64").status_code == 404
+    bad = client.post("/api/releases", {"apk": SimpleUploadedFile("x", b"x"), "version": "1", "version_code": 1, "platform": "windows"}, headers={"X-Release-Key": "test-release-key"})
+    assert bad.status_code == 400

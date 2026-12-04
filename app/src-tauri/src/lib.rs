@@ -128,7 +128,7 @@ async fn sign_in_start(
     let name: String = name.trim().chars().take(80).collect();
     let started = state
         .api
-        .login_start(&name, platform())
+        .login_start(&name, platform_name())
         .await
         .map_err(|_| failure("Couldn't reach vChat. Check your connection and try again."))?;
     *state.pending.lock().await = Some((
@@ -344,10 +344,16 @@ async fn blocking<T: Send + 'static>(
 pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = blocking(dir.clone(), |client| client.sync()).await;
+        let result = blocking(dir.clone(), |client| {
+            let events = client.sync()?;
+            let notices = background::notices_for(client, &events)?;
+            Ok((events, notices))
+        })
+        .await;
         match result {
-            Ok(events) => {
+            Ok((events, notices)) => {
                 auto_save(&app, dir, &events).await;
+                notify_desktop(&app, notices);
                 let _ = app.emit("vchat-changed", events);
             }
             Err(e) => {
@@ -355,6 +361,27 @@ pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
             }
         }
     });
+}
+
+/// Desktop: notify about new messages while the window isn't in front.
+/// (Android notifies from the push service instead.)
+fn notify_desktop(app: &AppHandle, notices: Vec<background::Notice>) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let focused = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        if focused {
+            return;
+        }
+        for notice in notices {
+            let _ = app.notification().builder().title(&notice.title).body(&notice.body).show();
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (app, notices);
 }
 
 /// New photos in chats set to "save photos to phone" go to the gallery.
@@ -571,6 +598,50 @@ async fn react(window: WebviewWindow, state: State<'_, AppState>, message: Strin
     Ok(reacted)
 }
 
+// --- your devices (M5) ---------------------------------------------------------
+
+/// "android", "linux" or "macos": the window lays itself out for it, and a
+/// desktop keeps its live connection while minimised (it has no push).
+#[tauri::command]
+fn platform() -> &'static str {
+    self::platform_name()
+}
+
+#[derive(Serialize)]
+pub struct LinkStatus {
+    /// This device's code, to compare with your other device's prompt.
+    code: String,
+    /// Signed in, but your other device hasn't let it into your chats yet.
+    awaiting: bool,
+    pending: Vec<vchat_core::PendingDevice>,
+}
+
+#[tauri::command]
+async fn link_status(window: WebviewWindow, state: State<'_, AppState>) -> Result<LinkStatus, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), |client| {
+        let pending = client.refresh_own_devices().unwrap_or_default();
+        Ok(LinkStatus {
+            code: client.own_link_code(),
+            awaiting: client.awaiting_approval()?,
+            pending,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn approve_device(window: WebviewWindow, state: State<'_, AppState>, device: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.approve_device(&device)).await
+}
+
+#[tauri::command]
+async fn reject_device(window: WebviewWindow, state: State<'_, AppState>, device: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.reject_device(&device)).await
+}
+
 #[tauri::command]
 async fn retry(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
     main_window(&window)?;
@@ -610,7 +681,7 @@ fn open(window: &WebviewWindow, url: &str) -> Result<(), tauri_plugin_opener::Er
     window.opener().open_url(url, None::<&str>)
 }
 
-fn platform() -> &'static str {
+fn platform_name() -> &'static str {
     if cfg!(target_os = "android") {
         "android"
     } else if cfg!(target_os = "ios") {
@@ -635,9 +706,12 @@ pub(crate) fn init_logging() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_logging();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_vchat_push::init())
+        .plugin(tauri_plugin_vchat_push::init());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let signed_in = Store::new(&dir).load().is_some();
@@ -685,7 +759,11 @@ pub fn run() {
             send_photo,
             photo,
             save_photo,
-            react
+            react,
+            platform,
+            link_status,
+            approve_device,
+            reject_device
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

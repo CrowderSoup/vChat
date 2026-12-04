@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=vChat
+Comment=Family chat that only family can read
+Exec=vchat
+Icon=vchat
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupNotify=true
+StartupWMClass=vchat-app

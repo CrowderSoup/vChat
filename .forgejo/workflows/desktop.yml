@@ -1,0 +1,165 @@
+name: desktop
+
+# The desktop app: macOS (Apple silicon, on the MacBook runner) and Linux
+# (x86_64 on the NUC, aarch64 in Docker on the MacBook), on every push to main
+# that touches it. Each build goes to the download page (vchat.crowdersoup.com/app);
+# Linux also to the Forgejo Arch repository (pacman -S vchat), macOS as a .dmg.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "core/**"
+      - ".forgejo/workflows/desktop.yml"
+  workflow_dispatch:
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - carch: x86_64
+            runner: docker-amd64
+          - carch: aarch64
+            runner: docker-arm64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 90
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+      CARCH: ${{ matrix.carch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build tools
+        run: |
+          test "$(uname -m)" = "$CARCH" || { echo "expected an $CARCH runner, got $(uname -m)"; exit 1; }
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential curl file pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
+            makepkg pacman-package-manager libarchive-tools fakeroot zstd
+          mkdir -p /var/lib/pacman
+          # Keep in step with app/src-tauri/rust-toolchain.toml.
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the UI
+        working-directory: app/ui
+        run: npm ci && npm run build
+      - name: Build
+        working-directory: app/src-tauri
+        run: |
+          ../ui/node_modules/.bin/tauri build --no-bundle \
+            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}"
+          file target/release/vchat-app
+      - name: Pack (pacman and tarball)
+        run: |
+          useradd -m builder
+          work=$(mktemp -d)
+          cp app/packaging/arch/PKGBUILD app/packaging/arch/vchat.desktop "$work"/
+          cp app/src-tauri/target/release/vchat-app app/src-tauri/icons/icon.png "$work"/
+          chown -R builder "$work"
+          su builder -c "cd '$work' && PATH=/usr/sbin:/usr/bin:/sbin:/bin CARCH='$CARCH' VCHAT_VERSION='$VERSION' \
+            VCHAT_BINARY='$work/vchat-app' VCHAT_ICON='$work/icon.png' \
+            makepkg --nodeps --config '$PWD/app/packaging/arch/makepkg.conf'"
+          mkdir -p dist
+          cp "$work"/vchat-*.pkg.tar.zst dist/
+          # Other distros: the binary, icon and .desktop file.
+          tarball="vchat-$VERSION-linux-$CARCH.tar.gz"
+          stage=$(mktemp -d)/vchat
+          mkdir -p "$stage"
+          cp app/src-tauri/target/release/vchat-app "$stage/vchat"
+          cp app/src-tauri/icons/icon.png "$stage/vchat.png"
+          cp app/packaging/arch/vchat.desktop "$stage/"
+          tar -C "$(dirname "$stage")" -czf "dist/$tarball" vchat
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+          sha256sum dist/*
+      - uses: actions/upload-artifact@v3
+        with:
+          name: vchat-linux-${{ matrix.carch }}
+          path: dist/*
+      - name: Publish to the Arch repository
+        env:
+          PACKAGE_TOKEN: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+        run: |
+          owner="${GITHUB_REPOSITORY%%/*}"
+          curl --fail-with-body -sS -X PUT --user "crowdersoup:$PACKAGE_TOKEN" \
+            --upload-file dist/vchat-*.pkg.tar.zst "$GITHUB_SERVER_URL/api/packages/$owner/arch/vchat"
+      - name: Publish to the download page
+        env:
+          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
+        run: |
+          curl -fsS -X POST -H "X-Release-Key: $RELEASE_UPLOAD_KEY" \
+            -F "apk=@dist/$TARBALL" --form-string "version=$VERSION" \
+            --form-string "version_code=${{ github.run_number }}" --form-string "platform=linux-$CARCH" \
+            https://vchat.crowdersoup.com/api/releases
+
+  macos:
+    # A label of the MacBook runner: the job runs on macOS itself.
+    runs-on: macos-arm64
+    timeout-minutes: 60
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the Mac
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64 || { echo "expected an Apple silicon Mac"; exit 1; }
+          xcode-select -p || { echo "Install the Xcode command line tools: xcode-select --install"; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Rust and the build cache in a folder of their own, apart from the
+      # laptop owner's (as vJournal's macos.yml).
+      - name: Install Rust
+        run: |
+          tools="$HOME/Library/Caches/vchat-ci"
+          export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo"
+          if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.99.1
+          fi
+          "$CARGO_HOME/bin/rustup" toolchain install 1.99.1 --profile minimal
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_TARGET_DIR=$tools/target"
+          } >> "$GITHUB_ENV"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build the UI
+        working-directory: app/ui
+        run: npm ci && npm run build
+      - name: Build
+        working-directory: app/src-tauri
+        run: |
+          rm -rf "$CARGO_TARGET_DIR/release/bundle"
+          ../ui/node_modules/.bin/tauri build \
+            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}"
+      - name: Check and package the app
+        run: |
+          app="$CARGO_TARGET_DIR/release/bundle/macos/vChat.app"
+          test -d "$app" || { echo "no app was built"; ls -R "$CARGO_TARGET_DIR/release/bundle" || true; exit 1; }
+          lipo -archs "$app/Contents/MacOS/"*
+          codesign --verify --deep --strict --verbose=2 "$app"
+          stage=$(mktemp -d)
+          ditto "$app" "$stage/vChat.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="vChat-$VERSION-arm64.dmg"
+          hdiutil create -volname vChat -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
+          hdiutil verify "$dmg"
+          rm -rf "$stage"
+          shasum -a 256 "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v3
+        with:
+          name: vchat-macos
+          path: vChat-*-arm64.dmg
+      - name: Publish to the download page
+        env:
+          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
+        run: |
+          curl -fsS -X POST -H "X-Release-Key: $RELEASE_UPLOAD_KEY" \
+            -F "apk=@$DMG" --form-string "version=$VERSION" \
+            --form-string "version_code=${{ github.run_number }}" --form-string "platform=macos" \
+            https://vchat.crowdersoup.com/api/releases

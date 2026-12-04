@@ -30,6 +30,39 @@ fn notice_id(key: &str) -> i32 {
     (hash & 0x7fff_ffff) as i32
 }
 
+/// What to notify about, from a sync's events: the chat's setting
+/// (everything / mentions / nothing), one notification per chat, channel
+/// ones as "#general" / "sender: text". Shared by Android's push service and
+/// the desktop app.
+pub fn notices_for(client: &vchat_core::Client<crate::keys::AppSigner>, events: &[Event]) -> vchat_core::Result<Vec<Notice>> {
+    let mut notices = Vec::new();
+    for event in events {
+        let Event::Message { message } = event else { continue };
+        if !client.should_notify(message)? {
+            continue;
+        }
+        let Ok(chat) = client.chat_info(&message.chat) else { continue };
+        let name = chat.title.clone().or(chat.peer_handle.clone()).unwrap_or_else(|| "vChat".into());
+        let text = if message.kind == "photo" {
+            if message.body.is_empty() { "📷 Photo".to_string() } else { format!("📷 {}", message.body) }
+        } else {
+            message.body.clone()
+        };
+        let (title, body) = if chat.kind == "channel" {
+            (format!("#{name}"), format!("{}: {text}", message.sender_handle))
+        } else {
+            (name, text)
+        };
+        notices.push(Notice {
+            id: notice_id(&message.chat),
+            title,
+            body,
+            chat: message.chat.clone(),
+        });
+    }
+    Ok(notices)
+}
+
 #[derive(Serialize, Default)]
 struct Wake {
     notices: Vec<Notice>,
@@ -46,7 +79,7 @@ pub fn on_wake(data_dir: &Path) -> String {
     let synced = crate::core::with(data_dir, |client| {
         let events = client.sync()?;
         let mut found = Wake::default();
-        for event in events {
+        for event in &events {
             let Event::Message { message } = event else { continue };
             let Ok(chat) = client.chat_info(&message.chat) else { continue };
             if message.photo.is_some() && chat.save_photos && !message.outgoing {
@@ -54,28 +87,8 @@ pub fn on_wake(data_dir: &Path) -> String {
                     found.saves.push(path.to_string_lossy().into_owned());
                 }
             }
-            if !client.should_notify(&message)? {
-                continue;
-            }
-            let name = chat.title.clone().or(chat.peer_handle.clone()).unwrap_or_else(|| "vChat".into());
-            let text = if message.kind == "photo" {
-                if message.body.is_empty() { "📷 Photo".to_string() } else { format!("📷 {}", message.body) }
-            } else {
-                message.body.clone()
-            };
-            let (title, body) = if chat.kind == "channel" {
-                (format!("#{name}"), format!("{}: {text}", message.sender_handle))
-            } else {
-                (name, text)
-            };
-            found.notices.push(Notice {
-                // One notification per chat: a newer message replaces it.
-                id: notice_id(&message.chat),
-                title,
-                body,
-                chat: message.chat,
-            });
         }
+        found.notices = notices_for(client, &events)?;
         Ok(found)
     });
     match synced {

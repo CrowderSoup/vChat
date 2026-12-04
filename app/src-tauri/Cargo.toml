@@ -29,6 +29,10 @@ tauri-plugin-vchat-push = { path = "../plugins/push" }
 vchat-core = { path = "../../core/crates/vchat-core" }
 openmls_traits = "=0.6.0"
 
+# Desktop: notifications from the app itself (no push service there).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-notification = "=2.8.1"
+
 # The push service calls into Rust with no window open (src/android_push.rs).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.21.1"

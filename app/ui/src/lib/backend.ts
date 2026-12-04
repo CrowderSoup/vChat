@@ -37,6 +37,8 @@ export type Message = {
   photo: PhotoRef | null;
   reactions: { emoji: string; handles: string[] }[];
 };
+export type PendingDevice = { id: string; name: string; platform: string; code: string };
+export type LinkStatus = { code: string; awaiting: boolean; pending: PendingDevice[] };
 export type ChatSummary = { chat: Chat; last: Message | null; unread: number; space_title: string | null };
 
 type Commands = {
@@ -74,6 +76,10 @@ type Commands = {
   photo: [{ message: string }, string];
   save_photo: [{ message: string }, null];
   react: [{ message: string; emoji: string }, Message];
+  platform: [Record<string, never>, 'android' | 'linux' | 'macos' | 'ios'];
+  link_status: [Record<string, never>, LinkStatus];
+  approve_device: [{ device: string }, null];
+  reject_device: [{ device: string }, null];
 };
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -305,6 +311,10 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return fakeMessages.filter((m) => m.chat === a.chat);
     case 'start_dm':
       return fakeChat;
+    case 'platform':
+      return 'linux';
+    case 'link_status':
+      return { code: '482 913', awaiting: false, pending: [] };
     case 'react': {
       const m = fakeMessages.find((x) => x.id === a.message)!;
       const existing = m.reactions.find((r) => r.emoji === a.emoji);

@@ -12,6 +12,13 @@
       <input type="text" readonly value="{{ obtainium }}" onclick="this.select()" style="font-size:.8rem;letter-spacing:0;text-transform:none;height:44px">
     </div>
   {% else %}
-    <p class="notice">No app has been published here yet.</p>
+    <p class="notice">No Android app has been published here yet.</p>
+  {% endif %}
+  {% if desktop %}
+    <h2 style="margin:8px 0 0;font-size:1.1rem">On a computer</h2>
+    {% for label, r in desktop %}
+      <a class="button" href="{% url 'app-latest-platform' r.platform %}">{{ label }} · {{ r.version }}</a>
+    {% endfor %}
+    <p class="small">Sign in on the computer, then approve it in vChat on your phone (the codes must match). On a Mac, the first open needs right-click → Open, since the app isn't notarized yet. On Arch/Omarchy: the vchat package in the Forgejo pacman repository.</p>
   {% endif %}
 {% endblock %}

@@ -8,19 +8,30 @@ from django.db import models
 
 
 class Release(models.Model):
-    version = models.CharField(max_length=40, unique=True)
+    class Platform(models.TextChoices):
+        ANDROID = "android", "Android"
+        MACOS = "macos", "macOS (Apple silicon)"
+        LINUX_X86_64 = "linux-x86_64", "Linux (x86_64)"
+        LINUX_AARCH64 = "linux-aarch64", "Linux (ARM)"
+
+    platform = models.CharField(max_length=20, choices=Platform.choices, default=Platform.ANDROID)
+    version = models.CharField(max_length=40)
     version_code = models.PositiveIntegerField()
     size = models.PositiveBigIntegerField()
     sha256 = models.CharField(max_length=64)
     blob_key = models.CharField(max_length=200)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    filename = models.CharField(max_length=120, blank=True)
+
     class Meta:
         ordering = ["-version_code"]
+        constraints = [models.UniqueConstraint(fields=["platform", "version"], name="unique_release_per_platform")]
 
-    @property
-    def filename(self) -> str:
-        return f"vchat-{self.version}.apk"
+    def save(self, *args, **kwargs):
+        if not self.filename:
+            self.filename = f"vchat-{self.version}.apk"
+        super().save(*args, **kwargs)
 
 
 def new_link_token() -> str:

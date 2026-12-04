@@ -1,0 +1,26 @@
+# The desktop app as a pacman package, for the Forgejo Arch repository
+# (.forgejo/workflows/desktop.yml). It packs a vchat-app that CI has already
+# built: VCHAT_VERSION, VCHAT_BINARY and VCHAT_ICON say which.
+#
+# Install (Omarchy/Arch), once:
+#   [vchat]
+#   SigLevel = Optional TrustAll
+#   Server = https://git.crowdersoup.com/api/packages/CrowderSoup/arch/vchat/$arch
+# in /etc/pacman.conf, then: sudo pacman -Sy vchat
+pkgname=vchat
+pkgver=${VCHAT_VERSION:?set VCHAT_VERSION, e.g. 0.1.50}
+pkgrel=1
+pkgdesc="vChat: family chat that only family can read"
+arch=('aarch64' 'x86_64')
+url="https://vchat.crowdersoup.com"
+license=('LicenseRef-proprietary')
+# Linked: webkit2gtk-4.1, gtk3 (and libsoup3 through them). Notifications
+# go over D-Bus to whatever notification daemon runs (mako on Omarchy).
+depends=('webkit2gtk-4.1' 'gtk3')
+options=('!strip' '!debug')
+
+package() {
+  install -Dm755 "${VCHAT_BINARY:?}" "$pkgdir/usr/bin/vchat"
+  install -Dm644 "${VCHAT_ICON:?}" "$pkgdir/usr/share/icons/hicolor/512x512/apps/vchat.png"
+  install -Dm644 "$startdir/vchat.desktop" "$pkgdir/usr/share/applications/vchat.desktop"
+}

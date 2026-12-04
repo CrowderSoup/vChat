@@ -12,6 +12,7 @@
     onChanged,
     type Chat,
     type ChatSummary,
+    type LinkStatus,
     type Message,
     type PushStatus,
     type SignInStarted,
@@ -30,6 +31,11 @@
   let spaces = $state<Chat[]>([]);
   let settingsOpen = $state(false);
   let viewing = $state<Message | null>(null);
+  let platform = $state<string>('android');
+  let link = $state<LinkStatus | null>(null);
+  let linkBusy = $state('');
+  let wide = $state(false);
+  const desktop = $derived(platform !== 'android' && platform !== 'ios');
   let messages = $state<Message[]>([]);
   let syncError = $state('');
   let confirmSignOut = $state(false);
@@ -46,6 +52,7 @@
     if (status?.state !== 'signed_in') return;
     try {
       [summaries, spaces] = await Promise.all([call('chats'), call('spaces')]);
+      call('link_status').then((l) => (link = l)).catch(() => {});
       if (openChat) {
         const fresh = summaries.find((s) => s.chat.id === openChat!.id);
         if (fresh) openChat = fresh.chat;
@@ -70,12 +77,44 @@
   }
 
   function setLive(on: boolean) {
-    if (status?.state === 'signed_in') call('set_live', { on });
+    // A computer has no push: it keeps listening while the app runs.
+    if (status?.state === 'signed_in') call('set_live', { on: on || desktop });
   }
+
+  async function approve(id: string) {
+    linkBusy = id;
+    try {
+      await call('approve_device', { device: id });
+      link = await call('link_status');
+    } catch (e) {
+      syncError = (e as { message?: string })?.message ?? "Couldn't add the device.";
+    } finally {
+      linkBusy = '';
+    }
+  }
+
+  async function reject(id: string) {
+    linkBusy = id;
+    try {
+      await call('reject_device', { device: id });
+      link = await call('link_status');
+    } finally {
+      linkBusy = '';
+    }
+  }
+
+  onMount(() => {
+    const media = window.matchMedia('(min-width: 900px)');
+    const onWidth = () => (wide = media.matches);
+    onWidth();
+    media.addEventListener('change', onWidth);
+    return () => media.removeEventListener('change', onWidth);
+  });
 
   onMount(() => {
     let stop: (() => void) | undefined;
     (async () => {
+      platform = await call('platform');
       status = await call('status');
       if (status.state === 'signed_in') status = await call('refresh');
       stop = await onChanged(reload);
@@ -209,8 +248,77 @@
   }
 </script>
 
+{#snippet linking()}
+  {#if link?.awaiting}
+    <div class="note teal link">
+      <div>
+        <b>Approve this {desktop ? 'computer' : 'phone'} on your other device</b>
+        <p>Open vChat where you're already signed in. It will ask about this {desktop ? 'computer' : 'phone'}: check it shows</p>
+        <p class="code-inline">{link.code}</p>
+      </div>
+    </div>
+  {/if}
+  {#each link?.pending ?? [] as device (device.id)}
+    <div class="note copper link">
+      <div>
+        <b>New device signed in as you</b>
+        <p>{device.name}{device.platform ? ` (${device.platform})` : ''}. Approve it only if it shows</p>
+        <p class="code-inline">{device.code}</p>
+        <p class="small">It gets your chats from now on, not their history.</p>
+        <div class="pair">
+          <button class="btn ghost small" onclick={() => reject(device.id)} disabled={!!linkBusy}>Not me</button>
+          <button class="btn small" onclick={() => approve(device.id)} disabled={!!linkBusy}>
+            {linkBusy === device.id ? 'Adding…' : 'Approve'}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/each}
+{/snippet}
+
+{#snippet conversationPane(chat: Chat)}
+  <Conversation
+    {chat}
+    {messages}
+    me={status?.state === 'signed_in' ? status.user.handle : ''}
+    spaceTitle={spaceTitle(chat)}
+    onback={() => (wide ? (openChat = null) : history.back())}
+    onsent={sent}
+    oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
+    onphoto={(m) => ((viewing = m), pushLayer('photo'))}
+  />
+  {#if settingsOpen}
+    <ChatSettings {chat} spaceTitle={spaceTitle(chat)} onclose={() => history.back()} onchanged={changed} />
+  {/if}
+  {#if viewing}
+    <PhotoViewer message={viewing} onclose={() => history.back()} />
+  {/if}
+{/snippet}
+
 {#if status === null}
   <div class="screen"></div>
+{:else if status.state === 'signed_in' && wide && tab === 'chats'}
+  <main class="screen split">
+    <aside class="side">
+      <header class="appbar">
+        <h1>Chats</h1>
+        <button class="btn small" onclick={() => (newChat = true)}><Icon name="plus" size={16} />New</button>
+        <button class="iconbtn" onclick={() => (tab = 'you')} aria-label="You"><Icon name="user" /></button>
+      </header>
+      <div class="body">
+        {@render linking()}
+        {#if syncError}<p class="note copper" role="status">{syncError}</p>{/if}
+        <ChatList {summaries} {spaces} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+      </div>
+    </aside>
+    <section class="pane">
+      {#if openChat}
+        {@render conversationPane(openChat)}
+      {:else}
+        <div class="placeholder"><Icon name="chat" size={40} /><p>Pick a chat on the left.</p></div>
+      {/if}
+    </section>
+  </main>
 {:else if status.state === 'signed_out'}
   <main class="screen signin">
     <div class="hero">
@@ -241,28 +349,17 @@
   </main>
 {:else if openChat}
   <main class="screen convo-screen">
-    <Conversation
-      chat={openChat}
-      {messages}
-      me={status.user.handle}
-      spaceTitle={spaceTitle(openChat)}
-      onback={() => history.back()}
-      onsent={sent}
-      oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
-      onphoto={(m) => ((viewing = m), pushLayer('photo'))}
-    />
-    {#if settingsOpen}
-      <ChatSettings chat={openChat} spaceTitle={spaceTitle(openChat)} onclose={() => history.back()} onchanged={changed} />
-    {/if}
-    {#if viewing}
-      <PhotoViewer message={viewing} onclose={() => history.back()} />
-    {/if}
+    {@render conversationPane(openChat)}
   </main>
 {:else}
   <main class="screen app">
-    <header class="appbar"><h1>{tab === 'chats' ? 'Chats' : 'You'}</h1></header>
+    <header class="appbar">
+      {#if wide}<button class="iconbtn" onclick={() => (tab = 'chats')} aria-label="Back to chats"><Icon name="back" /></button>{/if}
+      <h1>{tab === 'chats' ? 'Chats' : 'You'}</h1>
+    </header>
     <div class="body">
       {#if tab === 'chats'}
+        {@render linking()}
         {#if syncError}<p class="note copper" role="status">{syncError}</p>{/if}
         {#if push?.supported && !push.granted}
           <div class="note copper allow">
@@ -288,7 +385,8 @@
           <div class="row">
             <div class="text">
               <span class="title">{status.device.name}</span>
-              <span class="meta">Its key never leaves this phone. Chats live only here: a new phone starts empty.</span>
+              <span class="meta">Its key never leaves this device. Chats live only here: a new device starts empty.</span>
+              {#if link}<span class="meta">This device's code: <b>{link.code}</b></span>{/if}
             </div>
           </div>
         </div>
@@ -349,6 +447,76 @@
     /* Old WebViews (Android 12's) report no inset: keep clear of the status bar anyway. */
     padding-top: max(env(safe-area-inset-top, 0px), 28px);
   }
+  .split {
+    display: grid;
+    grid-template-columns: minmax(300px, 380px) 1fr;
+    height: 100vh;
+    padding-top: 0;
+  }
+  .split .side {
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+    padding-top: 12px;
+  }
+  .split .side .appbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .split .side .appbar h1 {
+    flex: 1;
+  }
+  .split .side .body {
+    padding-bottom: 24px;
+  }
+  .split .pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100vh;
+    padding-top: 12px;
+    position: relative;
+  }
+  .placeholder {
+    margin: auto;
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    color: var(--ink-subtle);
+  }
+  .iconbtn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 0;
+    background: none;
+    color: var(--ink-soft);
+    display: grid;
+    place-items: center;
+  }
+  .appbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .link div {
+    flex: 1;
+    display: grid;
+    gap: 4px;
+  }
+  .link p {
+    margin: 0;
+  }
+  .code-inline {
+    font: 700 1.5rem/1.2 var(--font-mono);
+    letter-spacing: 0.08em;
+    color: var(--teal-strong);
+  }
+  .small {
+    font-size: 0.82rem;
+    color: var(--ink-subtle);
+  }
   .convo-screen {
     /* Minus the keyboard (--kb, +layout.svelte), so the composer sits above
        it. 100vh for Android 12's WebView (Chrome 95), which has no dvh; the
@@ -358,7 +526,77 @@
     min-height: 0;
   }
   @supports (height: 100dvh) {
-    .convo-screen {
+    .split {
+    display: grid;
+    grid-template-columns: minmax(300px, 380px) 1fr;
+    height: 100vh;
+    padding-top: 0;
+  }
+  .split .side {
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+    padding-top: 12px;
+  }
+  .split .side .appbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .split .side .appbar h1 {
+    flex: 1;
+  }
+  .split .side .body {
+    padding-bottom: 24px;
+  }
+  .split .pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100vh;
+    padding-top: 12px;
+    position: relative;
+  }
+  .placeholder {
+    margin: auto;
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    color: var(--ink-subtle);
+  }
+  .iconbtn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 0;
+    background: none;
+    color: var(--ink-soft);
+    display: grid;
+    place-items: center;
+  }
+  .appbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .link div {
+    flex: 1;
+    display: grid;
+    gap: 4px;
+  }
+  .link p {
+    margin: 0;
+  }
+  .code-inline {
+    font: 700 1.5rem/1.2 var(--font-mono);
+    letter-spacing: 0.08em;
+    color: var(--teal-strong);
+  }
+  .small {
+    font-size: 0.82rem;
+    color: var(--ink-subtle);
+  }
+  .convo-screen {
       height: calc(100dvh - var(--kb, 0px));
     }
   }
