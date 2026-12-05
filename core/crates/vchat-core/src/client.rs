@@ -37,7 +37,7 @@ const KEY_PACKAGE_BATCH: usize = 20;
 const ATTEMPTS: usize = 4;
 
 const CHAT_COLS: &str = "group_id, kind, peer_handle, title, space, notify, save_photos";
-const MESSAGE_COLS: &str = "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo";
+const MESSAGE_COLS: &str = "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo, link";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Chat {
@@ -69,6 +69,8 @@ pub struct Message {
     pub state: String,
     pub mentions: Vec<String>,
     pub photo: Option<PhotoRef>,
+    /// A link's card, from the sender.
+    pub link: Option<crate::link::LinkPreview>,
     /// Who reacted with what, oldest emoji first.
     pub reactions: Vec<Reaction>,
 }
@@ -111,6 +113,8 @@ pub struct ChatSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+// A sync's events live briefly; boxing Message isn't worth the noise.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// Someone added this device to a chat.
     ChatStarted { chat: Chat },
@@ -1091,10 +1095,21 @@ impl<S: DeviceSigner> Client<S> {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| Error::Mls(e.to_string()))?;
+        // Whatever a sender put in a card, kept within the limits.
+        let link = message
+            .link
+            .clone()
+            .and_then(crate::link::LinkPreview::checked)
+            // The card's link must be one the message shows: tapping it
+            // opens that, not somewhere else.
+            .filter(|l| message.body.contains(&l.url))
+            .map(|l| serde_json::to_string(&l))
+            .transpose()
+            .map_err(|e| Error::Mls(e.to_string()))?;
         let inserted = self.store.db.execute(
             "INSERT OR IGNORE INTO vchat_messages
-               (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 message.id,
                 group_id,
@@ -1109,6 +1124,7 @@ impl<S: DeviceSigner> Client<S> {
                 payload,
                 serde_json::to_string(&message.mentions).unwrap_or_else(|_| "[]".into()),
                 photo,
+                link,
             ],
         )?;
         Ok(inserted == 1)
@@ -1127,6 +1143,14 @@ impl<S: DeviceSigner> Client<S> {
     /// [`Self::flush_outbox`] sends it.
     pub fn queue_text(&mut self, chat: &str, text: &str) -> Result<Message> {
         self.queue(chat, AppMessage::text(text))
+    }
+
+    /// A text with a link card the sender's app made (see [`crate::link`]).
+    /// A card whose link isn't in the text is dropped.
+    pub fn queue_text_with_link(&mut self, chat: &str, text: &str, link: Option<crate::link::LinkPreview>) -> Result<Message> {
+        let mut message = AppMessage::text(text);
+        message.link = link.and_then(crate::link::LinkPreview::checked).filter(|l| text.contains(&l.url));
+        self.queue(chat, message)
     }
 
     /// Encrypt a photo (JPEG, already resized and without metadata), upload
@@ -1228,7 +1252,7 @@ impl<S: DeviceSigner> Client<S> {
                 &format!("SELECT {MESSAGE_COLS}, group_id FROM vchat_messages WHERE id = ?1"),
                 [id],
                 |r| {
-                    let chat = b64(&r.get::<_, Vec<u8>>(9)?);
+                    let chat = b64(&r.get::<_, Vec<u8>>(10)?);
                     row_message(r, &chat)
                 },
             )
@@ -1540,6 +1564,7 @@ fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
 fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
     let mentions: String = r.get(7)?;
     let photo: Option<String> = r.get(8)?;
+    let link: Option<String> = r.get(9)?;
     Ok(Message {
         id: r.get(0)?,
         chat: chat.to_string(),
@@ -1551,6 +1576,7 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
         state: r.get(6)?,
         mentions: serde_json::from_str(&mentions).unwrap_or_default(),
         photo: photo.and_then(|p| serde_json::from_str(&p).ok()),
+        link: link.and_then(|l| serde_json::from_str(&l).ok()),
         reactions: Vec::new(),
     })
 }

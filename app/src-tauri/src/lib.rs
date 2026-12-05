@@ -450,13 +450,20 @@ async fn start_dm(window: WebviewWindow, state: State<'_, AppState>, handle: Str
 
 /// Queue a message (shown at once as pending) and send it in the background.
 #[tauri::command]
-async fn send(window: WebviewWindow, state: State<'_, AppState>, chat: String, text: String) -> Result<Message, Failure> {
+async fn send(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    chat: String,
+    text: String,
+    link: Option<vchat_core::LinkPreview>,
+) -> Result<Message, Failure> {
     main_window(&window)?;
     let text = text.trim().to_string();
     if text.is_empty() || text.len() > 20_000 {
         return Err(failure("Messages can be up to 20,000 characters"));
     }
-    let message = blocking(state.data_dir.clone(), move |client| client.queue_text(&chat, &text)).await?;
+    let message =
+        blocking(state.data_dir.clone(), move |client| client.queue_text_with_link(&chat, &text, link)).await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
 }
@@ -695,6 +702,28 @@ fn set_live(window: WebviewWindow, state: State<'_, AppState>, on: bool) -> Resu
     Ok(())
 }
 
+/// A link's card, fetched by this device (the sender): title, description,
+/// site, and the image as served, for the window to shrink. `None` when the
+/// page has nothing to show.
+#[tauri::command]
+async fn link_preview(window: WebviewWindow, url: String) -> Result<Option<vchat_core::link::Page>, Failure> {
+    main_window(&window)?;
+    let page = tauri::async_runtime::spawn_blocking(move || vchat_core::link::fetch(&url).ok())
+        .await
+        .map_err(|_| failure("Couldn't load the preview"))?;
+    Ok(page)
+}
+
+/// Open a link from a message in the browser.
+#[tauri::command]
+fn open_web(window: WebviewWindow, url: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    if !vchat_core::link::is_web_url(&url) {
+        return Err(failure("Only web links open"));
+    }
+    open(&window, &url).map_err(|_| failure("Couldn't open the browser"))
+}
+
 fn open(window: &WebviewWindow, url: &str) -> Result<(), tauri_plugin_opener::Error> {
     use tauri_plugin_opener::OpenerExt;
     window.opener().open_url(url, None::<&str>)
@@ -784,7 +813,9 @@ pub fn run() {
             approve_device,
             reject_device,
             waiting,
-            leave_chat
+            leave_chat,
+            link_preview,
+            open_web
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

@@ -16,12 +16,14 @@ pub mod api;
 pub mod client;
 pub mod envelope;
 pub mod error;
+pub mod link;
 pub mod photo;
 pub mod signer;
 pub mod store;
 
 pub use client::{link_code, Chat, ChatSummary, Client, Event, Message, PendingDevice};
 pub use envelope::PhotoRef;
+pub use link::LinkPreview;
 pub use error::{Error, Result};
 pub use signer::{DeviceSigner, SoftwareP256};
 

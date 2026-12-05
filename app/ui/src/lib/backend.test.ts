@@ -21,7 +21,7 @@ describe('deviceName', () => {
   });
 });
 
-import { chatName, firstEmoji, mentionParts, when, type Chat } from './backend';
+import { bodyParts, chatName, firstEmoji, firstUrl, mentionParts, when, type Chat } from './backend';
 
 const dm: Chat = { id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery', space: null, notify: 'all', save_photos: false };
 
@@ -63,5 +63,26 @@ describe('firstEmoji', () => {
   it('refuses letters', () => {
     expect(firstEmoji('ok')).toBeNull();
     expect(firstEmoji('  ')).toBeNull();
+  });
+});
+
+describe('links', () => {
+  it('finds the first link, without trailing punctuation', () => {
+    expect(firstUrl('look: https://example.com/a?b=1.')).toBe('https://example.com/a?b=1');
+    expect(firstUrl('(see https://en.wikipedia.org/wiki/Cat_(disambiguation))')).toBe(
+      'https://en.wikipedia.org/wiki/Cat_(disambiguation)',
+    );
+    expect(firstUrl('(see https://example.com/x)')).toBe('https://example.com/x');
+    expect(firstUrl('no link, just example.com')).toBeNull();
+    expect(firstUrl('javascript:alert(1)')).toBeNull();
+  });
+
+  it('splits a body into text, mentions and links', () => {
+    expect(bodyParts('@AveryQuinn look https://youtu.be/x! ok')).toEqual([
+      { text: '@AveryQuinn', mention: true },
+      { text: ' look ', mention: false },
+      { text: 'https://youtu.be/x', url: 'https://youtu.be/x' },
+      { text: '! ok', mention: false },
+    ]);
   });
 });

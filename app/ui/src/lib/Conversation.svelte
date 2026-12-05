@@ -7,7 +7,17 @@
   import Icon from './Icon.svelte';
   import PhotoBubble from './PhotoBubble.svelte';
   import ReactionBar from './ReactionBar.svelte';
-  import { call, chatName, mentionParts, preparePhoto, type Chat, type Message } from './backend.ts';
+  import {
+    bodyParts,
+    call,
+    cardFrom,
+    chatName,
+    firstUrl,
+    preparePhoto,
+    type Chat,
+    type LinkPreview,
+    type Message,
+  } from './backend.ts';
 
   let {
     chat,
@@ -35,6 +45,45 @@
   let list: HTMLElement | undefined = $state();
   let picker: HTMLInputElement | undefined = $state();
   let reacting = $state<Message | null>(null);
+  // The link card for what's being typed: fetched by this device after a
+  // pause, sent inside the encrypted message. ✕ drops it for that link.
+  let card = $state<LinkPreview | null>(null);
+  let cardUrl = $state<string | null>(null);
+  let cardLoading = $state(false);
+  let dropped = new Set<string>();
+  let cardTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const url = firstUrl(text);
+    if (url === cardUrl) return;
+    clearTimeout(cardTimer);
+    card = null;
+    cardUrl = url;
+    cardLoading = false;
+    if (!url || dropped.has(url)) return;
+    cardTimer = setTimeout(async () => {
+      cardLoading = true;
+      try {
+        const page = await call('link_preview', { url });
+        const made = page ? await cardFrom(page) : null;
+        if (cardUrl === url) card = made;
+      } catch {
+        // No card, then.
+      } finally {
+        if (cardUrl === url) cardLoading = false;
+      }
+    }, 600);
+  });
+  function dropCard() {
+    if (cardUrl) dropped.add(cardUrl);
+    card = null;
+    cardLoading = false;
+  }
+  function openWeb(event: Event, url: string) {
+    event.stopPropagation();
+    event.preventDefault();
+    call('open_web', { url }).catch((e) => (error = (e as { message?: string })?.message ?? "Couldn't open it."));
+  }
+
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
   let pressed = false;
 
@@ -87,9 +136,11 @@
     const body = text.trim();
     if (!body) return;
     error = '';
+    const link = card && body.includes(card.url) ? card : null;
     text = '';
     try {
-      onsent(await call('send', { chat: chat.id, text: body }));
+      onsent(await call('send', { chat: chat.id, text: body, link }));
+      dropped = new Set();
     } catch (e) {
       text = body;
       error = (e as { message?: string })?.message ?? "Couldn't send.";
@@ -172,9 +223,32 @@
         {#if m.photo}<PhotoBubble message={m} />{/if}
         {#if m.body}
           <span class="body">
-            {#each mentionParts(m.body) as part, j (j)}
-              {#if part.mention}<span class="mention">{part.text}</span>{:else}{part.text}{/if}
+            {#each bodyParts(m.body) as part, j (j)}
+              {#if part.url}<span
+                  class="url"
+                  role="link"
+                  tabindex="0"
+                  onclick={(e) => openWeb(e, part.url!)}
+                  onkeydown={(e) => e.key === 'Enter' && openWeb(e, part.url!)}
+                  onpointerdown={(e) => e.stopPropagation()}>{part.text}</span
+                >{:else if part.mention}<span class="mention">{part.text}</span>{:else}{part.text}{/if}
             {/each}
+          </span>
+        {/if}
+        {#if m.link}
+          <span
+            class="card"
+            role="link"
+            tabindex="0"
+            onclick={(e) => openWeb(e, m.link!.url)}
+            onkeydown={(e) => e.key === 'Enter' && openWeb(e, m.link!.url)}
+          >
+            {#if m.link.image}<img src="data:image/jpeg;base64,{m.link.image}" alt="" />{/if}
+            <span class="card-text">
+              {#if m.link.site}<span class="site">{m.link.site}</span>{/if}
+              {#if m.link.title}<span class="title">{m.link.title}</span>{/if}
+              {#if m.link.description}<span class="desc">{m.link.description}</span>{/if}
+            </span>
           </span>
         {/if}
         <span class="t">
@@ -220,6 +294,20 @@
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
   {#if uploading}<p class="fine">Encrypting and uploading the photo…</p>{/if}
+  {#if card || cardLoading}
+    <div class="draft-card">
+      {#if card?.image}<img src="data:image/jpeg;base64,{card.image}" alt="" />{/if}
+      <span class="card-text">
+        {#if card}
+          {#if card.site}<span class="site">{card.site}</span>{/if}
+          <span class="title">{card.title ?? card.url}</span>
+        {:else}
+          <span class="site">Loading preview…</span>
+        {/if}
+      </span>
+      <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" size={16} /></button>
+    </div>
+  {/if}
   <div class="fields">
     <button type="button" class="round" onclick={() => picker?.click()} aria-label="Send a photo" disabled={uploading}>
       <Icon name="image" />
@@ -242,6 +330,96 @@
 </form>
 
 <style>
+  .url {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    word-break: break-all;
+    cursor: pointer;
+  }
+  .card,
+  .draft-card {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 12px;
+    background: var(--paper);
+    border: 1px solid var(--line-soft);
+    color: var(--ink);
+    text-align: left;
+    margin: 6px 0 2px;
+    max-width: 320px;
+    cursor: pointer;
+  }
+  .card img {
+    width: 100%;
+    max-height: 180px;
+    object-fit: cover;
+    display: block;
+  }
+  .card-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    min-width: 0;
+  }
+  .card .site,
+  .draft-card .site {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-subtle);
+  }
+  .card .title,
+  .draft-card .title {
+    font-weight: 700;
+    font-size: 0.9rem;
+    line-height: 1.25;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .card .desc {
+    font-size: 0.8rem;
+    color: var(--ink-soft);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .draft-card {
+    flex-direction: row;
+    align-items: center;
+    max-width: none;
+    margin: 0 0 8px;
+    cursor: default;
+  }
+  .draft-card img {
+    width: 56px;
+    height: 56px;
+    object-fit: cover;
+    flex: none;
+  }
+  .draft-card .card-text {
+    flex: 1;
+  }
+  .drop {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    margin-right: 4px;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--ink-soft);
+    display: grid;
+    place-items: center;
+  }
   .bar {
     flex: none;
     display: flex;

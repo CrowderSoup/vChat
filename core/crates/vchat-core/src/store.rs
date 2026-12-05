@@ -154,6 +154,13 @@ impl Store {
                  PRAGMA user_version = 5;",
             )?;
         }
+        if version < 6 {
+            // Link cards (JSON).
+            db.execute_batch(
+                "ALTER TABLE vchat_messages ADD COLUMN link TEXT;
+                 PRAGMA user_version = 6;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

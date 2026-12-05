@@ -24,6 +24,8 @@
 //!     photo <chat> <file.jpg> [caption]   send a photo (any bytes; the phone sends JPEG)
 //!     getphoto <message> <out>   download and decrypt a photo
 //!     react <message> <emoji>    react to a message (again: take it back)
+//!     preview <url>              a link's card (no account needed)
+//!     send-card <chat> <text> <json>  a text with a link card
 //!     code                       this device's link code
 //!     devices                    your other devices waiting for approval
 //!     approve <device>           add a new device of yours to all your chats
@@ -99,6 +101,23 @@ fn main() -> ExitCode {
         return usage();
     }
 
+    // No account needed: what a link's card would be.
+    if let [command, url] = &args[..] {
+        if command == "preview" {
+            return match vchat_core::link::fetch(url) {
+                Ok(mut page) => {
+                    page.image = page.image.map(|i| format!("{} base64 chars", i.len()));
+                    println!("{}", serde_json::to_string(&page).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("vchat: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     let signer = match load_signer(&state) {
         Ok(s) => s,
         Err(e) => {
@@ -109,6 +128,12 @@ fn main() -> ExitCode {
     let result = (|| -> Result<(), Error> {
         let mut client = Client::open(&state.join("vchat.db"), &server, &token, signer)?;
         match (args[0].as_str(), &args[1..]) {
+            ("send-card", [chat, text, card]) => {
+                let card = serde_json::from_str(card).map_err(|e| Error::Mls(e.to_string()))?;
+                let queued = client.queue_text_with_link(chat, text, Some(card))?;
+                client.flush_outbox()?;
+                print(client.message(&queued.id)?)
+            }
             ("whoami", []) => print(serde_json::json!({ "handle": client.handle(), "device": client.device_id() })),
             ("dm", [handle]) => print(client.start_dm(handle.trim_start_matches('@'))?),
             ("send", [chat, text]) => {

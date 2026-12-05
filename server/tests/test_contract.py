@@ -382,3 +382,22 @@ def test_leaving_a_shared_space(pair, live_server, tmp_path):
     # He can still talk there, and she gets nothing.
     a.run("send", general["id"], "just me now")
     assert z.bodies(z.sync()) == []
+
+
+def test_a_link_card_travels_in_the_message(pair):
+    a, z = pair
+    [dm] = a.run("dm", "AveryQuinn")
+    z.sync()
+    card = {"url": "https://youtu.be/x", "title": "A " + "very " * 100 + "long title", "site": "YouTube", "image": "AAAA"}
+    [sent] = a.run("send-card", dm["id"], "watch https://youtu.be/x", json.dumps(card))
+    assert sent["link"]["site"] == "YouTube"
+    [event] = [e for e in z.sync() if e["event"] == "message"]
+    link = event["message"]["link"]
+    assert link["url"] == "https://youtu.be/x" and link["image"] == "AAAA"
+    assert len(link["title"]) == 300 and link["title"].endswith("…")  # clipped to the limit
+    # A card for a link that isn't in the text, or isn't a web link, is dropped.
+    [sent] = a.run("send-card", dm["id"], "no link here", json.dumps(card))
+    assert sent["link"] is None
+    bad = {"url": "javascript:alert(1)", "title": "x"}
+    [sent] = a.run("send-card", dm["id"], "javascript:alert(1)", json.dumps(bad))
+    assert sent["link"] is None

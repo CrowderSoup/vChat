@@ -35,6 +35,9 @@ pub struct AppMessage {
     /// A reaction taken back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove: bool,
+    /// A text's link card, made by the sender (see [`crate::link`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::link::LinkPreview>,
 }
 
 /// An encrypted photo in the bucket, and what it takes to read it. The key
@@ -80,6 +83,7 @@ impl AppMessage {
             info: None,
             target: None,
             remove: false,
+            link: None,
         }
     }
 

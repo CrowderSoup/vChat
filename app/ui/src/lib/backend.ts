@@ -5,25 +5,39 @@
 export type User = { handle: string; display_name: string };
 export type Device = { id: string; name: string; platform: string };
 export type Status =
-  | { state: 'signed_out' }
-  | { state: 'signed_in'; user: User; device: Device; server: string };
-export type SignInStarted = { user_code: string; link: string; expires_in: number };
-export type PushStatus = { supported: boolean; granted: boolean; registered: boolean };
+  | { state: "signed_out" }
+  | { state: "signed_in"; user: User; device: Device; server: string };
+export type SignInStarted = {
+  user_code: string;
+  link: string;
+  expires_in: number;
+};
+export type PushStatus = {
+  supported: boolean;
+  granted: boolean;
+  registered: boolean;
+};
 export type SignInResult =
-  | { result: 'signed_in'; user: User }
-  | { result: 'denied' }
-  | { result: 'expired' }
-  | { result: 'cancelled' };
+  | { result: "signed_in"; user: User }
+  | { result: "denied" }
+  | { result: "expired" }
+  | { result: "cancelled" };
 export type Chat = {
   id: string;
-  kind: 'dm' | 'channel' | 'space' | string;
+  kind: "dm" | "channel" | "space" | string;
   peer_handle: string | null;
   title: string | null;
   space: string | null;
-  notify: 'all' | 'mentions' | 'none' | string;
+  notify: "all" | "mentions" | "none" | string;
   save_photos: boolean;
 };
-export type PhotoRef = { blob: string; width: number; height: number; preview: string; size: number };
+export type PhotoRef = {
+  blob: string;
+  width: number;
+  height: number;
+  preview: string;
+  size: number;
+};
 export type Message = {
   id: string;
   chat: string;
@@ -32,14 +46,46 @@ export type Message = {
   kind: string;
   sent_at: number;
   outgoing: boolean;
-  state: 'pending' | 'sent' | 'failed';
+  state: "pending" | "sent" | "failed";
   mentions: string[];
   photo: PhotoRef | null;
+  link?: LinkPreview | null;
   reactions: { emoji: string; handles: string[] }[];
 };
-export type PendingDevice = { id: string; name: string; platform: string; code: string };
-export type LinkStatus = { code: string; awaiting: boolean; pending: PendingDevice[] };
-export type ChatSummary = { chat: Chat; last: Message | null; unread: number; space_title: string | null };
+/** A link's card inside a message, made by the sender's device. */
+export type LinkPreview = {
+  url: string;
+  title?: string;
+  description?: string;
+  site?: string;
+  image?: string;
+};
+/** What this device found at a link (the image as served, to shrink). */
+export type LinkPage = {
+  url: string;
+  title: string | null;
+  description: string | null;
+  site: string | null;
+  image: string | null;
+  image_type: string | null;
+};
+export type PendingDevice = {
+  id: string;
+  name: string;
+  platform: string;
+  code: string;
+};
+export type LinkStatus = {
+  code: string;
+  awaiting: boolean;
+  pending: PendingDevice[];
+};
+export type ChatSummary = {
+  chat: Chat;
+  last: Message | null;
+  unread: number;
+  space_title: string | null;
+};
 
 type Commands = {
   status: [Record<string, never>, Status];
@@ -55,7 +101,9 @@ type Commands = {
   chats: [Record<string, never>, ChatSummary[]];
   messages: [{ chat: string }, Message[]];
   start_dm: [{ handle: string }, Chat];
-  send: [{ chat: string; text: string }, Message];
+  send: [{ chat: string; text: string; link?: LinkPreview | null }, Message];
+  link_preview: [{ url: string }, LinkPage | null];
+  open_web: [{ url: string }, null];
   retry: [{ message: string }, null];
   sync_now: [Record<string, never>, null];
   set_live: [{ on: boolean }, null];
@@ -72,26 +120,34 @@ type Commands = {
   set_notify: [{ chat: string; mode: string }, null];
   set_save_photos: [{ chat: string; on: boolean }, null];
   send_photo: [
-    { chat: string; jpeg: string; width: number; height: number; preview: string; caption: string },
+    {
+      chat: string;
+      jpeg: string;
+      width: number;
+      height: number;
+      preview: string;
+      caption: string;
+    },
     Message,
   ];
   photo: [{ message: string }, string];
   save_photo: [{ message: string }, null];
   react: [{ message: string; emoji: string }, Message];
-  platform: [Record<string, never>, 'android' | 'linux' | 'macos' | 'ios'];
+  platform: [Record<string, never>, "android" | "linux" | "macos" | "ios"];
   link_status: [Record<string, never>, LinkStatus];
   approve_device: [{ device: string }, null];
   reject_device: [{ device: string }, null];
 };
 
-const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const inTauri =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export async function call<K extends keyof Commands>(
   name: K,
   args: Commands[K][0] = {} as Commands[K][0],
 ): Promise<Commands[K][1]> {
   if (inTauri) {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import("@tauri-apps/api/core");
     return invoke(name, args);
   }
   return fake(name, args) as Promise<Commands[K][1]>;
@@ -100,8 +156,8 @@ export async function call<K extends keyof Commands>(
 /** Called whenever chats or messages may have changed (a sync, a send). */
 export async function onChanged(callback: () => void): Promise<() => void> {
   if (inTauri) {
-    const { listen } = await import('@tauri-apps/api/event');
-    return listen('vchat-changed', () => callback());
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen("vchat-changed", () => callback());
   }
   fakeListeners.add(callback);
   return () => fakeListeners.delete(callback);
@@ -110,12 +166,12 @@ export async function onChanged(callback: () => void): Promise<() => void> {
 /** The name a chat goes by: "#general" for a channel, else their display
  * name, else their handle. */
 export function chatName(chat: Chat): string {
-  if (chat.kind === 'channel') return `#${chat.title ?? 'channel'}`;
-  return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : 'Chat');
+  if (chat.kind === "channel") return `#${chat.title ?? "channel"}`;
+  return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : "Chat");
 }
 
 /** The reactions everyone gets one tap away; anything else via the keyboard. */
-export const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+export const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 /** The first emoji in what was typed (one grapheme: 👨‍👩‍👧 and 👍🏽 count as
  * one), or null if it isn't an emoji. */
@@ -123,15 +179,93 @@ export function firstEmoji(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
   const first =
-    typeof Intl !== 'undefined' && 'Segmenter' in Intl
-      ? (new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(trimmed)[Symbol.iterator]().next().value
-          ?.segment ?? '')
+    typeof Intl !== "undefined" && "Segmenter" in Intl
+      ? (new Intl.Segmenter(undefined, { granularity: "grapheme" })
+          .segment(trimmed)
+          [Symbol.iterator]()
+          .next().value?.segment ?? "")
       : Array.from(trimmed)[0];
-  return /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first) ? first : null;
+  return /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first)
+    ? first
+    : null;
 }
 
 /** Split a message into text and @mentions, for highlighting. */
-export function mentionParts(body: string): { text: string; mention: boolean }[] {
+const URL_RE = /\bhttps?:\/\/[^\s<>"']+/gi;
+
+/** A link pasted in a text, without the punctuation that ends a sentence. */
+function trimUrl(url: string): string {
+  let out = url.replace(/[.,;:!?]+$/, "");
+  // A closing bracket the link didn't open: "(see https://x.y/z)".
+  while (/[)\]]$/.test(out)) {
+    const close = out.slice(-1);
+    const open = close === ")" ? "(" : "[";
+    if (out.split(open).length >= out.split(close).length) break;
+    out = out.slice(0, -1);
+  }
+  return out;
+}
+
+/** The first web link in a text. */
+export function firstUrl(text: string): string | null {
+  const match = text.match(URL_RE);
+  return match ? trimUrl(match[0]) : null;
+}
+
+export type Part = { text: string; mention?: boolean; url?: string };
+
+/** A message body as text, @mentions and links. */
+export function bodyParts(body: string): Part[] {
+  const parts: Part[] = [];
+  let last = 0;
+  for (const match of body.matchAll(URL_RE)) {
+    const at = match.index ?? 0;
+    const url = trimUrl(match[0]);
+    if (at > last) parts.push(...mentionParts(body.slice(last, at)));
+    parts.push({ text: url, url });
+    last = at + url.length;
+  }
+  if (last < body.length) parts.push(...mentionParts(body.slice(last)));
+  return parts;
+}
+
+/** A page this device fetched → the card to send: the image shrunk to a
+ * small JPEG (no metadata), or left out if it won't decode or fit. */
+export async function cardFrom(page: LinkPage): Promise<LinkPreview> {
+  const card: LinkPreview = { url: page.url };
+  if (page.title) card.title = page.title;
+  if (page.description) card.description = page.description;
+  if (page.site) card.site = page.site;
+  if (page.image && page.image_type) {
+    try {
+      const img = new Image();
+      img.src = `data:${page.image_type};base64,${page.image}`;
+      await img.decode();
+      const drawable = {
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+      };
+      for (const [edge, quality] of [
+        [480, 0.72],
+        [320, 0.6],
+      ] as const) {
+        const small = await encode(drawable, edge, quality);
+        if (small.data.length <= 120_000) {
+          card.image = small.data;
+          break;
+        }
+      }
+    } catch {
+      // No picture, then.
+    }
+  }
+  return card;
+}
+
+export function mentionParts(
+  body: string,
+): { text: string; mention: boolean }[] {
   const parts: { text: string; mention: boolean }[] = [];
   const re = /@[A-Za-z0-9_.-]*[A-Za-z0-9_-]/g;
   let last = 0;
@@ -142,28 +276,43 @@ export function mentionParts(body: string): { text: string; mention: boolean }[]
     parts.push({ text: match[0], mention: true });
     last = at + match[0].length;
   }
-  if (last < body.length) parts.push({ text: body.slice(last), mention: false });
+  if (last < body.length)
+    parts.push({ text: body.slice(last), mention: false });
   return parts;
 }
 
 function toBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
 }
 
-type Drawable = { source: CanvasImageSource; width: number; height: number; close?: () => void };
+type Drawable = {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  close?: () => void;
+};
 
 async function encode(image: Drawable, maxEdge: number, quality: number) {
   const scale = Math.min(1, maxEdge / Math.max(image.width, image.height));
-  const canvas = document.createElement('canvas');
+  const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(image.width * scale));
   canvas.height = Math.max(1, Math.round(image.height * scale));
-  canvas.getContext('2d')!.drawImage(image.source, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', quality));
+  canvas
+    .getContext("2d")!
+    .drawImage(image.source, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise<Blob | null>((r) =>
+    canvas.toBlob(r, "image/jpeg", quality),
+  );
   if (!blob) throw new Error("Couldn't re-encode the photo");
-  return { data: toBase64(await blob.arrayBuffer()), width: canvas.width, height: canvas.height };
+  return {
+    data: toBase64(await blob.arrayBuffer()),
+    width: canvas.width,
+    height: canvas.height,
+  };
 }
 
 /** Decode a picked file, upright. Android WebViews differ in what they
@@ -176,33 +325,52 @@ async function decode(file: File): Promise<Drawable> {
     const img = new Image();
     img.src = url;
     await img.decode();
-    return { source: img, width: img.naturalWidth, height: img.naturalHeight, close: () => URL.revokeObjectURL(url) };
+    return {
+      source: img,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      close: () => URL.revokeObjectURL(url),
+    };
   } catch (e) {
     URL.revokeObjectURL(url);
     errors.push(`img: ${(e as Error)?.message ?? e}`);
   }
-  for (const options of [{ imageOrientation: 'from-image' } as ImageBitmapOptions, undefined]) {
+  for (const options of [
+    { imageOrientation: "from-image" } as ImageBitmapOptions,
+    undefined,
+  ]) {
     try {
       const bitmap = await createImageBitmap(file, options);
-      return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() };
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        close: () => bitmap.close(),
+      };
     } catch (e) {
       errors.push(`bitmap: ${(e as Error)?.message ?? e}`);
     }
   }
   throw new Error(
-    `Couldn't open that photo (${file.type || 'unknown type'}, ${Math.round(file.size / 1024)} KB): ${errors.join('; ')}`,
+    `Couldn't open that photo (${file.type || "unknown type"}, ${Math.round(file.size / 1024)} KB): ${errors.join("; ")}`,
   );
 }
 
 /** A picked photo, ready to send: at most 2048 px, re-encoded as JPEG (which
  * drops EXIF, location included), plus a tiny preview. */
 export async function preparePhoto(file: File) {
-  if (!file.size) throw new Error('That photo came through empty. Try picking it again.');
+  if (!file.size)
+    throw new Error("That photo came through empty. Try picking it again.");
   const image = await decode(file);
   try {
     const full = await encode(image, 2048, 0.85);
     const preview = await encode(image, 24, 0.5);
-    return { jpeg: full.data, width: full.width, height: full.height, preview: preview.data };
+    return {
+      jpeg: full.data,
+      width: full.width,
+      height: full.height,
+      preview: preview.data,
+    };
   } finally {
     image.close?.();
   }
@@ -212,21 +380,25 @@ export async function preparePhoto(file: File) {
 export function when(ms: number, now: Date = new Date()): string {
   const date = new Date(ms);
   const sameDay = date.toDateString() === now.toDateString();
-  if (sameDay) return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (sameDay)
+    return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const days = (now.getTime() - ms) / 86_400_000;
-  if (days < 6) return date.toLocaleDateString([], { weekday: 'short' });
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  if (days < 6) return date.toLocaleDateString([], { weekday: "short" });
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 /** A name for this device the person will recognise on the approval page:
  * the phone's model from the WebView's user agent ("Pixel 8"). */
 export function deviceName(ua: string = navigator.userAgent): string {
-  const android = /Android [^;)]+;\s*([^;)]+?)(?:\s+Build\/[^;)]*)?[;)]/.exec(ua);
-  if (android && android[1] && android[1] !== 'K') return android[1].trim().slice(0, 80);
-  if (/Android/.test(ua)) return 'Android phone';
-  if (/Mac OS X/.test(ua)) return 'Mac';
-  if (/Linux/.test(ua)) return 'Linux computer';
-  return 'Phone';
+  const android = /Android [^;)]+;\s*([^;)]+?)(?:\s+Build\/[^;)]*)?[;)]/.exec(
+    ua,
+  );
+  if (android && android[1] && android[1] !== "K")
+    return android[1].trim().slice(0, 80);
+  if (/Android/.test(ua)) return "Android phone";
+  if (/Mac OS X/.test(ua)) return "Mac";
+  if (/Linux/.test(ua)) return "Linux computer";
+  return "Phone";
 }
 
 // --- the browser stand-in -------------------------------------------------
@@ -237,114 +409,160 @@ let fakeCancelled = false;
 const fakeListeners = new Set<() => void>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fakeChat: Chat = {
-  id: 'chat-avery',
-  kind: 'dm',
-  peer_handle: 'AveryQuinn',
-  title: 'Avery',
+  id: "chat-avery",
+  kind: "dm",
+  peer_handle: "AveryQuinn",
+  title: "Avery",
   space: null,
-  notify: 'all',
+  notify: "all",
   save_photos: false,
 };
-const fakeSpace: Chat = { ...fakeChat, id: 'space-1', kind: 'space', peer_handle: null, title: 'Household' };
-const fakeGeneral: Chat = { ...fakeChat, id: 'chan-1', kind: 'channel', peer_handle: null, title: 'general', space: 'space-1' };
+const fakeSpace: Chat = {
+  ...fakeChat,
+  id: "space-1",
+  kind: "space",
+  peer_handle: null,
+  title: "Household",
+};
+const fakeGeneral: Chat = {
+  ...fakeChat,
+  id: "chan-1",
+  kind: "channel",
+  peer_handle: null,
+  title: "general",
+  space: "space-1",
+};
 const minute = 60_000;
 const fakeMessages: Message[] = [
-  ['AveryQuinn', 'Are we still doing tacos tonight?', 6, false],
-  ['aaron', "Yes! I'll grab tortillas on the way home", 5, true],
-  ['AveryQuinn', 'Perfect. Also 10 miles Saturday?', 3, false],
+  ["AveryQuinn", "Are we still doing tacos tonight?", 6, false],
+  ["aaron", "Yes! I'll grab tortillas on the way home", 5, true],
+  ["AveryQuinn", "Perfect. Also 10 miles Saturday?", 3, false],
 ].map(([sender, body, ago, outgoing], i) => ({
   id: `m${i}`,
   chat: fakeChat.id,
   sender_handle: sender as string,
   body: body as string,
-  kind: 'text',
+  kind: "text",
   sent_at: Date.now() - (ago as number) * minute,
   outgoing: outgoing as boolean,
-  state: 'sent',
+  state: "sent",
   mentions: [],
   photo: null,
-  reactions: i === 0 ? [{ emoji: '❤️', handles: ['aaron'] }] : [],
+  reactions: i === 0 ? [{ emoji: "❤️", handles: ["aaron"] }] : [],
 }));
 let fakeUnread = 1;
 
 async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
-  const user = { handle: 'aaron', display_name: 'Aaron' };
-  const device = { id: 'demo', name: 'Pixel 8', platform: 'android' };
-  const signedIn = (): Status => ({ state: 'signed_in', user, device, server: 'https://vchat.crowdersoup.com' });
+  const user = { handle: "aaron", display_name: "Aaron" };
+  const device = { id: "demo", name: "Pixel 8", platform: "android" };
+  const signedIn = (): Status => ({
+    state: "signed_in",
+    user,
+    device,
+    server: "https://vchat.crowdersoup.com",
+  });
   const a = args as Record<string, string>;
   switch (name) {
-    case 'status':
-    case 'refresh':
-      return fakeSignedIn ? signedIn() : { state: 'signed_out' };
-    case 'sign_in_start':
+    case "status":
+    case "refresh":
+      return fakeSignedIn ? signedIn() : { state: "signed_out" };
+    case "sign_in_start":
       fakeCancelled = false;
-      return { user_code: 'KXQF-7M2P', link: 'https://vchat.crowdersoup.com/link?code=KXQF-7M2P', expires_in: 600 };
-    case 'sign_in_wait':
+      return {
+        user_code: "KXQF-7M2P",
+        link: "https://vchat.crowdersoup.com/link?code=KXQF-7M2P",
+        expires_in: 600,
+      };
+    case "sign_in_wait":
       await sleep(3000);
-      if (fakeCancelled) return { result: 'cancelled' };
+      if (fakeCancelled) return { result: "cancelled" };
       fakeSignedIn = true;
-      return { result: 'signed_in', user };
-    case 'sign_in_cancel':
+      return { result: "signed_in", user };
+    case "sign_in_cancel":
       fakeCancelled = true;
       return null;
-    case 'sign_out':
+    case "sign_out":
       fakeSignedIn = false;
-      return { state: 'signed_out' };
-    case 'push_status':
+      return { state: "signed_out" };
+    case "push_status":
       return { supported: true, granted: fakeGranted, registered: fakeGranted };
-    case 'push_enable':
+    case "push_enable":
       fakeGranted = true;
       return { supported: true, granted: true, registered: true };
-    case 'push_test':
+    case "push_test":
       return { scheduled_in: 15, push: true };
-    case 'chats':
+    case "chats":
       return [
-        { chat: fakeGeneral, last: null, unread: 0, space_title: 'Household' },
-        { chat: fakeChat, last: fakeMessages[fakeMessages.length - 1], unread: fakeUnread, space_title: null },
+        { chat: fakeGeneral, last: null, unread: 0, space_title: "Household" },
+        {
+          chat: fakeChat,
+          last: fakeMessages[fakeMessages.length - 1],
+          unread: fakeUnread,
+          space_title: null,
+        },
       ];
-    case 'spaces':
+    case "spaces":
       return [fakeSpace];
-    case 'members':
-      return ['AveryQuinn', 'aaron'];
-    case 'chat_info':
-      return [fakeChat, fakeGeneral, fakeSpace].find((c) => c.id === a.chat) ?? fakeChat;
-    case 'messages':
+    case "members":
+      return ["AveryQuinn", "aaron"];
+    case "chat_info":
+      return (
+        [fakeChat, fakeGeneral, fakeSpace].find((c) => c.id === a.chat) ??
+        fakeChat
+      );
+    case "messages":
       fakeUnread = 0;
       return fakeMessages.filter((m) => m.chat === a.chat);
-    case 'start_dm':
+    case "start_dm":
       return fakeChat;
-    case 'platform':
-      return 'linux';
-    case 'waiting':
+    case "platform":
+      return "linux";
+    case "link_preview":
+      return a.url.includes("nothing")
+        ? null
+        : {
+            url: a.url,
+            title: "Rick Astley - Never Gonna Give You Up (Official Video)",
+            description:
+              "The official video for “Never Gonna Give You Up” by Rick Astley.",
+            site: "YouTube",
+            image: null,
+            image_type: null,
+          };
+    case "open_web":
+      return null;
+    case "waiting":
       return [];
-    case 'link_status':
-      return { code: '482 913', awaiting: false, pending: [] };
-    case 'react': {
+    case "link_status":
+      return { code: "482 913", awaiting: false, pending: [] };
+    case "react": {
       const m = fakeMessages.find((x) => x.id === a.message)!;
       const existing = m.reactions.find((r) => r.emoji === a.emoji);
-      if (existing?.handles.includes('aaron')) existing.handles = existing.handles.filter((h) => h !== 'aaron');
-      else if (existing) existing.handles.push('aaron');
-      else m.reactions.push({ emoji: a.emoji, handles: ['aaron'] });
+      if (existing?.handles.includes("aaron"))
+        existing.handles = existing.handles.filter((h) => h !== "aaron");
+      else if (existing) existing.handles.push("aaron");
+      else m.reactions.push({ emoji: a.emoji, handles: ["aaron"] });
       m.reactions = m.reactions.filter((r) => r.handles.length);
       return m;
     }
-    case 'send': {
+    case "send": {
       const message: Message = {
         id: `m${fakeMessages.length}`,
         chat: a.chat,
-        sender_handle: 'aaron',
+        sender_handle: "aaron",
         body: a.text,
-        kind: 'text',
+        kind: "text",
         sent_at: Date.now(),
         outgoing: true,
-        state: 'pending',
+        state: "pending",
         mentions: [],
         photo: null,
+        link: (args as { link?: LinkPreview | null }).link ?? null,
         reactions: [],
       };
       fakeMessages.push(message);
       setTimeout(() => {
-        message.state = 'sent';
+        message.state = "sent";
         fakeListeners.forEach((l) => l());
       }, 1200);
       return message;
