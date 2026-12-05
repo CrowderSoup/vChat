@@ -345,8 +345,10 @@ pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = blocking(dir.clone(), |client| {
+            let before = background::pending_ids(client);
             let events = client.sync()?;
-            let notices = background::notices_for(client, &events)?;
+            let mut notices = background::notices_for(client, &events)?;
+            notices.extend(background::device_notices(client, &before));
             Ok((events, notices))
         })
         .await;

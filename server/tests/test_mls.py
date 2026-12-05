@@ -286,3 +286,13 @@ def test_revoke_a_sibling_device(aaron, aaron_phone, avery_phone):
     assert aaron_phone.post(f"/api/devices/{aaron_phone.device.pk}/revoke").status_code == 404  # not itself
     assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/revoke").json() == {"status": "revoked"}
     assert laptop.get("/api/me").status_code == 401
+
+
+def test_a_new_device_wakes_your_others(aaron, aaron_phone, avery_phone, monkeypatch, django_capture_on_commit_callbacks):
+    woken = []
+    monkeypatch.setattr(live, "notify", lambda ids: woken.append(sorted(ids)) or 0)
+    monkeypatch.setattr(live, "is_listening", lambda d: True)
+    with django_capture_on_commit_callbacks(execute=True):
+        Phone(aaron, "Linux computer").ready()
+    # Aaron's phone only: not Avery's, not the new device itself.
+    assert woken == [[str(aaron_phone.device.pk)]]

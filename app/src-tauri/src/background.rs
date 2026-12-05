@@ -30,6 +30,27 @@ fn notice_id(key: &str) -> i32 {
     (hash & 0x7fff_ffff) as i32
 }
 
+/// Your devices that started waiting for approval during a sync (`before` is
+/// what was pending ahead of it): one notification each, opening the app.
+pub fn device_notices(client: &vchat_core::Client<crate::keys::AppSigner>, before: &[String]) -> Vec<Notice> {
+    client
+        .pending_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !before.contains(&d.id))
+        .map(|d| Notice {
+            id: notice_id(&d.id),
+            title: "New device signed in as you".into(),
+            body: format!("{}: open vChat to approve it or sign it out.", d.name),
+            chat: String::new(),
+        })
+        .collect()
+}
+
+pub fn pending_ids(client: &vchat_core::Client<crate::keys::AppSigner>) -> Vec<String> {
+    client.pending_devices().unwrap_or_default().into_iter().map(|d| d.id).collect()
+}
+
 /// What to notify about, from a sync's events: the chat's setting
 /// (everything / mentions / nothing), one notification per chat, channel
 /// ones as "#general" / "sender: text". Shared by Android's push service and
@@ -77,6 +98,7 @@ pub fn on_wake(data_dir: &Path) -> String {
 
     // New messages, decrypted on this phone.
     let synced = crate::core::with(data_dir, |client| {
+        let before = pending_ids(client);
         let events = client.sync()?;
         let mut found = Wake::default();
         for event in &events {
@@ -89,6 +111,7 @@ pub fn on_wake(data_dir: &Path) -> String {
             }
         }
         found.notices = notices_for(client, &events)?;
+        found.notices.extend(device_notices(client, &before));
         Ok(found)
     });
     match synced {

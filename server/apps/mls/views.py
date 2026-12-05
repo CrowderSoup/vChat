@@ -137,6 +137,9 @@ def register_key(request):
         return JsonResponse({"error": "this device already has a different key"}, status=409)
     if not device.signature_key:
         Device.objects.filter(pk=device.pk).update(signature_key=key)
+        # A new device of yours: your others sync and ask you to approve it.
+        siblings = Device.objects.filter(user=request.user, revoked_at__isnull=True).exclude(pk=device.pk)
+        _wake(siblings.values_list("pk", flat=True))
     return JsonResponse({"status": "ok"})
 
 
