@@ -63,6 +63,9 @@ class Device(models.Model):
     # Firebase Cloud Messaging registration token, for wake-ups (apps/push).
     fcm_token = models.CharField(max_length=4096, blank=True)
     fcm_token_updated_at = models.DateTimeField(null=True, blank=True)
+    # Let into your chats by another of your devices (it shows the new device
+    # it's in; your other devices still decide for themselves).
+    approved_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at"]

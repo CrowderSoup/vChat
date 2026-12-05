@@ -55,6 +55,9 @@ pub struct UserDevice {
     /// ISO 8601, UTC (own devices only).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Approved by another of your devices (own devices only).
+    #[serde(default)]
+    pub approved: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -165,9 +168,26 @@ impl Api {
 
     pub fn user(&self, handle: &str) -> Result<UserDevices> {
         match self.get(&format!("/api/users/{}", urlencode(handle))) {
+            Err(Error::Server { status: 404, body }) if body.contains("not installed") => {
+                Err(Error::NotInstalled(handle.into()))
+            }
             Err(Error::Server { status: 404, .. }) => Err(Error::NoSuchUser(handle.into())),
             other => other,
         }
+    }
+
+    /// Wake my devices when `handle` installs vChat (they were invited first).
+    pub fn wait_for(&self, handle: &str) -> Result<()> {
+        match self.post::<serde_json::Value>(&format!("/api/users/{}/wait", urlencode(handle)), &serde_json::json!({})) {
+            Err(Error::Server { status: 404, .. }) => Err(Error::NoSuchUser(handle.into())),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Tell the server another of my devices is approved (so it stops waiting).
+    pub fn approve_device(&self, id: &str) -> Result<()> {
+        self.post::<serde_json::Value>(&format!("/api/devices/{}/approve", urlencode(id)), &serde_json::json!({}))
+            .map(|_| ())
     }
 
     /// One key package for each of `handle`'s devices.

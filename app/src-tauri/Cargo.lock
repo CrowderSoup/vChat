@@ -6074,6 +6074,7 @@ dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "getrandom 0.2.17",
+ "log",
  "openmls",
  "openmls_rust_crypto",
  "openmls_sqlite_storage",

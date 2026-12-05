@@ -1,3 +1,4 @@
+from django.conf import settings
 """The MLS delivery service: everything here is ciphertext or routing.
 
 The server never parses MLS. It stores key packages for others to claim,
@@ -62,3 +63,16 @@ class Envelope(models.Model):
     class Meta:
         ordering = ["id"]
         indexes = [models.Index(fields=["recipient", "id"])]
+
+
+class Waiting(models.Model):
+    """Someone invited a person who hasn't installed vChat yet. When that
+    person's first device is ready, the inviter's devices are woken to add
+    them. (No group ids here: just who is waiting on whom.)"""
+
+    waiter = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    target = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="waited_on")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["waiter", "target"], name="unique_waiting")]

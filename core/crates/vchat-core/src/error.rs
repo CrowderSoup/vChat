@@ -10,8 +10,12 @@ pub enum Error {
     Server { status: u16, body: String },
     #[error("someone else changed the chat first; sync and try again")]
     Conflict,
-    #[error("@{0} isn't on vChat, or has no device ready yet")]
+    #[error("there's no @{0} on vChat")]
     NoSuchUser(String),
+    /// Has an account, but no device yet: invite them and they're added
+    /// once they install vChat.
+    #[error("@{0} hasn't installed vChat yet")]
+    NotInstalled(String),
     #[error("a key from the server didn't check out: {0}")]
     BadKey(String),
     #[error("no such chat")]

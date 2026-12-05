@@ -13,6 +13,7 @@
   }: { chat: Chat; spaceTitle: string | null; onclose: () => void; onchanged: (chat: Chat) => void } = $props();
 
   let members = $state<string[]>([]);
+  let waitingFor = $state<string[]>([]);
   let renaming = $state(false);
   let title = $state('');
   let invite = $state('');
@@ -22,6 +23,8 @@
 
   $effect(() => {
     if (channel && chat.space) call('members', { space: chat.space }).then((m) => (members = m));
+    const group = channel ? chat.space : chat.kind === 'dm' ? chat.id : null;
+    if (group) call('waiting', { chat: group }).then((w) => (waitingFor = w)).catch(() => {});
   });
 
   async function setNotify(mode: string) {
@@ -53,9 +56,13 @@
     busy = true;
     note = '';
     try {
-      await call('invite', { space: chat.space, handle: invite });
+      const who = invite.trim().replace('@', '');
+      const added = await call('invite', { space: chat.space, handle: invite });
       members = await call('members', { space: chat.space });
-      note = `@${invite.replace('@', '')} is in ${spaceTitle ?? 'the space'} now, in every channel.`;
+      waitingFor = await call('waiting', { chat: chat.space });
+      note = added
+        ? `@${who} is in ${spaceTitle ?? 'the space'} now, in every channel.`
+        : `@${who} hasn't installed vChat yet. They'll be added to ${spaceTitle ?? 'the space'} when they do: send them vchat.crowdersoup.com/app.`;
       invite = '';
     } catch (e) {
       note = (e as { message?: string })?.message ?? "Couldn't add them.";
@@ -90,6 +97,9 @@
       </label>
     </div>
 
+    {#if !channel && waitingFor.length}
+      <p class="note">@{waitingFor[0]} hasn't installed vChat yet. They join this chat when they do; messages from before then won't reach them.</p>
+    {/if}
     {#if channel}
       <div class="section">People in {spaceTitle ?? 'the space'}</div>
       <div class="card">
@@ -97,6 +107,12 @@
           <div class="row">
             <span class="av">{handle.slice(0, 1).toUpperCase()}</span>
             <span class="text"><span class="title">@{handle}</span></span>
+          </div>
+        {/each}
+        {#each waitingFor as handle (handle)}
+          <div class="row">
+            <span class="av">{handle.slice(0, 1).toUpperCase()}</span>
+            <span class="text"><span class="title">@{handle}</span><span class="meta">Invited: joins when they install vChat</span></span>
           </div>
         {/each}
         <form class="row" onsubmit={add}>

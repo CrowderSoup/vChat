@@ -17,7 +17,9 @@ import threading
 from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Q
 from django.http import JsonResponse, StreamingHttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
@@ -26,7 +28,7 @@ from apps.devices.models import Device
 from apps.push import fcm
 
 from . import live
-from .models import Envelope, Group, GroupMember, KeyPackage
+from .models import Envelope, Group, GroupMember, KeyPackage, Waiting
 
 log = logging.getLogger(__name__)
 
@@ -137,9 +139,6 @@ def register_key(request):
         return JsonResponse({"error": "this device already has a different key"}, status=409)
     if not device.signature_key:
         Device.objects.filter(pk=device.pk).update(signature_key=key)
-        # A new device of yours: your others sync and ask you to approve it.
-        siblings = Device.objects.filter(user=request.user, revoked_at__isnull=True).exclude(pk=device.pk)
-        _wake(siblings.values_list("pk", flat=True))
     return JsonResponse({"status": "ok"})
 
 
@@ -167,12 +166,22 @@ def key_packages(request):
     raw = [_bytes(p, limit=MAX_KEY_PACKAGE, field="key_packages[]") for p in packages]
     last_resort = data.get("last_resort")
     last_resort_raw = _bytes(last_resort, limit=MAX_KEY_PACKAGE, field="last_resort") if last_resort else None
+    first = not KeyPackage.objects.filter(device=device).exists()
     with transaction.atomic():
         room = max(MAX_STORED - _available(device), 0)
         KeyPackage.objects.bulk_create(KeyPackage(device=device, data=r) for r in raw[:room])
         if last_resort_raw:
             KeyPackage.objects.filter(device=device, last_resort=True).delete()
             KeyPackage.objects.create(device=device, data=last_resort_raw, last_resort=True)
+        if first:
+            # A new device, now addable. Your others sync and ask you to
+            # approve it; whoever invited you before you had vChat adds you.
+            waiters = Waiting.objects.filter(target=request.user)
+            woken = Device.objects.filter(revoked_at__isnull=True).filter(
+                Q(user=request.user) | Q(user__in=waiters.values("waiter"))
+            )
+            _wake(woken.exclude(pk=device.pk).values_list("pk", flat=True))
+            waiters.delete()
     return JsonResponse({"available": _available(device)})
 
 
@@ -198,7 +207,8 @@ def user(request, handle):
     found = _user(handle)
     devices = list(_ready_devices(found)) if found else []
     if not devices:
-        return JsonResponse({"error": "not found"}, status=404)
+        # "not installed": has an account, but no device yet (invite and wait).
+        return JsonResponse({"error": "not installed" if found else "not found"}, status=404)
     own = found.pk == request.user.pk
     return JsonResponse(
         {
@@ -207,7 +217,16 @@ def user(request, handle):
             # Your own devices also say what they are, for "approve this device?".
             "devices": [
                 {"id": str(d.id), "signature_key": _b64(d.signature_key)}
-                | ({"name": d.name, "platform": d.platform, "created_at": d.created_at.isoformat()} if own else {})
+                | (
+                    {
+                        "name": d.name,
+                        "platform": d.platform,
+                        "created_at": d.created_at.isoformat(),
+                        "approved": d.approved_at is not None,
+                    }
+                    if own
+                    else {}
+                )
                 for d in devices
             ],
         }
@@ -241,6 +260,36 @@ def claim(request):
     if not claimed:
         return JsonResponse({"error": "not found"}, status=404)
     return JsonResponse({"key_packages": claimed})
+
+
+@csrf_exempt
+@require_POST
+@device_required
+def wait_for(request, handle):
+    """Wake me when this person's first device is ready (they were invited
+    before installing vChat)."""
+    found = _user(handle)
+    if found is None:
+        return JsonResponse({"error": "not found"}, status=404)
+    if found.pk != request.user.pk:
+        Waiting.objects.get_or_create(waiter=request.user, target=found)
+    return JsonResponse({"status": "waiting"}, status=202)
+
+
+@csrf_exempt
+@require_POST
+@device_required
+def approve_sibling(request, device_id):
+    """Another of my devices approved this one (it stops saying "waiting")."""
+    updated = (
+        Device.objects.filter(pk=device_id, user=request.user, revoked_at__isnull=True, approved_at__isnull=True)
+        .exclude(pk=request.device.pk)
+        .update(approved_at=timezone.now())
+    )
+    if not updated and not Device.objects.filter(pk=device_id, user=request.user).exclude(pk=request.device.pk).exists():
+        return JsonResponse({"error": "not found"}, status=404)
+    _wake([device_id])
+    return JsonResponse({"status": "approved"})
 
 
 @csrf_exempt

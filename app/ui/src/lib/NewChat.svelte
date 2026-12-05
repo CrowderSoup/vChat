@@ -16,6 +16,7 @@
   let invite = $state('');
   let space = $state('');
   let busy = $state(false);
+  let made = $state<Chat | null>(null);
   let error = $state('');
   let field: HTMLInputElement | undefined = $state();
 
@@ -46,8 +47,19 @@
       } else if (mode === 'channel') {
         onstarted(await call('create_channel', { space, name: value }));
       } else {
-        const created = await call('create_space', { name: value });
-        if (invite.trim()) await call('invite', { space: created.id, handle: invite });
+        // Made already (a failed invite before): don't make a second one.
+        const created = made ?? (await call('create_space', { name: value }));
+        made = created;
+        if (invite.trim()) {
+          try {
+            await call('invite', { space: created.id, handle: invite });
+          } catch (e) {
+            invite = '';
+            throw new Error(
+              `${created.title} is made, but ${(e as { message?: string })?.message ?? "that invite didn't work"}. Fix the name and try again, or leave it empty to open the space.`,
+            );
+          }
+        }
         const [general] = (await call('chats')).filter((s) => s.chat.space === created.id).map((s) => s.chat);
         onstarted(general ?? created);
       }

@@ -142,6 +142,18 @@ impl Store {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            // People invited before they installed vChat: added once they have.
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS vchat_pending_invites (
+                     group_id BLOB NOT NULL,
+                     handle TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (group_id, handle)
+                 );
+                 PRAGMA user_version = 5;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {

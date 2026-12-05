@@ -140,7 +140,11 @@ fn main() -> ExitCode {
             ("spaces", []) => print(client.spaces()?),
             ("channels", [space]) => print(client.channels(space)?),
             ("channel", [space, name]) => print(client.create_channel(space, name)?),
-            ("invite", [space, handle]) => client.add_to_space(space, handle.trim_start_matches('@'))?,
+            ("invite", [space, handle]) => {
+                let added = client.add_to_space(space, handle.trim_start_matches('@'))?;
+                print(serde_json::json!({ "added": added }))
+            }
+            ("waiting", [chat]) => print(client.waiting_for(chat)?),
             ("members", [space]) => print(client.space_members(space)?),
             ("rename", [chat, title]) => print(client.rename(chat, title)?),
             ("notify", [chat, mode]) => client.set_notify(chat, mode)?,

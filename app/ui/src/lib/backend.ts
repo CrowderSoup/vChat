@@ -63,7 +63,8 @@ type Commands = {
   spaces: [Record<string, never>, Chat[]];
   create_space: [{ name: string }, Chat];
   create_channel: [{ space: string; name: string }, Chat];
-  invite: [{ space: string; handle: string }, null];
+  invite: [{ space: string; handle: string }, boolean];
+  waiting: [{ chat: string }, string[]];
   members: [{ space: string }, string[]];
   chat_info: [{ chat: string }, Chat];
   rename: [{ chat: string; title: string }, Chat];
@@ -313,6 +314,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return fakeChat;
     case 'platform':
       return 'linux';
+    case 'waiting':
+      return [];
     case 'link_status':
       return { code: '482 913', awaiting: false, pending: [] };
     case 'react': {

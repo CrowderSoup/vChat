@@ -296,3 +296,34 @@ def test_a_new_device_wakes_your_others(aaron, aaron_phone, avery_phone, monkeyp
         Phone(aaron, "Linux computer").ready()
     # Aaron's phone only: not Avery's, not the new device itself.
     assert woken == [[str(aaron_phone.device.pk)]]
+
+
+def test_inviting_someone_before_they_install(aaron, aaron_phone, avery, monkeypatch, django_capture_on_commit_callbacks):
+    # Avery has an account but no device: "not installed", not "not found".
+    assert aaron_phone.get("/api/users/AveryQuinn").json() == {"error": "not installed"}
+    assert aaron_phone.get("/api/users/nobody").json() == {"error": "not found"}
+    assert aaron_phone.post("/api/users/nobody/wait").status_code == 404
+    assert aaron_phone.post("/api/users/AveryQuinn/wait").status_code == 202
+    assert aaron_phone.post("/api/users/averyquinn/wait").status_code == 202  # once is enough
+    woken = []
+    monkeypatch.setattr(live, "notify", lambda ids: woken.append(sorted(ids)) or 0)
+    monkeypatch.setattr(live, "is_listening", lambda d: True)
+    with django_capture_on_commit_callbacks(execute=True):
+        her_phone = Phone(avery, "Pixel 9").ready()
+    assert woken == [[str(aaron_phone.device.pk)]]
+    # Only her first device does it.
+    woken.clear()
+    with django_capture_on_commit_callbacks(execute=True):
+        her_phone.post("/api/keypackages", {"key_packages": [b64(b"more")]})
+    assert woken == []
+
+
+def test_approving_a_sibling_marks_it(aaron, aaron_phone, avery_phone):
+    laptop = Phone(aaron, "Linux computer").ready()
+    mine = lambda: {d["name"]: d["approved"] for d in laptop.get("/api/users/aaron").json()["devices"]}  # noqa: E731
+    assert mine() == {"Pixel 10": False, "Linux computer": False}
+    assert avery_phone.post(f"/api/devices/{laptop.device.pk}/approve").status_code == 404
+    assert laptop.post(f"/api/devices/{laptop.device.pk}/approve").status_code == 404  # not itself
+    assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/approve").json() == {"status": "approved"}
+    assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/approve").json() == {"status": "approved"}
+    assert mine()["Linux computer"] is True

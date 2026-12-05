@@ -491,12 +491,20 @@ async fn create_channel(
 }
 
 #[tauri::command]
-async fn invite(window: WebviewWindow, state: State<'_, AppState>, space: String, handle: String) -> Result<(), Failure> {
+async fn invite(window: WebviewWindow, state: State<'_, AppState>, space: String, handle: String) -> Result<bool, Failure> {
     main_window(&window)?;
     let handle = handle.trim().trim_start_matches('@').to_string();
-    blocking(state.data_dir.clone(), move |client| client.add_to_space(&space, &handle)).await?;
+    // false: they haven't installed vChat yet; added once they do.
+    let added = blocking(state.data_dir.clone(), move |client| client.add_to_space(&space, &handle)).await?;
     let _ = window.app_handle().emit("vchat-changed", ());
-    Ok(())
+    Ok(added)
+}
+
+/// Who's invited to a chat but hasn't installed vChat yet.
+#[tauri::command]
+async fn waiting(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<Vec<String>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.waiting_for(&chat)).await
 }
 
 #[tauri::command]
@@ -765,7 +773,8 @@ pub fn run() {
             platform,
             link_status,
             approve_device,
-            reject_device
+            reject_device,
+            waiting
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

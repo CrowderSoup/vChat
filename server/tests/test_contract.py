@@ -268,3 +268,75 @@ def test_not_me_signs_the_device_out(pair, live_server, tmp_path, django_user_mo
     [[pending]] = a.run("devices")
     a.run("reject", pending["id"])
     intruder.run("sync", ok=False)  # signed out
+
+
+def test_approving_before_any_chats_then_making_a_space(live_server, tmp_path, django_user_model):
+    # Aaron's real first evening: phone with no chats, approves the computer,
+    # then makes a space. The computer stops waiting and gets the space.
+    aaron = django_user_model.objects.create_user("aaron", first_name="Aaron")
+    phone = Device_(aaron, tmp_path / "phone", live_server)
+    phone.run("whoami")
+    laptop = Device_(aaron, tmp_path / "laptop", live_server)
+    assert laptop.run("code")[0]["awaiting"] is True
+    [[pending]] = phone.run("devices")
+    phone.run("approve", pending["id"])
+    assert laptop.run("code")[0]["awaiting"] is False  # no chats yet, but approved
+
+    [space] = phone.run("space", "CPU")
+    laptop.sync()
+    assert [(c["kind"], c["title"]) for c in laptop.run("chats")[0]] == [("channel", "general")]
+    assert [s["title"] for s in laptop.run("spaces")[0]] == ["CPU"]
+    # And the other way: a channel the computer makes reaches the phone.
+    laptop.run("channel", space["id"], "builds")
+    phone.sync()
+    assert "builds" in {c["title"] for c in phone.run("chats")[0]}
+
+
+def test_inviting_someone_before_they_install(pair, live_server, tmp_path, django_user_model):
+    a, z = pair
+    dad = django_user_model.objects.create_user("Dad", first_name="Dad")
+    [space] = a.run("space", "Crowders")
+    assert a.run("invite", space["id"], "Dad") == [{"added": False}]
+    assert a.run("waiting", space["id"]) == [["Dad"]]
+    [dm] = a.run("dm", "Dad")  # a DM waits for him too
+    assert dm["peer_handle"] == "Dad"
+    a.run("send", dm["id"], "get vChat!")
+    # Nobody at all: still an error.
+    a.run("invite", space["id"], "nobody", ok=False)
+
+    # Dad installs it. Aaron's next sync adds him everywhere he was invited.
+    d = Device_(dad, tmp_path / "dad", live_server)
+    d.run("whoami")
+    a.sync()
+    assert a.run("waiting", space["id"]) == [[]]
+    d.sync()
+    kinds = sorted((c["kind"], c["title"]) for c in d.run("chats")[0])
+    assert ("channel", "general") in kinds and [s["title"] for s in d.run("spaces")[0]] == ["Crowders"]
+    assert any(k == "dm" for k, _ in kinds)
+    a.run("send", dm["id"], "there you are")
+    assert d.bodies(d.sync()) == ["there you are"]  # no history before he joined
+
+
+def test_a_chat_missing_your_other_device_gets_it(live_server, tmp_path, django_user_model):
+    # Older versions made chats without your approved devices (Aaron's two
+    # CPU spaces). The next sync adds them.
+    import sqlite3
+
+    aaron = django_user_model.objects.create_user("aaron", first_name="Aaron")
+    phone = Device_(aaron, tmp_path / "phone", live_server)
+    phone.run("whoami")
+    laptop = Device_(aaron, tmp_path / "laptop", live_server)
+    laptop.run("whoami")
+    [[pending]] = phone.run("devices")
+    phone.run("space", "CPU")  # laptop still pending: left out, rightly
+    laptop.sync()
+    assert laptop.run("spaces") == [[]]
+    # Approved the way an older version did: only in the phone's own records.
+    [db] = (tmp_path / "phone").glob("*.db")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE vchat_own_devices SET state = 'approved' WHERE device_id = ?", (pending["id"],))
+    phone.sync()
+    laptop.sync()
+    assert [s["title"] for s in laptop.run("spaces")[0]] == ["CPU"]
+    assert [c["title"] for c in laptop.run("chats")[0]] == ["general"]
+    assert laptop.run("code")[0]["awaiting"] is False  # the phone told the server too

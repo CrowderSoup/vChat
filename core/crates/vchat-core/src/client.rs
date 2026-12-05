@@ -213,7 +213,61 @@ impl<S: DeviceSigner> Client<S> {
         for id in known.iter().filter(|id| !listed.contains(*id)) {
             self.store.db.execute("DELETE FROM vchat_own_devices WHERE device_id = ?1", [id])?;
         }
+        if user.devices.iter().any(|d| d.id == self.device_id && d.approved == Some(true)) {
+            self.store.set_meta("approved", b"1")?;
+        }
+        // Approved here before the server kept track: tell it now.
+        let approved_here = self.trusted_siblings()?;
+        for device in user.devices.iter().filter(|d| d.approved == Some(false) && approved_here.contains(&d.id)) {
+            let state: Option<String> = self
+                .store
+                .db
+                .query_row("SELECT state FROM vchat_own_devices WHERE device_id = ?1", [&device.id], |r| r.get(0))
+                .ok();
+            if state.as_deref() == Some("approved") {
+                let _ = self.api.approve_device(&device.id);
+            }
+        }
+        self.heal_own_devices();
         self.pending_devices()
+    }
+
+    /// Your devices this one lets into chats: ones it approved, and ones that
+    /// were here before it.
+    fn trusted_siblings(&self) -> Result<BTreeSet<String>> {
+        let mut statement = self
+            .store
+            .db
+            .prepare("SELECT device_id FROM vchat_own_devices WHERE state IN ('approved', 'known')")?;
+        let rows = statement.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Add your trusted devices to any chat of this device's they're missing
+    /// from (a chat made before they were approved, or by an older version).
+    /// Best effort: a device out of key packages is tried again next sync.
+    fn heal_own_devices(&mut self) {
+        let Ok(trusted) = self.trusted_siblings() else { return };
+        if trusted.is_empty() {
+            return;
+        }
+        let Ok(chats) = self.all_chats() else { return };
+        let me = self.handle.clone();
+        for chat in chats {
+            let Ok(group_id) = unb64(&chat.id) else { continue };
+            let Ok(members) = self.group_members(&group_id) else { continue };
+            let missing: BTreeSet<String> =
+                trusted.iter().filter(|id| !members.iter().any(|(_, d)| d == *id)).cloned().collect();
+            if missing.is_empty() {
+                continue;
+            }
+            match self.add_to_group(&group_id, &me, Some(&missing)) {
+                Ok(()) => {
+                    let _ = self.send_info(&group_id, &chat_info(&chat));
+                }
+                Err(e) => log::warn!("couldn't add your other device to a chat: {e}"),
+            }
+        }
     }
 
     pub fn pending_devices(&self) -> Result<Vec<PendingDevice>> {
@@ -247,6 +301,8 @@ impl<S: DeviceSigner> Client<S> {
         self.store
             .db
             .execute("UPDATE vchat_own_devices SET state = 'approved' WHERE device_id = ?1", [device_id])?;
+        // So it stops waiting, even if there were no chats to add it to yet.
+        self.api.approve_device(device_id)?;
         Ok(())
     }
 
@@ -260,6 +316,9 @@ impl<S: DeviceSigner> Client<S> {
     /// Whether this device has siblings but isn't in any chat yet: it's
     /// waiting for one of them to approve it.
     pub fn awaiting_approval(&self) -> Result<bool> {
+        if self.store.meta_string("approved")?.is_some() {
+            return Ok(false);
+        }
         let siblings: i64 = self
             .store
             .db
@@ -406,7 +465,21 @@ impl<S: DeviceSigner> Client<S> {
 
     /// A new group with these people in it (none is fine: a space before
     /// anyone joins), announced with `info`.
-    fn new_group(&mut self, invitees: Vec<Invitee>, info: ChatInfo) -> Result<Chat> {
+    fn new_group(&mut self, mut invitees: Vec<Invitee>, info: ChatInfo) -> Result<Chat> {
+        // Your other devices too (the ones you've let in), unless already listed.
+        let mut siblings = self.trusted_siblings()?;
+        for invitee in &invitees {
+            for device in &invitee.devices {
+                siblings.remove(device);
+            }
+        }
+        if !siblings.is_empty() {
+            match self.invitee(&self.handle.clone(), Some(&siblings)) {
+                Ok(mine) => invitees.push(mine),
+                // Fixed up on a later sync (heal_own_devices).
+                Err(e) => log::warn!("couldn't add your other devices to a new chat: {e}"),
+            }
+        }
         let mut group_id = [0u8; 16];
         getrandom::getrandom(&mut group_id).map_err(|e| Error::Mls(e.to_string()))?;
         self.api.create_group(&group_id)?;
@@ -437,7 +510,9 @@ impl<S: DeviceSigner> Client<S> {
             }
             group.merge_pending_commit(&self.store.provider).map_err(mls)?;
         }
-        let peer = (info.kind == "dm").then(|| invitees.first().map(|i| i.handle.clone())).flatten();
+        let peer = (info.kind == "dm")
+            .then(|| invitees.iter().find(|i| i.handle != self.handle).map(|i| i.handle.clone()))
+            .flatten();
         let chat = self.save_chat(&group_id, &info, peer.as_deref())?;
         if !key_packages.is_empty() {
             self.send_info(&group_id, &info)?;
@@ -497,7 +572,11 @@ impl<S: DeviceSigner> Client<S> {
         }) {
             return Ok(chat);
         }
-        let invitee = self.invitee(handle, None)?;
+        let invitee = match self.invitee(handle, None) {
+            Ok(invitee) => invitee,
+            Err(Error::NotInstalled(_)) => return self.dm_waiting_for(handle),
+            Err(e) => return Err(e),
+        };
         let title = self.api.user(&invitee.handle).ok().map(|u| u.display_name);
         let mut chat = self.new_group(
             vec![invitee],
@@ -514,6 +593,93 @@ impl<S: DeviceSigner> Client<S> {
             chat.title = Some(title);
         }
         Ok(chat)
+    }
+
+    /// A DM with someone who hasn't installed vChat yet: just you for now;
+    /// they're added when they do (see [`Self::add_waiting`]).
+    fn dm_waiting_for(&mut self, handle: &str) -> Result<Chat> {
+        self.api.wait_for(handle)?;
+        let info = ChatInfo {
+            kind: "dm".into(),
+            title: None,
+            space: None,
+        };
+        let chat = self.new_group(Vec::new(), info)?;
+        let group_id = unb64(&chat.id)?;
+        self.store
+            .db
+            .execute("UPDATE vchat_chats SET peer_handle = ?1 WHERE group_id = ?2", params![handle, group_id])?;
+        self.remember_invite(&group_id, handle)?;
+        self.chat_info(&chat.id)
+    }
+
+    fn remember_invite(&self, group_id: &[u8], handle: &str) -> Result<()> {
+        self.store.db.execute(
+            "INSERT OR IGNORE INTO vchat_pending_invites (group_id, handle, created_at) VALUES (?1, ?2, ?3)",
+            params![group_id, handle, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// People invited (to a space or DM) who hadn't installed vChat: add the
+    /// ones who have since. Returns how many were added.
+    pub fn add_waiting(&mut self) -> Result<usize> {
+        let waiting: Vec<(Vec<u8>, String)> = {
+            let mut statement = self.store.db.prepare("SELECT group_id, handle FROM vchat_pending_invites")?;
+            let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut added = 0;
+        for (group_id, handle) in waiting {
+            let done = match self.chat(&group_id)? {
+                None => true, // the chat is gone
+                Some(chat) if chat.kind == "space" => match self.add_to_space(&chat.id, &handle) {
+                    Ok(true) => {
+                        added += 1;
+                        true
+                    }
+                    Ok(false) | Err(Error::NotInstalled(_)) => false,
+                    Err(e) => {
+                        log::warn!("couldn't add a waiting invitee: {e}");
+                        false
+                    }
+                },
+                Some(chat) => match self.add_to_group(&group_id, &handle, None) {
+                    Ok(()) => {
+                        let _ = self.send_info(&group_id, &chat_info(&chat));
+                        if let Some(title) = self.api.user(&handle).ok().map(|u| u.display_name) {
+                            self.store
+                                .db
+                                .execute("UPDATE vchat_chats SET title = ?1 WHERE group_id = ?2", params![title, group_id])?;
+                        }
+                        added += 1;
+                        true
+                    }
+                    Err(Error::NotInstalled(_)) => false,
+                    Err(e) => {
+                        log::warn!("couldn't add a waiting invitee: {e}");
+                        false
+                    }
+                },
+            };
+            if done {
+                self.store.db.execute(
+                    "DELETE FROM vchat_pending_invites WHERE group_id = ?1 AND handle = ?2",
+                    params![group_id, handle],
+                )?;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Who's invited to a chat but hasn't installed vChat yet.
+    pub fn waiting_for(&self, chat: &str) -> Result<Vec<String>> {
+        let mut statement = self
+            .store
+            .db
+            .prepare("SELECT handle FROM vchat_pending_invites WHERE group_id = ?1 ORDER BY created_at")?;
+        let rows = statement.query_map([unb64(chat)?], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// A new space with one channel, #general. Add people with [`Self::add_to_space`].
@@ -579,21 +745,29 @@ impl<S: DeviceSigner> Client<S> {
         )
     }
 
-    /// Add someone to a space: to its roster and every channel.
-    pub fn add_to_space(&mut self, space: &str, handle: &str) -> Result<()> {
+    /// Add someone to a space: to its roster and every channel. `false`: they
+    /// haven't installed vChat yet, and are added once they do.
+    pub fn add_to_space(&mut self, space: &str, handle: &str) -> Result<bool> {
         if self.space_members(space)?.iter().any(|h| h.eq_ignore_ascii_case(handle)) {
-            return Ok(());
+            return Ok(true);
         }
         let space_id = unb64(space)?;
         let space_chat = self.chat(&space_id)?.ok_or(Error::NoSuchChat)?;
-        self.add_to_group(&space_id, handle, None)?;
+        match self.add_to_group(&space_id, handle, None) {
+            Err(Error::NotInstalled(_)) => {
+                self.api.wait_for(handle)?;
+                self.remember_invite(&space_id, handle)?;
+                return Ok(false);
+            }
+            other => other?,
+        }
         self.send_info(&space_id, &chat_info(&space_chat))?;
         for channel in self.channels(space)? {
             let id = unb64(&channel.id)?;
             self.add_to_group(&id, handle, None)?;
             self.send_info(&id, &chat_info(&channel))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Rename a channel or space, for everyone in it.
@@ -1044,6 +1218,9 @@ impl<S: DeviceSigner> Client<S> {
         let events = self.sync_inner()?;
         let _ = self.flush_outbox();
         let _ = self.refresh_own_devices();
+        if let Err(e) = self.add_waiting() {
+            log::warn!("adding people who've installed vChat: {e}");
+        }
         Ok(events)
     }
 
