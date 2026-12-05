@@ -500,6 +500,15 @@ async fn invite(window: WebviewWindow, state: State<'_, AppState>, space: String
     Ok(added)
 }
 
+/// Leave a chat (a space: every channel too), on all your devices.
+#[tauri::command]
+async fn leave_chat(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), move |client| client.leave_chat(&chat)).await?;
+    let _ = window.app_handle().emit("vchat-changed", ());
+    Ok(())
+}
+
 /// Who's invited to a chat but hasn't installed vChat yet.
 #[tauri::command]
 async fn waiting(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<Vec<String>, Failure> {
@@ -774,7 +783,8 @@ pub fn run() {
             link_status,
             approve_device,
             reject_device,
-            waiting
+            waiting,
+            leave_chat
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

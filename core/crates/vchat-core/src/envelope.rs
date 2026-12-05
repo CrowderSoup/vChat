@@ -5,7 +5,9 @@
 //! Types: `text`, `photo` (body = caption), `reaction` (body = the emoji,
 //! `target` = the message, `remove` to take it back), `chat.info` (what a
 //! chat is: a DM, a space, or a channel in a space, and its name; never
-//! shown as a message). The server never sees any of it.
+//! shown as a message), `chat.leave` (the sender is leaving: their other
+//! devices forget the chat, everyone else's take them out of the group).
+//! The server never sees any of it.
 
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +101,10 @@ impl AppMessage {
         message.mentions = mentions(caption);
         message.photo = Some(photo);
         message
+    }
+
+    pub fn leave() -> Self {
+        Self::new("chat.leave", "")
     }
 
     pub fn info(info: ChatInfo) -> Self {

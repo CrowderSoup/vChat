@@ -213,6 +213,12 @@ impl Api {
     }
 
     /// Send an application message for `epoch`. [`Error::Conflict`] if stale.
+    /// Stop delivering this group to this device.
+    pub fn leave_group(&self, group_id: &[u8]) -> Result<()> {
+        self.post::<serde_json::Value>("/api/groups/leave", &serde_json::json!({ "group_id": b64(group_id) }))
+            .map(|_| ())
+    }
+
     pub fn send(&self, group_id: &[u8], epoch: u64, data: &[u8]) -> Result<()> {
         self.post::<serde_json::Value>(
             "/api/groups/messages",

@@ -12,6 +12,7 @@ urlpatterns = [
     path("api/users/<str:handle>/wait", views.wait_for, name="mls-wait-for"),
     path("api/groups", views.create_group, name="mls-create-group"),
     path("api/groups/commit", views.commit, name="mls-commit"),
+    path("api/groups/leave", views.leave, name="mls-leave"),
     path("api/groups/messages", views.message, name="mls-message"),
     path("api/sync", views.sync, name="mls-sync"),
     path("api/ack", views.ack, name="mls-ack"),

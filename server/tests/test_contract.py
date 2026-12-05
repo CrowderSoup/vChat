@@ -340,3 +340,45 @@ def test_a_chat_missing_your_other_device_gets_it(live_server, tmp_path, django_
     assert [s["title"] for s in laptop.run("spaces")[0]] == ["CPU"]
     assert [c["title"] for c in laptop.run("chats")[0]] == ["general"]
     assert laptop.run("code")[0]["awaiting"] is False  # the phone told the server too
+
+
+def test_leaving_a_space_you_are_alone_in(live_server, tmp_path, django_user_model):
+    # Aaron's spare CPU: leaving on the phone removes it from the computer too.
+    aaron = django_user_model.objects.create_user("aaron", first_name="Aaron")
+    phone = Device_(aaron, tmp_path / "phone", live_server)
+    phone.run("whoami")
+    laptop = Device_(aaron, tmp_path / "laptop", live_server)
+    laptop.run("whoami")
+    [[pending]] = phone.run("devices")
+    phone.run("approve", pending["id"])
+    [keep] = phone.run("space", "CPU")
+    [spare] = phone.run("space", "CPU")
+    laptop.sync()
+    assert len(laptop.run("spaces")[0]) == 2
+    phone.run("leave", spare["id"])
+    assert [s["id"] for s in phone.run("spaces")[0]] == [keep["id"]]
+    assert len(phone.run("chats")[0]) == 1
+    events = laptop.sync()
+    assert sum(1 for e in events if e["event"] == "chat_left") == 2  # the space and its #general
+    assert [s["id"] for s in laptop.run("spaces")[0]] == [keep["id"]]
+    assert len(laptop.run("chats")[0]) == 1
+    laptop.sync()  # nothing left over for the gone chats
+    # The server dropped the empty groups.
+    from apps.mls.models import Group
+
+    assert not Group.objects.filter(id=spare["id"]).exists()
+
+
+def test_leaving_a_shared_space(pair, live_server, tmp_path):
+    a, z = pair
+    [space] = a.run("space", "Household")
+    a.run("invite", space["id"], "AveryQuinn")
+    z.sync()
+    [general] = [c for c in z.run("chats")[0] if c["kind"] == "channel"]
+    z.run("leave", space["id"])
+    assert z.run("spaces") == [[]]
+    a.sync()  # Aaron's device takes her out of the groups
+    assert a.run("members", space["id"]) == [["aaron"]]
+    # He can still talk there, and she gets nothing.
+    a.run("send", general["id"], "just me now")
+    assert z.bodies(z.sync()) == []

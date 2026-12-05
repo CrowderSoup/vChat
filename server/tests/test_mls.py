@@ -327,3 +327,18 @@ def test_approving_a_sibling_marks_it(aaron, aaron_phone, avery_phone):
     assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/approve").json() == {"status": "approved"}
     assert aaron_phone.post(f"/api/devices/{laptop.device.pk}/approve").json() == {"status": "approved"}
     assert mine()["Linux computer"] is True
+
+
+def test_leaving_a_group(dm, aaron_phone, avery_phone):
+    aaron_phone.post("/api/groups/messages", {"group_id": dm, "epoch": 1, "data": b64(b"bye")})
+    assert avery_phone.post("/api/groups/leave", {"group_id": dm}).json() == {"status": "left"}
+    assert avery_phone.sync() == []  # what was waiting for her is gone
+    assert not GroupMember.objects.filter(group_id=dm, device=avery_phone.device).exists()
+    # Nothing more reaches her; sending there is refused.
+    aaron_phone.post("/api/groups/messages", {"group_id": dm, "epoch": 1, "data": b64(b"still there?")})
+    assert avery_phone.sync() == []
+    assert avery_phone.post("/api/groups/messages", {"group_id": dm, "epoch": 1, "data": b64(b"x")}).status_code != 201
+    assert avery_phone.post("/api/groups/leave", {"group_id": dm}).json() == {"status": "left"}  # again: fine
+    # The last one out: the group goes.
+    aaron_phone.post("/api/groups/leave", {"group_id": dm})
+    assert not Group.objects.filter(id=dm).exists()

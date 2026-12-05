@@ -145,6 +145,7 @@ fn main() -> ExitCode {
                 print(serde_json::json!({ "added": added }))
             }
             ("waiting", [chat]) => print(client.waiting_for(chat)?),
+            ("leave", [chat]) => client.leave_chat(chat)?,
             ("members", [space]) => print(client.space_members(space)?),
             ("rename", [chat, title]) => print(client.rename(chat, title)?),
             ("notify", [chat, mode]) => client.set_notify(chat, mode)?,

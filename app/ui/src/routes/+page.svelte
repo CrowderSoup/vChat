@@ -55,8 +55,15 @@
       call('link_status').then((l) => (link = l)).catch(() => {});
       if (openChat) {
         const fresh = summaries.find((s) => s.chat.id === openChat!.id);
-        if (fresh) openChat = fresh.chat;
-        messages = await call('messages', { chat: openChat.id });
+        if (fresh) {
+          openChat = fresh.chat;
+          messages = await call('messages', { chat: openChat.id });
+        } else {
+          // Left (on another of your devices).
+          openChat = null;
+          settingsOpen = false;
+          viewing = null;
+        }
       }
       syncError = '';
     } catch (e) {
@@ -288,7 +295,18 @@
     onphoto={(m) => ((viewing = m), pushLayer('photo'))}
   />
   {#if settingsOpen}
-    <ChatSettings {chat} spaceTitle={spaceTitle(chat)} onclose={() => history.back()} onchanged={changed} />
+    <ChatSettings
+      {chat}
+      spaceTitle={spaceTitle(chat)}
+      onclose={() => history.back()}
+      onchanged={changed}
+      onleft={() => {
+        settingsOpen = false;
+        openChat = null;
+        history.go(-2);
+        reload();
+      }}
+    />
   {/if}
   {#if viewing}
     <PhotoViewer message={viewing} onclose={() => history.back()} />

@@ -340,6 +340,26 @@ def _locked_group(group_id, device):
 @require_POST
 @device_required
 @api
+def leave(request):
+    """This device leaves a group: nothing more is delivered to it. (The
+    members' devices take it out of the MLS group themselves, on its
+    encrypted "left" message.) A group nobody is left in is deleted."""
+    group_id = _json(request).get("group_id")
+    with transaction.atomic():
+        group = _locked_group(group_id, request.device)
+        if group is None:
+            return JsonResponse({"status": "left"})  # not in it: same outcome
+        GroupMember.objects.filter(group=group, device=request.device).delete()
+        Envelope.objects.filter(group=group, recipient=request.device).delete()
+        if not GroupMember.objects.filter(group=group).exists():
+            group.delete()
+    return JsonResponse({"status": "left"})
+
+
+@csrf_exempt
+@require_POST
+@device_required
+@api
 def commit(request):
     """A commit for the group's current epoch: delivered to every member but
     the sender, Welcomes to the added devices; then the membership and epoch

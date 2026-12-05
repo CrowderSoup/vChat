@@ -117,6 +117,8 @@ pub enum Event {
     Message { message: Message },
     /// Someone reacted (or took a reaction back) to a message.
     Reaction { chat: String, message: String },
+    /// This device is out of a chat (you left it, here or on another device).
+    ChatLeft { chat: String },
     /// A message or commit that couldn't be processed (M5: "Repair chat").
     Undecryptable { chat: String, reason: String },
 }
@@ -128,6 +130,8 @@ pub struct Client<S: DeviceSigner> {
     handle: String,
     device_id: String,
     photos: PathBuf,
+    /// People who left a group during this sync: taken out after it.
+    departures: Vec<(Vec<u8>, String)>,
 }
 
 /// Someone's devices, ready to be added to a group.
@@ -162,6 +166,7 @@ impl<S: DeviceSigner> Client<S> {
             handle,
             device_id,
             photos,
+            departures: Vec::new(),
         };
         match client.register() {
             Ok(()) | Err(Error::Network(_)) => Ok(client),
@@ -770,6 +775,106 @@ impl<S: DeviceSigner> Client<S> {
         Ok(true)
     }
 
+    // --- leaving ------------------------------------------------------------------
+
+    /// Leave a chat; a space means its every channel too. Your other devices
+    /// leave with this one; the others in it see you go.
+    pub fn leave_chat(&mut self, chat: &str) -> Result<()> {
+        let group_id = unb64(chat)?;
+        let found = self.chat(&group_id)?.ok_or(Error::NoSuchChat)?;
+        if found.kind == "space" {
+            for channel in self.channels(chat)? {
+                self.leave_group(&unb64(&channel.id)?)?;
+            }
+        }
+        self.leave_group(&group_id)
+    }
+
+    fn leave_group(&mut self, group_id: &[u8]) -> Result<()> {
+        let payload = serde_json::to_vec(&AppMessage::leave()).map_err(|e| Error::Mls(e.to_string()))?;
+        self.send_payload(group_id, &payload)?;
+        self.api.leave_group(group_id)?;
+        self.forget(group_id)
+    }
+
+    /// Drop a chat from this device: its messages, photos and keys.
+    fn forget(&mut self, group_id: &[u8]) -> Result<()> {
+        let photos: Vec<String> = {
+            let mut statement = self
+                .store
+                .db
+                .prepare("SELECT id FROM vchat_messages WHERE group_id = ?1 AND photo IS NOT NULL")?;
+            let rows = statement.query_map([group_id], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for id in photos {
+            let _ = std::fs::remove_file(self.photo_path(&id));
+        }
+        self.store.db.execute(
+            "DELETE FROM vchat_reactions WHERE message_id IN (SELECT id FROM vchat_messages WHERE group_id = ?1)",
+            [group_id],
+        )?;
+        self.store.db.execute("DELETE FROM vchat_messages WHERE group_id = ?1", [group_id])?;
+        self.store.db.execute("DELETE FROM vchat_pending_invites WHERE group_id = ?1", [group_id])?;
+        self.store.db.execute("DELETE FROM vchat_chats WHERE group_id = ?1", [group_id])?;
+        if let Ok(mut group) = self.load(group_id) {
+            group.delete(self.store.provider.storage()).map_err(mls)?;
+        }
+        Ok(())
+    }
+
+    /// Take someone who left out of a group. One device does it: the
+    /// remaining member with the lowest leaf (so they don't all race).
+    fn remove_departed(&mut self, group_id: &[u8], handle: &str) -> Result<()> {
+        for attempt in 0..ATTEMPTS {
+            let Ok(mut group) = self.load(group_id) else { return Ok(()) };
+            let of = |m: &Member| identity_of(&m.credential).and_then(|id| id.split_once('/').map(|(h, d)| (h.to_string(), d.to_string())));
+            let leaving: Vec<(LeafNodeIndex, String)> = group
+                .members()
+                .filter_map(|m| of(&m).filter(|(h, _)| h == handle).map(|(_, d)| (m.index, d)))
+                .collect();
+            if leaving.is_empty() {
+                return Ok(());
+            }
+            let first_remaining = group
+                .members()
+                .filter(|m| of(m).is_some_and(|(h, _)| h != handle))
+                .map(|m| m.index)
+                .min();
+            if first_remaining != Some(group.own_leaf_index()) {
+                return Ok(());
+            }
+            let leaves: Vec<LeafNodeIndex> = leaving.iter().map(|(i, _)| *i).collect();
+            let devices: Vec<String> = leaving.into_iter().map(|(_, d)| d).collect();
+            let (commit, _, _) = group
+                .remove_members(&self.store.provider, &self.signer, &leaves)
+                .map_err(mls)?;
+            let request = CommitRequest {
+                group_id: b64(group_id),
+                epoch: group.epoch().as_u64(),
+                commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
+                welcome: None,
+                add_devices: &[],
+                remove_devices: &devices,
+            };
+            match self.api.commit(&request) {
+                Ok(()) => {
+                    group.merge_pending_commit(&self.store.provider).map_err(mls)?;
+                    return Ok(());
+                }
+                Err(Error::Conflict) if attempt + 1 < ATTEMPTS => {
+                    group.clear_pending_commit(self.store.provider.storage()).map_err(mls)?;
+                    self.sync_inner()?;
+                }
+                Err(e) => {
+                    let _ = group.clear_pending_commit(self.store.provider.storage());
+                    return Err(e);
+                }
+            }
+        }
+        Err(Error::Conflict)
+    }
+
     /// Rename a channel or space, for everyone in it.
     pub fn rename(&mut self, chat: &str, title: &str) -> Result<Chat> {
         let group_id = unb64(chat)?;
@@ -1216,6 +1321,11 @@ impl<S: DeviceSigner> Client<S> {
     pub fn sync(&mut self) -> Result<Vec<Event>> {
         self.register()?;
         let events = self.sync_inner()?;
+        for (group_id, handle) in std::mem::take(&mut self.departures) {
+            if let Err(e) = self.remove_departed(&group_id, &handle) {
+                log::warn!("couldn't take someone who left out of a chat: {e}");
+            }
+        }
         let _ = self.flush_outbox();
         let _ = self.refresh_own_devices();
         if let Err(e) = self.add_waiting() {
@@ -1333,7 +1443,12 @@ impl<S: DeviceSigner> Client<S> {
 
     fn process_group_message(&mut self, envelope: &Envelope) -> Result<Option<Event>> {
         let group_id = unb64(&envelope.group_id)?;
-        let mut group = self.load(&group_id)?;
+        let mut group = match self.load(&group_id) {
+            Ok(group) => group,
+            // A chat this device left (late traffic, e.g. its removal): nothing to show.
+            Err(Error::NoSuchChat) if self.chat(&group_id)?.is_none() => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let bytes = unb64(&envelope.data)?;
         let message = MlsMessageIn::tls_deserialize_exact(&bytes)
             .map_err(mls)?
@@ -1359,6 +1474,19 @@ impl<S: DeviceSigner> Client<S> {
                     if let Some(info) = &message.info {
                         self.apply_info(&group_id, info)?;
                     }
+                    return Ok(None);
+                }
+                if message.kind == "chat.leave" {
+                    if sender.eq_ignore_ascii_case(&self.handle) {
+                        // You left on another device: this one goes too.
+                        drop(group);
+                        let _ = self.api.leave_group(&group_id);
+                        self.forget(&group_id)?;
+                        return Ok(Some(Event::ChatLeft {
+                            chat: envelope.group_id.clone(),
+                        }));
+                    }
+                    self.departures.push((group_id, sender));
                     return Ok(None);
                 }
                 // Sent from another of my devices: it's mine (right side, no notification).

@@ -10,10 +10,34 @@
     spaceTitle,
     onclose,
     onchanged,
-  }: { chat: Chat; spaceTitle: string | null; onclose: () => void; onchanged: (chat: Chat) => void } = $props();
+    onleft,
+  }: {
+    chat: Chat;
+    spaceTitle: string | null;
+    onclose: () => void;
+    onchanged: (chat: Chat) => void;
+    onleft: () => void;
+  } = $props();
+
+  let confirmLeave = $state(false);
+
+  async function leave() {
+    if (!chat.space) return;
+    busy = true;
+    note = '';
+    try {
+      await call('leave_chat', { chat: chat.space });
+      onleft();
+    } catch (e) {
+      note = (e as { message?: string })?.message ?? "Couldn't leave.";
+      busy = false;
+    }
+  }
 
   let members = $state<string[]>([]);
   let waitingFor = $state<string[]>([]);
+  // Only your own handle in it: leaving deletes it.
+  const alone = $derived(members.length <= 1);
   let renaming = $state(false);
   let title = $state('');
   let invite = $state('');
@@ -140,11 +164,52 @@
         </div>
       </div>
     {/if}
+    {#if channel && chat.space}
+      <div class="card leave">
+        {#if confirmLeave}
+          <div class="row">
+            <span class="text">
+              <span class="title">{alone ? 'Delete' : 'Leave'} {spaceTitle ?? 'this space'}?</span>
+              <span class="meta">
+                {alone
+                  ? "Nobody else is in it. Its channels and messages go from all your devices, for good."
+                  : "Its channels and messages go from all your devices. Someone in it can add you back, but you won't get what was said meanwhile."}
+              </span>
+            </span>
+          </div>
+          <div class="row pair">
+            <button class="btn ghost small" onclick={() => (confirmLeave = false)} disabled={busy}>Cancel</button>
+            <button class="btn small danger" onclick={leave} disabled={busy}>
+              {busy ? 'Leaving…' : alone ? 'Delete' : 'Leave'}
+            </button>
+          </div>
+        {:else}
+          <button class="row" onclick={() => (confirmLeave = true)}>
+            <span class="text"><span class="title danger-text">{alone ? 'Delete' : 'Leave'} {spaceTitle ?? 'this space'}</span></span>
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if note}<p class="note copper" role="status">{note}</p>{/if}
   </div>
 </div>
 
 <style>
+  .leave {
+    margin-top: 20px;
+  }
+  .pair {
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .danger-text {
+    color: var(--danger);
+  }
+  .btn.danger {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #fff;
+  }
   .panel {
     position: fixed;
     inset: 0;

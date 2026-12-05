@@ -65,6 +65,7 @@ type Commands = {
   create_channel: [{ space: string; name: string }, Chat];
   invite: [{ space: string; handle: string }, boolean];
   waiting: [{ chat: string }, string[]];
+  leave_chat: [{ chat: string }, null];
   members: [{ space: string }, string[]];
   chat_info: [{ chat: string }, Chat];
   rename: [{ chat: string; title: string }, Chat];
