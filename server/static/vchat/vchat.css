@@ -6,7 +6,7 @@ a { color: var(--teal); text-underline-offset: 0.15em; }
 .wrap { min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; }
 .card { width: min(420px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 24px; padding: 28px 24px; box-shadow: var(--shadow-md); display: grid; gap: 16px; }
 .mark { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 1.3rem; }
-.mark img { width: 44px; height: 44px; }
+.mark img { width: 40px; height: 44px; }
 h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
 p { margin: 0; }
 .muted { color: var(--ink-soft); }

@@ -2,6 +2,7 @@
   // Design screen 3: each space with its channels, then direct messages.
   // Bold with a count when unread; a muted bell when notifications are down.
   import Icon from './Icon.svelte';
+  import Logo from './Logo.svelte';
   import { chatName, when, type Chat, type ChatSummary } from './backend.ts';
 
   let {
@@ -61,7 +62,7 @@
 
 {#if summaries.length === 0 && spaces.length === 0}
   <div class="empty">
-    <div class="logo"><Icon name="chat" size={32} /></div>
+    <div class="logo"><Logo size={54} /></div>
     <h2>No chats yet</h2>
     <p>Message someone by their handle, or make a space for the family, like “Household”.</p>
     <button class="btn" onclick={onnew}><Icon name="plus" size={18} />New</button>
@@ -185,14 +186,9 @@
     padding: 0 22px;
   }
   .logo {
-    width: 60px;
-    height: 60px;
-    border-radius: 20px;
-    background: var(--teal);
-    color: var(--on-teal);
     display: grid;
     place-items: center;
-    box-shadow: var(--shadow-md);
+    filter: drop-shadow(0 6px 10px rgb(15 118 110 / 0.22));
   }
   .lockline {
     display: flex;

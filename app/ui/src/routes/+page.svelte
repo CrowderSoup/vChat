@@ -5,6 +5,7 @@
   import PhotoViewer from '#lib/PhotoViewer.svelte';
   import Conversation from '#lib/Conversation.svelte';
   import Icon from '#lib/Icon.svelte';
+  import Logo from '#lib/Logo.svelte';
   import NewChat from '#lib/NewChat.svelte';
   import {
     call,
@@ -340,7 +341,7 @@
 {:else if status.state === 'signed_out'}
   <main class="screen signin">
     <div class="hero">
-      <div class="logo"><Icon name="chat" size={42} /></div>
+      <div class="logo"><Logo size={68} /></div>
       <h1>vChat</h1>
       {#if waiting}
         <p>Approve this phone in the browser. Check it shows this code:</p>
@@ -636,14 +637,9 @@
     padding-top: 0;
   }
   .logo {
-    width: 76px;
-    height: 76px;
-    border-radius: 24px;
-    background: var(--teal);
-    color: var(--on-teal);
     display: grid;
     place-items: center;
-    box-shadow: var(--shadow-md);
+    filter: drop-shadow(0 6px 10px rgb(15 118 110 / 0.22));
   }
   h1 {
     margin: 0;
