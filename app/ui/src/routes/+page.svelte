@@ -8,6 +8,9 @@
   import Logo from '#lib/Logo.svelte';
   import NewChat from '#lib/NewChat.svelte';
   import ShareTo from '#lib/ShareTo.svelte';
+  import SuggestSwitch from '#lib/SuggestSwitch.svelte';
+  import VtodoRow from '#lib/VtodoRow.svelte';
+  import { forgetSuggestions } from '#lib/actions.svelte.ts';
   import { TEXT_SIZES, phoneScale, setTextSize, textSize } from '#lib/textSize.ts';
   import {
     call,
@@ -299,6 +302,7 @@
   async function signOut() {
     busy = true;
     status = await call('sign_out');
+    forgetSuggestions();
     busy = false;
     confirmSignOut = false;
     openChat = null;
@@ -551,6 +555,11 @@
             </span>
             <input type="checkbox" class="toggle" checked={shareTyping} onchange={(e) => pickShareTyping(e.currentTarget.checked)} />
           </label>
+          <SuggestSwitch />
+        </div>
+        <div class="section">Connected</div>
+        <div class="card">
+          <VtodoRow />
         </div>
         <div class="section">This phone</div>
         <div class="card">

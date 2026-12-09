@@ -13,6 +13,9 @@
   import Icon from './Icon.svelte';
   import PhotoBubble from './PhotoBubble.svelte';
   import ReactionBar from './ReactionBar.svelte';
+  import ActionChips from './ActionChips.svelte';
+  import ActionFlow from './ActionFlow.svelte';
+  import { pressActions } from './actions.svelte.ts';
   import {
     bodyParts,
     call,
@@ -290,6 +293,8 @@
     messages = messages.map((x) => (x.id === m.id ? { ...x, reactions: updated.reactions } : x));
   }
   const channel = $derived(chat.kind === 'channel');
+  // Who a message is from, for a task's note: their name in a DM.
+  const fromName = (m: Message) => (chat.kind === 'dm' ? chatName(chat).replace(/^@/, '') : m.sender_handle);
 
   function time(ms: number) {
     return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -629,6 +634,7 @@
         {/each}
       </div>
     {/if}
+    {#if !m.outgoing}<ActionChips message={m} from={fromName(m)} />{/if}
   {/each}
   {#if typingName}
     <div class="line typing-line" role="status">
@@ -649,8 +655,10 @@
     onpick={(emoji) => reacting && react(reacting, emoji)}
     onreply={() => reacting && startReply(reacting)}
     onclose={() => (reacting = null)}
+    actions={pressActions(reacting, fromName(reacting))}
   />
 {/if}
+<ActionFlow />
 
 {#if unseen > 0}
   <div class="newer-wrap">

@@ -1,7 +1,9 @@
 <script lang="ts">
   // Long-press a message: six quick reactions, or + for any emoji from the
   // phone's own emoji keyboard (skin tones and families included). Reply
-  // sits above them (the same as swiping the bubble).
+  // sits above them (the same as swiping the bubble). With `actions` (design
+  // screen 16) it's a card instead: the emoji on top, then Reply, Add task,
+  // Add to calendar, Copy text as rows.
   import Icon from './Icon.svelte';
   import { firstEmoji, QUICK_REACTIONS } from './backend.ts';
 
@@ -10,7 +12,15 @@
     onpick,
     onreply,
     onclose,
-  }: { mine: string[]; onpick: (emoji: string) => void; onreply?: () => void; onclose: () => void } = $props();
+    actions = [],
+  }: {
+    mine: string[];
+    onpick: (emoji: string) => void;
+    onreply?: () => void;
+    onclose: () => void;
+    actions?: { label: string; icon: string; run: () => void }[];
+  } = $props();
+  const menu = $derived(actions.length > 0);
 
   let typing = $state(false);
   let typed = $state('');
@@ -30,10 +40,11 @@
 
 <div class="scrim" onclick={onclose} role="presentation"></div>
 <div class="float">
-{#if onreply && !typing}
+{#if onreply && !typing && !menu}
   <button class="action" onclick={onreply}><Icon name="reply" size={20} /><span>Reply</span></button>
 {/if}
-<div class="bar" role="dialog" aria-label="React">
+<div class="bar" class:menu role="dialog" aria-label="React">
+  <div class="emojis">
   {#if typing}
     <input
       bind:this={field}
@@ -53,6 +64,13 @@
     {/each}
     <button class="more" onclick={more} aria-label="Any emoji"><Icon name="plus" size={20} /></button>
   {/if}
+  </div>
+  {#if menu && onreply && !typing}
+    <button class="item" onclick={onreply}><Icon name="reply" />Reply</button>
+  {/if}
+  {#each actions as action (action.label)}
+    <button class="item" onclick={() => (onclose(), action.run())}><Icon name={action.icon} />{action.label}</button>
+  {/each}
 </div>
 </div>
 
@@ -98,6 +116,44 @@
     box-shadow: var(--shadow-lg);
     width: max-content;
     max-width: calc(100vw - 24px);
+  }
+  .emojis {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  /* With actions: a card, the emoji in a row on top (design screen 16). */
+  .bar.menu {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    border-radius: 22px;
+    background: var(--paper-2);
+    overflow: hidden;
+  }
+  .menu .emojis {
+    justify-content: space-around;
+    padding: 6px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 50px;
+    padding: 0 18px;
+    border: 0;
+    background: none;
+    text-align: left;
+    font: 650 1rem/1.2 var(--font-ui);
+    color: var(--ink);
+  }
+  .item + .item {
+    border-top: 1px solid var(--line-soft);
+  }
+  .item :global(svg) {
+    color: var(--ink-soft);
   }
   .emoji,
   .more,
