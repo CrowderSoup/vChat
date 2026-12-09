@@ -545,77 +545,7 @@
     min-height: 0;
   }
   @supports (height: 100dvh) {
-    .split {
-    display: grid;
-    grid-template-columns: minmax(300px, 380px) 1fr;
-    height: 100vh;
-    padding-top: 0;
-  }
-  .split .side {
-    border-right: 1px solid var(--line);
-    overflow-y: auto;
-    padding-top: 12px;
-  }
-  .split .side .appbar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .split .side .appbar h1 {
-    flex: 1;
-  }
-  .split .side .body {
-    padding-bottom: 24px;
-  }
-  .split .pane {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    height: 100vh;
-    padding-top: 12px;
-    position: relative;
-  }
-  .placeholder {
-    margin: auto;
-    display: grid;
-    justify-items: center;
-    gap: 8px;
-    color: var(--ink-subtle);
-  }
-  .iconbtn {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    border: 0;
-    background: none;
-    color: var(--ink-soft);
-    display: grid;
-    place-items: center;
-  }
-  .appbar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .link div {
-    flex: 1;
-    display: grid;
-    gap: 4px;
-  }
-  .link p {
-    margin: 0;
-  }
-  .code-inline {
-    font: 700 1.5rem/1.2 var(--font-mono);
-    letter-spacing: 0.08em;
-    color: var(--teal-strong);
-  }
-  .small {
-    font-size: 0.82rem;
-    color: var(--ink-subtle);
-  }
-  .convo-screen {
+    .convo-screen {
       height: calc(100dvh - var(--kb, 0px));
     }
   }

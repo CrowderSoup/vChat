@@ -125,10 +125,46 @@
     return !m.outgoing && m.mentions.some((h) => h.toLowerCase() === me.toLowerCase());
   }
 
-  // Keep the newest message in view.
+  // Keep the newest message in view while you're at the bottom: when one
+  // arrives, and when the list gets shorter (the keyboard opening, the
+  // composer growing, a link card appearing). Scrolled up reading older
+  // messages, stay put and offer a way back down instead.
+  let atBottom = true;
+  let unseen = $state(0);
+  let seenCount = 0;
+  let seenChat = '';
+  function nearBottom() {
+    return !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  }
+  function toBottom(smooth = false) {
+    list?.scrollTo({ top: list.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    atBottom = true;
+    unseen = 0;
+  }
+  function onScroll() {
+    atBottom = nearBottom();
+    if (atBottom) unseen = 0;
+  }
   $effect(() => {
-    void messages.length;
-    tick().then(() => list?.scrollTo({ top: list.scrollHeight }));
+    const count = messages.length;
+    const id = chat.id;
+    tick().then(() => {
+      const opened = id !== seenChat;
+      const added = opened ? 0 : count - seenCount;
+      seenChat = id;
+      seenCount = count;
+      if (opened || atBottom || messages.at(-1)?.outgoing) toBottom();
+      else if (added > 0) unseen += added;
+    });
+  });
+  $effect(() => {
+    if (!list) return;
+    const el = list;
+    const observer = new ResizeObserver(() => {
+      if (atBottom) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
   });
 
   async function send(event: SubmitEvent) {
@@ -192,7 +228,7 @@
   </button>
 </header>
 
-<div class="convo" bind:this={list}>
+<div class="convo" bind:this={list} onscroll={onScroll}>
   {#each messages as m, i (m.id)}
     {#if i === 0 || dayLabel(m.sent_at) !== dayLabel(messages[i - 1].sent_at)}
       <span class="day">{dayLabel(m.sent_at)}</span>
@@ -289,6 +325,14 @@
     onpick={(emoji) => reacting && react(reacting, emoji)}
     onclose={() => (reacting = null)}
   />
+{/if}
+
+{#if unseen > 0}
+  <div class="newer-wrap">
+    <button type="button" class="newer" onclick={() => toBottom(true)}>
+      {unseen === 1 ? '1 new message' : `${unseen} new messages`}
+    </button>
+  </div>
 {/if}
 
 <form class="composer" onsubmit={send}>
@@ -635,6 +679,24 @@
   }
   .start {
     margin: auto 20px;
+  }
+  .newer-wrap {
+    position: relative;
+    height: 0;
+    display: flex;
+    justify-content: center;
+  }
+  .newer {
+    position: absolute;
+    bottom: 10px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 0;
+    background: var(--teal);
+    color: var(--on-teal);
+    font: 700 0.8rem/1 var(--font-ui);
+    box-shadow: var(--shadow-md);
   }
   .composer {
     flex: none;
