@@ -107,13 +107,26 @@ impl ReplyPreview {
     }
 }
 
+/// The picture types a photo may say it is (`PhotoRef::mime`); without
+/// one it's a JPEG.
+pub const PHOTO_MIMES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
 impl PhotoRef {
-    /// A sender's photo, kept within the limits: an oversized preview is dropped.
+    /// A sender's photo, kept within the limits: an oversized preview is
+    /// dropped, and so is a type that isn't a picture's.
     pub fn checked(mut self) -> Self {
         if self.preview.len() > PHOTO_PREVIEW_CHARS {
             self.preview.clear();
         }
+        if self.mime.as_deref().is_some_and(|m| !PHOTO_MIMES.contains(&m)) {
+            self.mime = None;
+        }
         self
+    }
+
+    /// An animated GIF (sent as itself, not re-encoded as a JPEG).
+    pub fn is_gif(&self) -> bool {
+        self.mime.as_deref() == Some("image/gif")
     }
 }
 
@@ -134,6 +147,11 @@ pub struct PhotoRef {
     /// A tiny blurred JPEG, base64, shown until the photo loads.
     #[serde(default)]
     pub preview: String,
+    /// What the picture is when it isn't a JPEG: "image/gif" for a GIF sent
+    /// as itself (animated). Older versions ignore it and show the picture
+    /// as a photo (WebViews go by the bytes, so a GIF still plays there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -277,6 +295,7 @@ mod tests {
             width: 4,
             height: 3,
             preview: String::new(),
+            mime: None,
         }
     }
 
@@ -323,6 +342,51 @@ mod tests {
         assert!(all[0].preview.is_empty());
         message.photos = (0..15).map(|n| photo_ref(&n.to_string())).collect();
         assert_eq!(message.all_photos().len(), MAX_PHOTOS);
+    }
+
+    #[test]
+    fn gif_mime_round_trips() {
+        let mut gif = photo_ref("g");
+        gif.mime = Some("image/gif".into());
+        let message = AppMessage::photo("", gif.clone());
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains(r#""mime":"image/gif""#));
+        let back: AppMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.all_photos(), vec![gif]);
+        assert!(back.all_photos()[0].is_gif());
+        // A photo without one: no field, exactly what older versions sent.
+        let plain = serde_json::to_string(&AppMessage::photo("", photo_ref("p"))).unwrap();
+        assert!(!plain.contains("mime"));
+        // An older version's message (no mime) is a JPEG.
+        let old = r#"{"v":1,"id":"y","type":"photo","body":"","client_ts":1,
+            "photo":{"blob":"b","key":"k","nonce":"n","sha256":"s","size":1,"width":2,"height":3,"preview":""}}"#;
+        let old: AppMessage = serde_json::from_str(old).unwrap();
+        assert_eq!(old.all_photos()[0].mime, None);
+        // What an older version sees of a GIF: its PhotoRef, without the
+        // field, still parses (serde ignores fields it doesn't know).
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldRef {
+            blob: String,
+            key: String,
+            nonce: String,
+            sha256: String,
+            size: u64,
+            width: u32,
+            height: u32,
+            #[serde(default)]
+            preview: String,
+        }
+        #[derive(Deserialize)]
+        struct Old {
+            photo: Option<OldRef>,
+        }
+        let old: Old = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.photo.unwrap().blob, "g");
+        // A sender's type that isn't a picture's is dropped.
+        let mut odd = photo_ref("o");
+        odd.mime = Some("text/html".into());
+        assert_eq!(AppMessage::photo("", odd).all_photos()[0].mime, None);
     }
 
     #[test]
