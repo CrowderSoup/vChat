@@ -400,6 +400,7 @@
   // you go to another chat meanwhile, this still goes to this one, and
   // leaves the other's composer alone.
   async function sendPhotos() {
+    typedAt = 0; // as with a text: their dots go with the message
     const chatId = chat.id;
     const replyId = replying?.id ?? null;
     const caption = text.trim();
@@ -489,14 +490,14 @@
   <button class="iconbtn" onclick={onback} aria-label="Back to chats"><Icon name="back" /></button>
   <button class="who" onclick={oninfo} aria-label="Chat settings">
     {#if channel}
-      <span class="badge"><Icon name="hash" /></span>
+      <span class="badge"><Icon name="hash" size={18} /></span>
     {:else}
       <span class="av small">{chatName(chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
     {/if}
     <span class="names">
       <h1>{channel ? `# ${chat.title}` : chatName(chat)}</h1>
       <span class="sub">
-        <Icon name="lock" />
+        <Icon name="lock" size={12} />
         {#if channel}{spaceTitle ?? 'Space'}{:else}Encrypted{chat.peer_handle ? ` · @${chat.peer_handle}` : ''}{/if}
       </span>
     </span>
@@ -602,9 +603,9 @@
         {/if}
         <span class="t">
           {#if m.outgoing && m.state === 'pending'}
-            Sending <Icon name="clock" />
+            Sending <Icon name="clock" size={12} />
           {:else if m.outgoing && m.state === 'failed'}
-            Didn't send · Tap to retry <Icon name="refresh" />
+            Didn't send · Tap to retry <Icon name="refresh" size={12} />
           {:else}
             {time(m.sent_at)}
             {#if m.outgoing}
@@ -714,7 +715,7 @@
           <span class="site">Loading preview…</span>
         {/if}
       </span>
-      <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" /></button>
+      <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" size={16} /></button>
     </div>
   {/if}
   <div class="fields">
@@ -1271,6 +1272,13 @@
   }
   .mark {
     display: inline-flex;
+  }
+  /* app.css sizes every icon 22px; the ✓ and ✓✓ sit in the time line
+     (the mockup's 13–14px). */
+  .mark :global(svg.i) {
+    width: 14px;
+    height: 14px;
+    stroke-width: 2.2;
   }
   .typing-line {
     align-items: center;

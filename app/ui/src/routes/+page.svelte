@@ -443,7 +443,7 @@
     <aside class="side">
       <header class="appbar">
         <h1>Chats</h1>
-        <button class="btn small" onclick={() => (newChat = true)}><Icon name="plus" />New</button>
+        <button class="btn small" onclick={() => (newChat = true)}><Icon name="plus" size={16} />New</button>
         <button class="iconbtn" onclick={() => (tab = 'you')} aria-label="You"><Icon name="user" /></button>
       </header>
       <div class="body">
@@ -456,7 +456,7 @@
       {#if openChat}
         {@render conversationPane(openChat)}
       {:else}
-        <div class="placeholder"><Icon name="chat" /><p>Pick a chat on the left.</p></div>
+        <div class="placeholder"><Icon name="chat" size={40} /><p>Pick a chat on the left.</p></div>
       {/if}
     </section>
   </main>
@@ -482,7 +482,7 @@
         <button class="btn ghost" onclick={cancel}>Cancel</button>
       {:else}
         <button class="btn" onclick={signIn} disabled={busy}>
-          <Icon name="key" />{busy ? 'Starting…' : 'Sign in with vSuite'}
+          <Icon name="key" size={18} />{busy ? 'Starting…' : 'Sign in with vSuite'}
         </button>
         <p class="fine">Uses your vSuite passkey, same as vJournal</p>
       {/if}
