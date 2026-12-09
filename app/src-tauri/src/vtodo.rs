@@ -6,6 +6,11 @@
 //! a private file next to the device token (session.rs); the window never
 //! sees them, and they're never logged. Access tokens last an hour; they're
 //! refreshed ahead of expiry and again on a 401.
+//!
+//! vTodo rotates refresh tokens for device sign-ins: each refresh hands back
+//! a new one and the old one stops working (sending an old one again counts
+//! as theft and revokes the connection). So refreshes happen one at a time,
+//! and the new pair is saved before its access token is used.
 
 use crate::{failure, main_window, Failure};
 use anyhow::{bail, Context, Result};
@@ -52,8 +57,8 @@ impl Tokens {
         now + EARLY < self.expires_at
     }
 
-    /// After a refresh. vTodo doesn't rotate refresh tokens, so a response
-    /// without one keeps the old one.
+    /// After a refresh. vTodo rotates refresh tokens, so the response carries
+    /// a new one; should one ever come without, the old one is kept.
     fn refreshed(&self, response: TokenResponse, now: u64) -> Tokens {
         Tokens {
             access_token: response.access_token,
@@ -91,9 +96,10 @@ fn five() -> u64 {
     5
 }
 
+/// GET /api/v1/me/: the account a device sign-in belongs to.
 #[derive(Debug, Deserialize)]
-struct WhoAmI {
-    user_id: i64,
+struct Me {
+    id: i64,
     username: String,
 }
 
@@ -318,9 +324,9 @@ impl Vtodo {
 
     /// Approved: learn who this is (tasks get assigned to them) and keep it.
     async fn finish(&self, response: TokenResponse) -> Result<Tokens> {
-        let me: WhoAmI = self
+        let me: Me = self
             .http
-            .get(format!("{}/api/v1/mcp/whoami/", self.base))
+            .get(format!("{}/api/v1/me/", self.base))
             .bearer_auth(&response.access_token)
             .send()
             .await?
@@ -331,7 +337,7 @@ impl Vtodo {
             access_token: response.access_token,
             refresh_token: response.refresh_token,
             expires_at: now() + response.expires_in.unwrap_or(3600),
-            user_id: me.user_id,
+            user_id: me.id,
             username: me.username,
         };
         self.store.save(&tokens)?;
@@ -345,6 +351,8 @@ impl Vtodo {
         if current.fresh(now()) && stale != Some(current.access_token.as_str()) {
             return Ok(current);
         }
+        // Held until the new tokens are saved: a second caller waits here,
+        // then finds them, instead of spending the old refresh token again.
         let _one = self.refreshing.lock().await;
         // Someone else may have refreshed while this waited.
         let current = self.store.load().ok_or(Error::NotConnected)?;
@@ -361,11 +369,18 @@ impl Vtodo {
             .map_err(|_| Error::Offline)?;
         let status = response.status();
         if status.is_success() {
-            let body: TokenResponse = response.json().await.map_err(|_| Error::Offline)?;
+            // vTodo has rotated the refresh token by now: the stored one is
+            // dead. If the new pair can't be read or kept, forget the
+            // connection rather than ever send the old one again.
+            let Ok(body) = response.json::<TokenResponse>().await else {
+                self.store.clear();
+                return Err(Error::NotConnected);
+            };
             let tokens = current.refreshed(body, now());
-            self.store
-                .save(&tokens)
-                .map_err(|_| Error::Other("Couldn't save the vTodo connection".into()))?;
+            if self.store.save(&tokens).is_err() {
+                self.store.clear();
+                return Err(Error::Other("Couldn't save the vTodo connection. Connect it again from You.".into()));
+            }
             return Ok(tokens);
         }
         if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
@@ -717,7 +732,7 @@ mod tests {
             2000,
         );
         assert_eq!(new.access_token, "a2");
-        assert_eq!(new.refresh_token.as_deref(), Some("r1"), "not rotated: keep the old one");
+        assert_eq!(new.refresh_token.as_deref(), Some("r1"), "a response without one keeps the old one");
         assert_eq!(new.expires_at, 5600);
         assert_eq!((new.user_id, new.username.as_str()), (7, "avery"));
     }
@@ -804,7 +819,7 @@ mod tests {
     async fn a_401_refreshes_and_retries_once() {
         let (base, seen) = serve(vec![
             (401, r#"{"detail":"expired"}"#),
-            (200, r#"{"access_token":"a2","expires_in":3600,"token_type":"Bearer"}"#),
+            (200, r#"{"access_token":"a2","expires_in":3600,"token_type":"Bearer","refresh_token":"r2"}"#),
             (201, r#"{"id":42,"title":"Grab dog food"}"#),
         ]);
         let dir = temp_dir("retry");
@@ -824,7 +839,88 @@ mod tests {
         assert!(seen[1].starts_with("POST /o/token/") && seen[1].ends_with("grant_type=refresh_token&refresh_token=r1&client_id=vchat"));
         assert!(seen[2].starts_with("POST /api/v1/tasks/") && seen[2].contains("authorization: Bearer a2"));
         let saved = vtodo.store.load().unwrap();
-        assert_eq!((saved.access_token.as_str(), saved.refresh_token.as_deref()), ("a2", Some("r1")));
+        assert_eq!((saved.access_token.as_str(), saved.refresh_token.as_deref()), ("a2", Some("r2")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rotated_refresh_tokens_are_kept_and_used_next_time() {
+        let (base, seen) = serve(vec![
+            (200, r#"{"access_token":"a2","expires_in":3600,"refresh_token":"r2"}"#),
+            (200, r#"[]"#),
+            (200, r#"{"access_token":"a3","expires_in":3600,"refresh_token":"r3"}"#),
+            (200, r#"[]"#),
+        ]);
+        let dir = temp_dir("rotate");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        vtodo.store.save(&tokens("a1", now() + 10)).unwrap();
+        let _: Vec<Workspace> = vtodo.get_json("/api/v1/workspaces/", None).await.unwrap();
+        assert_eq!(vtodo.store.load().unwrap().refresh_token.as_deref(), Some("r2"));
+        // An hour later: the new refresh token, never the spent one.
+        let mut later = vtodo.store.load().unwrap();
+        later.expires_at = now() + 10;
+        vtodo.store.save(&later).unwrap();
+        let _: Vec<Workspace> = vtodo.get_json("/api/v1/workspaces/", None).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].ends_with("refresh_token=r1&client_id=vchat"));
+        assert!(seen[1].contains("authorization: Bearer a2"));
+        assert!(seen[2].ends_with("refresh_token=r2&client_id=vchat"));
+        assert!(seen[3].contains("authorization: Bearer a3"));
+        assert_eq!(vtodo.store.load().unwrap().refresh_token.as_deref(), Some("r3"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn two_requests_at_once_refresh_once() {
+        let (base, seen) = serve(vec![
+            (200, r#"{"access_token":"a2","expires_in":3600,"refresh_token":"r2"}"#),
+            (200, r#"[]"#),
+            (200, r#"[]"#),
+        ]);
+        let dir = temp_dir("together");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        vtodo.store.save(&tokens("a1", now() + 10)).unwrap();
+        let (one, two) = tokio::join!(
+            vtodo.get_json::<Vec<Workspace>>("/api/v1/workspaces/", None),
+            vtodo.get_json::<Vec<Project>>("/api/v1/projects/", Some(1)),
+        );
+        assert!(one.is_ok() && two.is_ok());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|r| r.starts_with("POST /o/token/")).count(), 1, "one refresh");
+        assert!(seen[1..].iter().all(|r| r.contains("authorization: Bearer a2")));
+        assert_eq!(vtodo.store.load().unwrap().refresh_token.as_deref(), Some("r2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_refresh_forgets_rather_than_reuse_the_spent_token() {
+        let (base, _seen) = serve(vec![(200, "<html>oops</html>")]);
+        let dir = temp_dir("garbled");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        vtodo.store.save(&tokens("a1", now() + 10)).unwrap();
+        let result: Result<Vec<Workspace>, Error> = vtodo.get_json("/api/v1/workspaces/", None).await;
+        assert!(matches!(result, Err(Error::NotConnected)));
+        assert!(vtodo.store.load().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn connecting_learns_who_from_me() {
+        let (base, seen) = serve(vec![(200, r#"{"id":7,"username":"avery","display_name":"Avery"}"#)]);
+        let dir = temp_dir("me");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        let tokens = vtodo
+            .finish(TokenResponse {
+                access_token: "a1".into(),
+                expires_in: Some(3600),
+                refresh_token: Some("r1".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!((tokens.user_id, tokens.username.as_str()), (7, "avery"));
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("GET /api/v1/me/ ") && seen[0].contains("authorization: Bearer a1"));
+        assert_eq!(vtodo.store.load().unwrap(), tokens);
         let _ = std::fs::remove_dir_all(dir);
     }
 
