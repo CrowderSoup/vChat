@@ -13,6 +13,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.entityextraction.DateTimeEntity
 import com.google.mlkit.nl.entityextraction.Entity
 import com.google.mlkit.nl.entityextraction.EntityExtraction
@@ -51,17 +52,32 @@ class MapArgs {
 @TauriPlugin
 class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
 
-    private val extractor: EntityExtractor by lazy {
-        EntityExtraction.getClient(EntityExtractorOptions.Builder(EntityExtractorOptions.ENGLISH).build())
+    // ML Kit is touched only when a message is first checked (Suggest actions
+    // on), never at launch, and every call is guarded with Throwable: a
+    // missing native library (UnsatisfiedLinkError, NoClassDefFoundError)
+    // must turn suggestions off, not crash vChat.
+    private var client: EntityExtractor? = null
+
+    private fun extractor(): EntityExtractor? {
+        if (broken) return null
+        client?.let { return it }
+        return try {
+            EntityExtraction.getClient(EntityExtractorOptions.Builder(EntityExtractorOptions.ENGLISH).build())
+                .also { client = it }
+        } catch (t: Throwable) {
+            Log.w(TAG, "entity extraction unavailable", t)
+            broken = true
+            null
+        }
     }
 
-    /** Fetch the English model once. The default conditions allow any
-     * network: it's small, and suggestions are useless until it's here. */
-    private fun prepare() {
+    /** Fetch the English model once, on Wi-Fi (or another unmetered
+     * network) only; until then there are simply no suggestions. */
+    private fun prepare(extractor: EntityExtractor) {
         if (ready || downloading) return
         downloading = true
         try {
-            extractor.downloadModelIfNeeded()
+            extractor.downloadModelIfNeeded(DownloadConditions.Builder().requireWifi().build())
                 .addOnSuccessListener {
                     ready = true
                     downloading = false
@@ -70,15 +86,10 @@ class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
                     Log.w(TAG, "entity model download failed", e)
                     downloading = false
                 }
-        } catch (e: Exception) {
-            Log.w(TAG, "entity model unavailable", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "entity model unavailable", t)
             downloading = false
         }
-    }
-
-    override fun load(webView: android.webkit.WebView) {
-        super.load(webView)
-        prepare()
     }
 
     private fun answer(invoke: Invoke, entities: JSArray, isReady: Boolean) {
@@ -89,16 +100,23 @@ class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /** Dates, addresses, phone numbers… in a message. While the model is
-     * still downloading: nothing, and ready=false so the page asks again. */
+     * still downloading: nothing, and ready=false so the page asks again.
+     * Any failure: nothing. */
     @Command
     fun extract(invoke: Invoke) {
-        val args = invoke.parseArgs(ExtractArgs::class.java)
-        if (!ready) {
-            prepare()
-            answer(invoke, JSArray(), false)
-            return
-        }
         try {
+            val args = invoke.parseArgs(ExtractArgs::class.java)
+            val extractor = extractor()
+            if (extractor == null) {
+                // Broken for good on this phone: don't ask again.
+                answer(invoke, JSArray(), true)
+                return
+            }
+            if (!ready) {
+                prepare(extractor)
+                answer(invoke, JSArray(), false)
+                return
+            }
             val reference = if (args.referenceTimeMs > 0) args.referenceTimeMs else System.currentTimeMillis()
             val params = EntityExtractionParams.Builder(args.text)
                 .setReferenceTime(reference)
@@ -107,22 +125,28 @@ class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
             extractor.annotate(params)
                 .addOnSuccessListener { annotations ->
                     val out = JSArray()
-                    for (found in annotations) {
-                        for (entity in found.entities) {
-                            val item = JSObject()
-                            item.put("type", typeName(entity.type))
-                            item.put("start", found.start)
-                            item.put("end", found.end)
-                            item.put("text", found.annotatedText)
-                            if (entity.type == Entity.TYPE_DATE_TIME) {
-                                val dateTime = entity.asDateTimeEntity()
-                                if (dateTime != null) {
-                                    item.put("datetime_ms", dateTime.timestampMillis)
-                                    item.put("granularity", granularityName(dateTime.dateTimeGranularity))
+                    try {
+                        for (found in annotations) {
+                            for (entity in found.entities) {
+                                val item = JSObject()
+                                item.put("type", typeName(entity.type))
+                                item.put("start", found.start)
+                                item.put("end", found.end)
+                                item.put("text", found.annotatedText)
+                                if (entity.type == Entity.TYPE_DATE_TIME) {
+                                    val dateTime = entity.asDateTimeEntity()
+                                    if (dateTime != null) {
+                                        item.put("datetime_ms", dateTime.timestampMillis)
+                                        item.put("granularity", granularityName(dateTime.dateTimeGranularity))
+                                    }
                                 }
+                                out.put(item)
                             }
-                            out.put(item)
                         }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "entity extraction failed", t)
+                        answer(invoke, JSArray(), false)
+                        return@addOnSuccessListener
                     }
                     answer(invoke, out, true)
                 }
@@ -130,8 +154,8 @@ class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
                     Log.w(TAG, "entity extraction failed", e)
                     answer(invoke, JSArray(), false)
                 }
-        } catch (e: Exception) {
-            Log.w(TAG, "entity extraction failed", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "entity extraction failed", t)
             answer(invoke, JSArray(), false)
         }
     }
@@ -207,5 +231,6 @@ class ActionsPlugin(private val activity: Activity) : Plugin(activity) {
         private const val TAG = "vChat"
         @Volatile private var ready = false
         @Volatile private var downloading = false
+        @Volatile private var broken = false
     }
 }
