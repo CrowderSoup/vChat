@@ -1,0 +1,11 @@
+# Code wry puts into the RustWebView class it generates for Android (its
+# build script reads WRY_<FILE>_CLASS_EXTENSION). Here: the WebView's input
+# connection says it takes images, so Gboard's GIF button works in vChat
+# (RichContent.kt in the push plugin). Cargo hands [env] to build scripts;
+# the Android build runs cargo from app/src-tauri, so this applies there.
+# The android workflow checks the generated file has it.
+[env]
+WRY_RUSTWEBVIEW_CLASS_EXTENSION = """
+    override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? =
+        com.crowdersoup.vchat.push.RichContent.connect(this, outAttrs, super.onCreateInputConnection(outAttrs))
+"""

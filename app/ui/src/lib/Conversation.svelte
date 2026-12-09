@@ -97,6 +97,18 @@
     const input = event.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     input.value = '';
+    await addFiles(files);
+  }
+  /** A picture pasted into the composer (a keyboard's GIF that came as a
+   * paste, or a copied image): into the tray, as it is. Text pastes as
+   * usual. */
+  function paste(event: ClipboardEvent) {
+    const files = Array.from(event.clipboardData?.files ?? []).filter((f) => f.type.startsWith('image/'));
+    if (!files.length || busy) return;
+    event.preventDefault();
+    addFiles(files);
+  }
+  async function addFiles(files: File[]) {
     if (!files.length) return;
     error = '';
     const chatId = chat.id;
@@ -106,6 +118,7 @@
       try {
         const item = { ...(await thumbnail(file)), chat: chatId };
         if (alive) tray = [...tray, item];
+        if (alive && item.big) trayNote = bigGifNote;
       } catch (e) {
         if (alive) error = (e as { message?: string })?.message ?? "Couldn't open that photo.";
       } finally {
@@ -113,6 +126,7 @@
       }
     }
   }
+  const bigGifNote = "That GIF is over 8 MB, so it'll go as a still photo. Remove it to not send it.";
   /** Uploaded but not going to be sent: Rust drops them. */
   function discard(items: TrayItem[]) {
     const staged = items.flatMap((t) => (t.staged ? [t.staged] : []));
@@ -413,7 +427,7 @@
     for (const item of items.filter((t) => !t.staged)) {
       item.failed = false;
       try {
-        item.staged = await call('upload_photo', { chat: chatId, ...(await preparePhoto(item.file)) });
+        item.staged = await call('upload_photo', { chat: chatId, ...(await preparePhoto(item.file, item.gif)) });
         progress[chatId] = { done: ++done, total: items.length };
       } catch {
         item.failed = true;
@@ -473,6 +487,7 @@
       try {
         const item = { ...(await sharedPhoto(path)), chat: chatId };
         if (alive) tray = [...tray, item];
+        if (alive && item.big) trayNote = bigGifNote;
       } catch (e) {
         if (alive) error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
       } finally {
@@ -686,7 +701,8 @@
     <div class="tray" aria-label="Photos to send">
       {#each shown as p, i (p.id)}
         <span class="th" class:failed={p.failed}>
-          <img src={p.url} alt={p.failed ? `Photo ${i + 1}, didn't upload` : `Photo ${i + 1}`} />
+          <img src={p.url} alt={p.failed ? `Photo ${i + 1}, didn't upload` : `${p.gif ? 'GIF' : 'Photo'} ${i + 1}`} />
+          {#if p.gif}<span class="gif" aria-hidden="true">GIF</span>{/if}
           {#if p.failed}<span class="bad" aria-hidden="true"><Icon name="alert" /></span>{/if}
           <button type="button" class="x" onclick={() => unpick(p)} disabled={busy} aria-label="Remove photo {i + 1}">
             <Icon name="close" size={12} />
@@ -737,6 +753,7 @@
       placeholder={shown.length ? 'Add a caption' : `Message ${channel ? `#${chat.title}` : chatName(chat)}`}
       aria-label="Message"
       oninput={typed}
+      onpaste={paste}
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey && window.matchMedia('(pointer: fine)').matches) {
           e.preventDefault();
@@ -1080,6 +1097,17 @@
     height: 100%;
     object-fit: cover;
     display: block;
+  }
+  .th .gif {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: rgb(17 22 29 / 0.6);
+    color: #fff;
+    font: 800 0.625rem/1.4 var(--font-ui);
+    pointer-events: none;
   }
   .th.failed {
     outline: 2px solid var(--danger);

@@ -10,6 +10,9 @@
 //!   shortcut each), the channel, and the lock-screen version with no content
 //!   (previews off by default, plan decision 11).
 //! - `Sharing`: text and photos shared into vChat from other apps.
+//! - `RichContent`: GIFs and pictures a keyboard inserts (Gboard's GIF
+//!   button), through the WebView's input connection (see
+//!   app/src-tauri/.cargo/config.toml).
 //!
 //! On other platforms the plugin does nothing.
 
@@ -47,6 +50,13 @@ pub struct Shared {
     /// Photos left out for being too big.
     #[serde(default)]
     pub skipped: u32,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+struct ReceivedResponse {
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[cfg(target_os = "android")]
@@ -116,6 +126,14 @@ impl<R: Runtime> Push<R> {
             .filter(|s| !s.text.is_empty() || !s.files.is_empty() || s.skipped > 0)
     }
 
+    /// Pictures a keyboard inserted (copied into the cache), once.
+    pub fn take_received(&self) -> Vec<String> {
+        self.handle
+            .run_mobile_plugin::<ReceivedResponse>("takeReceived", ())
+            .map(|r| r.files)
+            .unwrap_or_default()
+    }
+
     /// The chat was opened (and so read): drop its notification, and keep
     /// its shortcut (Conversations, the share sheet) fresh.
     pub fn opened_chat(&self, chat: &str, name: &str, channel: bool) {
@@ -171,6 +189,9 @@ impl<R: Runtime> Push<R> {
     }
     pub fn take_share(&self) -> Option<Shared> {
         None
+    }
+    pub fn take_received(&self) -> Vec<String> {
+        Vec::new()
     }
     pub fn opened_chat(&self, _chat: &str, _name: &str, _channel: bool) {}
     pub fn forget_chats(&self) {}

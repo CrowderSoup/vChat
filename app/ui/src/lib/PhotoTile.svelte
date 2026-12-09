@@ -1,7 +1,7 @@
 <script lang="ts">
   // One of a message's photos: the tiny blurred preview at once, then the
   // real picture (downloaded and decrypted by Rust) when it's ready.
-  import { call, type PhotoRef } from './backend.ts';
+  import { call, isGif, type PhotoRef } from './backend.ts';
 
   let { message, index, photo, alt }: { message: string; index: number; photo: PhotoRef; alt: string } = $props();
   let src = $state('');
@@ -28,6 +28,7 @@
 {:else if failed}
   <span class="gone">Photo unavailable</span>
 {/if}
+{#if isGif(photo)}<span class="gif" aria-hidden="true">GIF</span>{/if}
 
 <style>
   img {
@@ -40,6 +41,19 @@
   .preview {
     filter: blur(12px);
     transform: scale(1.15);
+  }
+  /* Which pictures play. */
+  .gif {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgb(17 22 29 / 0.6);
+    color: #fff;
+    font: 800 0.6875rem/1.3 var(--font-ui);
+    letter-spacing: 0.04em;
+    pointer-events: none;
   }
   .gone {
     position: absolute;

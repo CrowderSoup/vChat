@@ -70,6 +70,7 @@ object Sharing {
     fun clear(context: Context) {
         found.set(null)
         File(context.cacheDir, "shared").listFiles()?.forEach { it.delete() }
+        RichContent.clear(context)
     }
 
     private fun streams(intent: Intent): List<Uri> {
@@ -98,34 +99,9 @@ object Sharing {
         var room = MAX_TOTAL
         for ((i, uri) in uris.withIndex()) {
             try {
-                if (uri.scheme != "content") continue
-                val authority = uri.authority ?: continue
-                val owner = context.packageManager.resolveContentProvider(authority, 0)?.packageName
-                if (owner == context.packageName) continue
-                val type = context.contentResolver.getType(uri) ?: shareType
-                if (!type.startsWith("image/")) continue
                 val file = File(dir, "photo-$i-${System.currentTimeMillis()}")
-                val input = context.contentResolver.openInputStream(uri) ?: continue
-                var total = 0L
-                var tooBig = false
-                input.use { from ->
-                    FileOutputStream(file).use { to ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = from.read(buffer)
-                            if (n < 0) break
-                            total += n
-                            if (total > MAX_BYTES || total > room) {
-                                tooBig = true
-                                break
-                            }
-                            to.write(buffer, 0, n)
-                        }
-                    }
-                }
-                if (tooBig || total == 0L) {
-                    file.delete()
-                } else {
+                val total = copyImage(context, uri, shareType, file, minOf(MAX_BYTES, room))
+                if (total > 0) {
                     room -= total
                     paths.add(file.absolutePath)
                 }
@@ -134,5 +110,47 @@ object Sharing {
             }
         }
         return paths
+    }
+
+    /** Copy one image another app (or a keyboard) handed vChat into [file],
+     *  as it is (a GIF stays a GIF). Only other apps' content: URIs, never
+     *  file: or vChat's own, so nothing can pull out vChat's private files.
+     *  Returns the bytes copied, or 0 (and no file) if it isn't an image,
+     *  is over [limit] bytes, or can't be read. */
+    fun copyImage(context: Context, uri: Uri, typeHint: String, file: File, limit: Long): Long {
+        if (uri.scheme != "content") return 0
+        val authority = uri.authority ?: return 0
+        val owner = context.packageManager.resolveContentProvider(authority, 0)?.packageName
+        if (owner == context.packageName) return 0
+        val type = context.contentResolver.getType(uri) ?: typeHint
+        if (!type.startsWith("image/")) return 0
+        val input = context.contentResolver.openInputStream(uri) ?: return 0
+        var total = 0L
+        var tooBig = false
+        try {
+            input.use { from ->
+                FileOutputStream(file).use { to ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = from.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > limit) {
+                            tooBig = true
+                            break
+                        }
+                        to.write(buffer, 0, n)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+        if (tooBig || total == 0L) {
+            file.delete()
+            return 0
+        }
+        return total
     }
 }
