@@ -16,7 +16,12 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from django.dispatch import Signal
 from django.utils import timezone
+
+# A device was signed out (kwargs: device). apps.mls stops waiting on it
+# for delivered marks; devices doesn't need to know about MLS.
+device_revoked = Signal()
 
 TOKEN_PREFIX = "vct_"
 # No vowels (no words), no 0/O/1/I: easy to read off a phone and type.
@@ -82,6 +87,7 @@ class Device(models.Model):
             self.revoked_at = timezone.now()
             self.fcm_token = ""
             self.save(update_fields=["revoked_at", "fcm_token"])
+            device_revoked.send(sender=Device, device=self)
 
 
 class DeviceLogin(models.Model):

@@ -21,7 +21,7 @@ describe('deviceName', () => {
   });
 });
 
-import { bodyParts, chatName, firstEmoji, firstUrl, mentionParts, when, type Chat } from './backend';
+import { bodyParts, chatName, firstEmoji, firstUrl, mentionParts, typingName, when, type Chat } from './backend';
 
 const dm: Chat = { id: 'x', kind: 'dm', peer_handle: 'AveryQuinn', title: 'Avery', space: null, notify: 'all', save_photos: false };
 
@@ -98,6 +98,7 @@ const message = (over: Partial<Message>): Message => ({
   sent_at: 0,
   outgoing: false,
   state: 'sent',
+  delivered: false,
   mentions: [],
   photo: null,
   reactions: [],
@@ -124,5 +125,13 @@ describe('replies and photos', () => {
     expect(personName('aaron', 'Aaron', dm)).toBe('You');
     expect(personName('averyquinn', 'aaron', dm)).toBe('Avery');
     expect(personName('kid', 'aaron', dm)).toBe('kid');
+  });
+});
+
+describe('typingName', () => {
+  it("uses the DM's display name for the other person, else the handle", () => {
+    expect(typingName(dm, 'averyquinn')).toBe('Avery');
+    expect(typingName({ ...dm, title: null }, 'AveryQuinn')).toBe('AveryQuinn');
+    expect(typingName({ ...dm, kind: 'channel', title: 'general', peer_handle: null }, 'AveryQuinn')).toBe('AveryQuinn');
   });
 });

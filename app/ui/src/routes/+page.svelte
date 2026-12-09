@@ -13,6 +13,11 @@
     call,
     deviceName,
     onChanged,
+    onTyping,
+    setShowTyping,
+    showTyping,
+    typingName,
+    type Typing,
     type Chat,
     type Draft,
     type ChatSummary,
@@ -51,6 +56,52 @@
   type Sharing = { text: string; photos: string[]; note: string };
   let sharing = $state<Sharing | null>(null);
   let draft = $state<Draft | null>(null);
+
+  let shareTyping = $state(showTyping());
+  function pickShareTyping(on: boolean) {
+    shareTyping = on;
+    setShowTyping(on);
+  }
+
+  // Who's typing where (chat id → handle), from the server's live signal.
+  // Gone 6 s after the last one, or when a message from them arrives.
+  let typing = $state<Record<string, string>>({});
+  // The newest message in each chat when they started: a newer one from them ends it.
+  const typingSince: Record<string, string | null> = {};
+  const typingTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+  function stopTyping(chat: string) {
+    clearTimeout(typingTimers[chat]);
+    delete typingTimers[chat];
+    delete typingSince[chat];
+    if (chat in typing) {
+      const { [chat]: _, ...rest } = typing;
+      typing = rest;
+    }
+  }
+  function clearAllTyping() {
+    Object.values(typingTimers).forEach(clearTimeout);
+    for (const chat of Object.keys(typingTimers)) delete typingTimers[chat];
+    for (const chat of Object.keys(typingSince)) delete typingSince[chat];
+    typing = {};
+  }
+  function heardTyping(t: Typing) {
+    if (status?.state !== 'signed_in' || t.handle.toLowerCase() === status.user.handle.toLowerCase()) return;
+    // Someone new typing here: their message is the one to wait for, from now.
+    if (typing[t.chat]?.toLowerCase() !== t.handle.toLowerCase()) {
+      typingSince[t.chat] = summaries.find((s) => s.chat.id === t.chat)?.last?.id ?? null;
+    }
+    typing = { ...typing, [t.chat]: t.handle };
+    clearTimeout(typingTimers[t.chat]);
+    typingTimers[t.chat] = setTimeout(() => stopTyping(t.chat), 6000);
+  }
+  function messageEndsTyping() {
+    for (const [chat, handle] of Object.entries(typing)) {
+      const last = summaries.find((s) => s.chat.id === chat)?.last;
+      if (last && !last.outgoing && last.id !== typingSince[chat] && last.sender_handle.toLowerCase() === handle.toLowerCase()) {
+        stopTyping(chat);
+      }
+    }
+  }
   function pickSize(value: number) {
     size = value;
     setTextSize(value);
@@ -66,6 +117,7 @@
     if (status?.state !== 'signed_in') return;
     try {
       [summaries, spaces] = await Promise.all([call('chats'), call('spaces')]);
+      messageEndsTyping();
       call('link_status').then((l) => (link = l)).catch(() => {});
       if (openChat) {
         const fresh = summaries.find((s) => s.chat.id === openChat!.id);
@@ -176,12 +228,18 @@
   });
 
   onMount(() => {
-    let stop: (() => void) | undefined;
+    // Listeners are set up after awaits: if the page went away meanwhile,
+    // drop them as soon as they exist instead of leaking them.
+    let cancelled = false;
+    const unlisten: (() => void)[] = [];
+    const keep = (off: () => void) => (cancelled ? off() : unlisten.push(off));
     (async () => {
       platform = await call('platform');
       status = await call('status');
       if (status.state === 'signed_in') status = await call('refresh');
-      stop = await onChanged(reload);
+      keep(await onChanged(reload));
+      keep(await onTyping(heardTyping));
+      if (cancelled) return;
       await reload();
       await refreshPush();
       setLive(document.visibilityState === 'visible');
@@ -200,8 +258,10 @@
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      cancelled = true;
       document.removeEventListener('visibilitychange', onVisible);
-      stop?.();
+      unlisten.forEach((off) => off());
+      clearAllTyping();
     };
   });
 
@@ -242,6 +302,7 @@
     busy = false;
     confirmSignOut = false;
     openChat = null;
+    clearAllTyping();
     summaries = [];
     spaces = [];
     messages = [];
@@ -348,6 +409,7 @@
     {messages}
     me={status?.state === 'signed_in' ? status.user.handle : ''}
     spaceTitle={spaceTitle(chat)}
+    typingName={typing[chat.id] ? typingName(chat, typing[chat.id]) : null}
     onback={() => (wide ? (openChat = null) : history.back())}
     onsent={sent}
     oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
@@ -387,7 +449,7 @@
       <div class="body">
         {@render linking()}
         {#if syncError}<p class="note copper" role="status">{syncError}</p>{/if}
-        <ChatList {summaries} {spaces} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+        <ChatList {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
       </div>
     </aside>
     <section class="pane">
@@ -449,7 +511,7 @@
             <button class="btn small" onclick={enablePush}>Allow</button>
           </div>
         {/if}
-        <ChatList {summaries} {spaces} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+        <ChatList {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
       {:else}
         <div class="card">
           <div class="row">
@@ -479,6 +541,16 @@
               <span class="meta wrap">On top of your phone's text size{phoneScale() !== 1 ? ` (${Math.round(phoneScale() * 100)}%)` : ''}.</span>
             </div>
           </div>
+        </div>
+        <div class="section">Chats</div>
+        <div class="card">
+          <label class="row">
+            <span class="text">
+              <span class="title">Show when I'm typing</span>
+              <span class="meta wrap">Others see “{status.user.display_name} is typing…”. Never what you type.</span>
+            </span>
+            <input type="checkbox" class="toggle" checked={shareTyping} onchange={(e) => pickShareTyping(e.currentTarget.checked)} />
+          </label>
         </div>
         <div class="section">This phone</div>
         <div class="card">
@@ -762,6 +834,35 @@
   }
   .meta.wrap {
     white-space: normal;
+  }
+  .toggle {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 44px;
+    height: 26px;
+    margin: 0;
+    border-radius: 999px;
+    background: var(--box-line);
+    position: relative;
+    flex: none;
+    cursor: pointer;
+  }
+  .toggle::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #fff;
+    transition: left 0.15s;
+  }
+  .toggle:checked {
+    background: var(--teal);
+  }
+  .toggle:checked::after {
+    left: 21px;
   }
   .allow div {
     flex: 1 1 12rem;

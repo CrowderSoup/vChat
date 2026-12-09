@@ -34,6 +34,8 @@
 //!     reject <device>            sign it out
 //!     update <chat>              commit fresh keys for this device
 //!     epoch <chat>               this device's MLS epoch for the chat
+//!     delivered                  ask which sent messages arrived; prints events
+//!     typing <chat>              tell the others' open apps you're typing
 //!
 //! `<chat>` is a chat id, or `@handle` for the DM with that person.
 //! A token comes from the server: `manage.py create_device <handle>`.
@@ -226,6 +228,15 @@ fn main() -> ExitCode {
                 let chat = chat_id(&mut client, chat)?;
                 client.update_keys(&chat)?;
                 print(serde_json::json!({ "epoch": client.epoch(&chat)? }))
+            }
+            ("delivered", []) => {
+                for event in client.refresh_delivered()? {
+                    print(event);
+                }
+            }
+            ("typing", [chat]) => {
+                let chat = chat_id(&mut client, chat)?;
+                client.typing(&chat)?
             }
             ("epoch", [chat]) => {
                 let chat = chat_id(&mut client, chat)?;

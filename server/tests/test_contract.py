@@ -444,3 +444,39 @@ def test_a_reply_quotes_the_message(pair):
     # A message this device doesn't have isn't quoted.
     [plain] = z.run("reply", chat["id"], "no-such-message", "hm")
     assert plain["reply_to"] is None and plain["reply_preview"] is None and plain["reply_found"] is False
+
+
+def test_delivered_marks(pair, live_server, tmp_path, django_user_model):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    [sent] = a.run("send", chat["id"], "on my way")
+    assert sent["state"] == "sent" and sent["delivered"] is False
+    assert a.run("delivered") == []  # not on her phone yet
+    z.sync()
+    # The server only knew the message's id, never what it said.
+    from apps.mls.models import Delivery
+
+    assert list(Delivery.objects.values_list("message_id", flat=True)) == [sent["id"]]
+    assert a.run("delivered") == [{"event": "delivered", "chat": chat["id"], "message": sent["id"]}]
+    [[mine]] = a.run("messages", chat["id"])
+    assert mine["delivered"] is True
+    assert a.run("delivered") == []  # once
+    # Her messages to him aren't his to mark; reactions don't get one.
+    z.run("send", chat["id"], "drive safe")
+    z.run("react", sent["id"], "❤️")
+    events = a.sync()
+    assert not [e for e in events if e["event"] == "delivered"]
+    assert Delivery.objects.count() == 2  # his message and hers, not the reaction
+    # A sync picks up ✓✓ too (an app that was closed when it happened).
+    [again] = a.run("send", chat["id"], "see you soon")
+    z.sync()
+    assert {"event": "delivered", "chat": chat["id"], "message": again["id"]} in a.sync()
+
+
+def test_typing_is_accepted_and_never_stored(pair):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    z.sync()
+    before = Envelope.objects.count()
+    z.run("typing", chat["id"])
+    assert Envelope.objects.count() == before
