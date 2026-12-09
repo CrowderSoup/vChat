@@ -29,6 +29,29 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onWake<'local>
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// A photo to save after a wake (one of onWake's "saves"): its file's
+/// path, or "" if it can't be had.
+#[no_mangle]
+pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_photoFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+    message: JString<'local>,
+    index: jni::sys::jint,
+) -> jstring {
+    let dir = PathBuf::from(string(&mut env, &data_dir));
+    let message = string(&mut env, &message);
+    let path = catch_unwind(AssertUnwindSafe(|| {
+        crate::background::photo_file(&dir, &message, index.max(0) as usize)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    env.new_string(path)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onNewToken<'local>(
     mut env: JNIEnv<'local>,

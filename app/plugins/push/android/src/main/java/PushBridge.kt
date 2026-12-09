@@ -10,11 +10,16 @@ object PushBridge {
         System.loadLibrary("vchat_app_lib")
     }
 
-    /** Sync; JSON {"notices": [Notice], "saves": [path]} (background.rs).
+    /** Sync; JSON {"notices": [Notice], "saves": [{"message","index"}]} (background.rs).
      *  `since`: JSON chat id → message id, where each notification still
      *  showing starts (Notifications.sinceJson). */
     @JvmStatic
     external fun onWake(dataDir: String, since: String): String
+
+    /** A photo to save from onWake's "saves" ({message, index}): the
+     *  decrypted file's path, downloaded if need be; "" if it can't be had. */
+    @JvmStatic
+    external fun photoFile(dataDir: String, message: String, index: Int): String
 
     /** Give Rust the Keystore signing key (DeviceKeys). Idempotent. */
     @JvmStatic

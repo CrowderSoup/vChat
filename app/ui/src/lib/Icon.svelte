@@ -43,6 +43,8 @@
     <path d="M4 20h4L19 9l-4-4L4 16z" /><path d="M13.5 6.5l4 4" />
   {:else if name === 'chevron'}
     <path d="M9 6l6 6-6 6" />
+  {:else if name === 'reply'}
+    <path d="M10 7L4 12l6 5" /><path d="M4 12h10a6 6 0 0 1 6 6v1" />
   {:else if name === 'alert'}
     <path d="M12 4l9 16H3z" /><path d="M12 10v4M12 17v.01" />
   {/if}

@@ -49,7 +49,11 @@ const STACK: usize = 5;
 /// A message as one line of notification text.
 fn line_text(message: &vchat_core::Message) -> String {
     if message.kind == "photo" {
-        if message.body.is_empty() { "📷 Photo".to_string() } else { format!("📷 {}", message.body) }
+        let what = match message.photos.len() {
+            0 | 1 => "Photo".to_string(),
+            n => format!("{n} photos"),
+        };
+        if message.body.is_empty() { format!("📷 {what}") } else { format!("📷 {}", message.body) }
     } else {
         message.body.clone()
     }
@@ -234,12 +238,19 @@ fn per_chat(
 #[derive(Serialize, Default)]
 struct Wake {
     notices: Vec<Notice>,
-    /// Decrypted photos to save to the gallery (chats with "save photos" on).
-    saves: Vec<String>,
+    /// Photos to save to the gallery (chats with "save photos" on), for
+    /// Kotlin to fetch with photo_file once the notifications are up.
+    saves: Vec<Save>,
+}
+
+#[derive(Serialize)]
+struct Save {
+    message: String,
+    index: usize,
 }
 
 /// Sync, and say what to notify about and which photos to save:
-/// JSON `{"notices": [Notice], "saves": [path]}`. `since` (JSON, chat id →
+/// JSON `{"notices": [Notice], "saves": [{"message", "index"}]}`. `since` (JSON, chat id →
 /// message id) is where each notification still showing starts.
 pub fn on_wake(data_dir: &Path, since: &str) -> String {
     let mut wake = Wake::default();
@@ -253,9 +264,13 @@ pub fn on_wake(data_dir: &Path, since: &str) -> String {
         for event in &events {
             let Event::Message { message } = event else { continue };
             let Ok(chat) = client.chat_info(&message.chat) else { continue };
-            if message.photo.is_some() && chat.save_photos && !message.outgoing {
-                if let Ok(path) = client.photo_file(&message.id) {
-                    found.saves.push(path.to_string_lossy().into_owned());
+            // Not downloaded here: that would hold up the notifications.
+            if chat.save_photos && !message.outgoing {
+                for index in 0..message.photos.len() {
+                    found.saves.push(Save {
+                        message: message.id.clone(),
+                        index,
+                    });
                 }
             }
         }
@@ -280,6 +295,20 @@ pub fn on_wake(data_dir: &Path, since: &str) -> String {
         }
     }
     serde_json::to_string(&wake).unwrap_or_else(|_| "{}".into())
+}
+
+/// A photo to save to the gallery after a wake: its decrypted file's path,
+/// downloaded if need be without holding the core (so the app, if it
+/// opens meanwhile, isn't stuck behind it). None if it can't be had.
+pub fn photo_file(data_dir: &Path, message: &str, index: usize) -> Option<String> {
+    let fetch = crate::core::with(data_dir, |client| client.photo_fetch(message, index)).ok()?;
+    match fetch.run() {
+        Ok(path) => Some(path.to_string_lossy().into_owned()),
+        Err(e) => {
+            log::warn!("couldn't fetch a photo to save: {e}");
+            None
+        }
+    }
 }
 
 /// Register a new FCM token with the server, if signed in.
@@ -313,6 +342,10 @@ mod tests {
             state: "sent".into(),
             mentions: vec![],
             photo: None,
+            photos: vec![],
+            reply_to: None,
+            reply_preview: None,
+            reply_found: false,
             link: None,
             reactions: vec![],
         }

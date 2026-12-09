@@ -86,3 +86,43 @@ describe('links', () => {
     ]);
   });
 });
+
+import { personName, photosOf, quoteOf, type Message } from './backend';
+
+const message = (over: Partial<Message>): Message => ({
+  id: 'm',
+  chat: 'x',
+  sender_handle: 'AveryQuinn',
+  body: '',
+  kind: 'text',
+  sent_at: 0,
+  outgoing: false,
+  state: 'sent',
+  mentions: [],
+  photo: null,
+  reactions: [],
+  ...over,
+});
+const ref = { blob: 'b', width: 1, height: 1, preview: '', size: 1 };
+
+describe('replies and photos', () => {
+  it('quotes the start of the text, or "Photo"', () => {
+    const long = quoteOf(message({ body: 'word '.repeat(40) }));
+    expect([...long.text].length).toBe(80);
+    expect(long.text.endsWith('…')).toBe(true);
+    expect(quoteOf(message({ body: 'two\nlines' })).text).toBe('two lines');
+    expect(quoteOf(message({ kind: 'photo', photo: ref })).text).toBe('Photo');
+  });
+
+  it('lists a message’s photos, old single-photo ones too', () => {
+    expect(photosOf(message({ photo: ref }))).toEqual([ref]);
+    expect(photosOf(message({ photo: ref, photos: [ref, ref] }))).toHaveLength(2);
+    expect(photosOf(message({}))).toEqual([]);
+  });
+
+  it('names people', () => {
+    expect(personName('aaron', 'Aaron', dm)).toBe('You');
+    expect(personName('averyquinn', 'aaron', dm)).toBe('Avery');
+    expect(personName('kid', 'aaron', dm)).toBe('kid');
+  });
+});

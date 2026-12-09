@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
 #[derive(Default)]
@@ -61,6 +61,19 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// Bring the database to `version` with `sql`, unless it's there already:
+/// both in one IMMEDIATE transaction (another connection waits, then skips it).
+fn migrate(db: &mut Connection, version: i64, sql: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current < version {
+        tx.execute_batch(sql)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -70,12 +83,14 @@ impl Store {
         storage
             .run_migrations()
             .map_err(|e| Error::Storage(e.to_string()))?;
-        let db = open(path)?;
-        // vChat's own tables, versioned with user_version.
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < 1 {
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS vchat_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+        let mut db = open(path)?;
+        // vChat's own tables, versioned with user_version. Each step runs in
+        // its own transaction along with its version bump, so a crash part
+        // way leaves the database as it was and the step runs again.
+        migrate(
+            &mut db,
+            1,
+            "CREATE TABLE IF NOT EXISTS vchat_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
                  CREATE TABLE IF NOT EXISTS vchat_chats (
                      group_id BLOB PRIMARY KEY,
                      kind TEXT NOT NULL,
@@ -100,37 +115,34 @@ impl Store {
                      payload BLOB
                  );
                  CREATE INDEX IF NOT EXISTS vchat_messages_by_chat ON vchat_messages(group_id, received_at);
-                 CREATE INDEX IF NOT EXISTS vchat_messages_outbox ON vchat_messages(state) WHERE state = 'pending';
-                 PRAGMA user_version = 1;",
-            )?;
-        }
-        if version < 2 {
-            // M4: spaces and channels, notification settings, mentions, photos.
-            db.execute_batch(
-                "ALTER TABLE vchat_chats ADD COLUMN space BLOB;
+                 CREATE INDEX IF NOT EXISTS vchat_messages_outbox ON vchat_messages(state) WHERE state = 'pending';",
+        )?;
+        // M4: spaces and channels, notification settings, mentions, photos.
+        migrate(
+            &mut db,
+            2,
+            "ALTER TABLE vchat_chats ADD COLUMN space BLOB;
                  ALTER TABLE vchat_chats ADD COLUMN notify TEXT NOT NULL DEFAULT 'all';
                  ALTER TABLE vchat_chats ADD COLUMN save_photos INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE vchat_messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]';
-                 ALTER TABLE vchat_messages ADD COLUMN photo TEXT;
-                 PRAGMA user_version = 2;",
-            )?;
-        }
-        if version < 3 {
-            // Reactions: one row per person per emoji per message.
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS vchat_reactions (
+                 ALTER TABLE vchat_messages ADD COLUMN photo TEXT;",
+        )?;
+        // Reactions: one row per person per emoji per message.
+        migrate(
+            &mut db,
+            3,
+            "CREATE TABLE IF NOT EXISTS vchat_reactions (
                      message_id TEXT NOT NULL,
                      handle TEXT NOT NULL,
                      emoji TEXT NOT NULL,
                      PRIMARY KEY (message_id, handle, emoji)
-                 );
-                 PRAGMA user_version = 3;",
-            )?;
-        }
-        if version < 4 {
-            // Your other devices, and whether you've let them in (M5).
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS vchat_own_devices (
+                 );",
+        )?;
+        // Your other devices, and whether you've let them in (M5).
+        migrate(
+            &mut db,
+            4,
+            "CREATE TABLE IF NOT EXISTS vchat_own_devices (
                      device_id TEXT PRIMARY KEY,
                      signature_key BLOB NOT NULL,
                      name TEXT,
@@ -138,29 +150,33 @@ impl Store {
                      -- approved: added to your chats; pending: waiting for you; known: was here first
                      state TEXT NOT NULL,
                      first_seen INTEGER NOT NULL
-                 );
-                 PRAGMA user_version = 4;",
-            )?;
-        }
-        if version < 5 {
-            // People invited before they installed vChat: added once they have.
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS vchat_pending_invites (
+                 );",
+        )?;
+        // People invited before they installed vChat: added once they have.
+        migrate(
+            &mut db,
+            5,
+            "CREATE TABLE IF NOT EXISTS vchat_pending_invites (
                      group_id BLOB NOT NULL,
                      handle TEXT NOT NULL,
                      created_at INTEGER NOT NULL,
                      PRIMARY KEY (group_id, handle)
-                 );
-                 PRAGMA user_version = 5;",
-            )?;
-        }
-        if version < 6 {
-            // Link cards (JSON).
-            db.execute_batch(
-                "ALTER TABLE vchat_messages ADD COLUMN link TEXT;
-                 PRAGMA user_version = 6;",
-            )?;
-        }
+                 );",
+        )?;
+        // Link cards (JSON).
+        migrate(
+            &mut db,
+            6,
+            "ALTER TABLE vchat_messages ADD COLUMN link TEXT;",
+        )?;
+        // Several photos in one message (JSON list), and quote replies.
+        migrate(
+            &mut db,
+            7,
+            "ALTER TABLE vchat_messages ADD COLUMN photos TEXT;
+                 ALTER TABLE vchat_messages ADD COLUMN reply_to TEXT;
+                 ALTER TABLE vchat_messages ADD COLUMN reply_preview TEXT;",
+        )?;
         Ok(Self {
             db,
             provider: Provider {
@@ -188,5 +204,31 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(db: &Connection) -> i64 {
+        db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn migrations_run_once_and_a_failed_step_leaves_no_trace() {
+        let dir = std::env::temp_dir().join(format!("vchat-store-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("vchat.db");
+        assert_eq!(version(&Store::open(&path).unwrap().db), 7);
+        // Again: nothing to do (no "duplicate column").
+        assert_eq!(version(&Store::open(&path).unwrap().db), 7);
+        // A step failing part way: neither its first statement nor its version stick.
+        let mut db = open(&path).unwrap();
+        assert!(migrate(&mut db, 8, "CREATE TABLE half_done (x); SELECT * FROM no_such_table;").is_err());
+        let half: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'half_done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((half, version(&db)), (0, 7));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -39,6 +39,9 @@ struct AppState {
     /// Photos shared into vChat (take_share), the only files shared_photo
     /// will read.
     shared: std::sync::Mutex<Vec<PathBuf>>,
+    /// Photos uploaded (upload_photo) for a message not sent yet, by staged
+    /// id, with their chat. Their keys never leave Rust.
+    staged: std::sync::Mutex<std::collections::HashMap<String, (String, vchat_core::StagedPhoto)>>,
 }
 
 #[derive(Serialize)]
@@ -247,6 +250,7 @@ async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<S
     // Chat names live on in notifications and shortcuts otherwise, and
     // shared photos in the cache.
     forget_shared(&state);
+    discard_staged(&state, None);
     let app = window.app_handle().clone();
     let _ = tauri::async_runtime::spawn_blocking(move || app.push().forget_chats()).await;
     state
@@ -362,9 +366,10 @@ pub(crate) fn sync_and_emit(app: &AppHandle, dir: PathBuf) {
         .await;
         match result {
             Ok((events, notices)) => {
-                auto_save(&app, dir, &events).await;
+                // Tell first; saving photos can mean downloading them.
                 notify_desktop(&app, notices);
-                let _ = app.emit("vchat-changed", events);
+                let _ = app.emit("vchat-changed", &events);
+                auto_save(&app, dir, &events).await;
             }
             Err(e) => {
                 let _ = app.emit("vchat-sync-failed", e.message);
@@ -394,25 +399,30 @@ fn notify_desktop(app: &AppHandle, notices: Vec<background::Notice>) {
     let _ = (app, notices);
 }
 
-/// New photos in chats set to "save photos to phone" go to the gallery.
+/// New photos in chats set to "save photos to phone" go to the gallery
+/// (every one of a message's photos).
 async fn auto_save(app: &AppHandle, dir: PathBuf, events: &[Event]) {
-    let ids: Vec<String> = events
+    let photos: Vec<(String, usize)> = events
         .iter()
         .filter_map(|e| match e {
-            Event::Message { message } if message.photo.is_some() && !message.outgoing => Some(message.id.clone()),
+            Event::Message { message } if !message.outgoing => {
+                Some((0..message.photos.len()).map(|i| (message.id.clone(), i)).collect::<Vec<_>>())
+            }
             _ => None,
         })
+        .flatten()
         .collect();
-    for id in ids {
-        let saved = blocking(dir.clone(), move |client| {
+    for (id, index) in photos {
+        let fetch = blocking(dir.clone(), move |client| {
             let message = client.message(&id)?.ok_or(vchat_core::Error::NoSuchChat)?;
             if !client.chat_info(&message.chat)?.save_photos {
                 return Ok(None);
             }
-            client.photo_file(&id).map(Some)
+            client.photo_fetch(&id, index).map(Some)
         })
         .await;
-        if let Ok(Some(path)) = saved {
+        let Ok(Some(fetch)) = fetch else { continue };
+        if let Ok(path) = run_fetch(fetch).await {
             let handle = app.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || handle.push().save_image(&path)).await;
         }
@@ -479,14 +489,17 @@ async fn send(
     chat: String,
     text: String,
     link: Option<vchat_core::LinkPreview>,
+    reply_to: Option<String>,
 ) -> Result<Message, Failure> {
     main_window(&window)?;
     let text = text.trim().to_string();
     if text.is_empty() || text.len() > 20_000 {
         return Err(failure("Messages can be up to 20,000 characters"));
     }
-    let message =
-        blocking(state.data_dir.clone(), move |client| client.queue_text_with_link(&chat, &text, link)).await?;
+    let message = blocking(state.data_dir.clone(), move |client| {
+        client.queue_text_with_link(&chat, &text, link, reply_to.as_deref())
+    })
+    .await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
 }
@@ -585,11 +598,28 @@ fn unbase64(value: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|_| failure("That photo didn't come through"))
 }
 
-/// A photo the window resized and re-encoded (JPEG, no metadata): encrypt,
-/// upload, then send in the background.
+/// Download (if need be) and decrypt a photo, without holding the core:
+/// syncs and sends carry on while the bytes travel.
+async fn run_fetch(fetch: vchat_core::PhotoFetch) -> Result<PathBuf, Failure> {
+    tauri::async_runtime::spawn_blocking(move || fetch.run())
+        .await
+        .map_err(|_| failure("Something went wrong"))?
+        .map_err(|e| failure(e.to_string()))
+}
+
+async fn photo_path(dir: PathBuf, message: String, index: usize) -> Result<PathBuf, Failure> {
+    let fetch = blocking(dir, move |client| client.photo_fetch(&message, index)).await?;
+    run_fetch(fetch).await
+}
+
+/// One photo the window resized and re-encoded (JPEG, no metadata,
+/// base64), for a message in `chat`: encrypted and uploaded now, kept here
+/// until send_photos puts it in a message (or discard_photos drops it).
+/// Returns its staged id. One photo per call, so only one photo's bytes
+/// cross from the window at a time.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn send_photo(
+async fn upload_photo(
     window: WebviewWindow,
     state: State<'_, AppState>,
     chat: String,
@@ -597,25 +627,117 @@ async fn send_photo(
     width: u32,
     height: u32,
     preview: String,
-    caption: String,
-) -> Result<Message, Failure> {
+) -> Result<String, Failure> {
     main_window(&window)?;
     let (jpeg, preview) = (unbase64(&jpeg)?, unbase64(&preview)?);
-    let message = blocking(state.data_dir.clone(), move |client| {
-        client.queue_photo(&chat, &jpeg, width, height, &preview, caption.trim())
+    // A chat we're in, before anything is encrypted or uploaded.
+    let uploader = blocking(state.data_dir.clone(), {
+        let chat = chat.clone();
+        move |client| {
+            client.chat_info(&chat)?;
+            Ok(client.photo_uploader())
+        }
     })
-    .await
-    .map_err(|e| failure(format!("Couldn't upload the photo. {}", e.message)))?;
-    flush_and_emit(window.app_handle(), state.data_dir.clone());
-    Ok(message)
+    .await?;
+    // The upload needs no lock on the core.
+    let staged = tauri::async_runtime::spawn_blocking(move || uploader.upload(&jpeg, width, height, &preview))
+        .await
+        .map_err(|_| failure("Something went wrong"))?
+        .map_err(|e| failure(format!("Couldn't upload the photo. {e}")))?;
+    let id = staged.id.clone();
+    lock(&state.staged).insert(id.clone(), (chat, staged));
+    Ok(id)
 }
 
-/// A photo, as a data: URL for an <img>.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drop staged photos (these ids, or all): their JPEGs go.
+fn discard_staged(state: &AppState, ids: Option<&[String]>) {
+    let dropped: Vec<vchat_core::StagedPhoto> = {
+        let mut staged = lock(&state.staged);
+        match ids {
+            Some(ids) => ids.iter().filter_map(|id| staged.remove(id)).map(|(_, p)| p).collect(),
+            None => staged.drain().map(|(_, (_, p))| p).collect(),
+        }
+    };
+    for photo in dropped {
+        photo.discard();
+    }
+}
+
+/// Photos uploaded for a message that won't be sent after all.
 #[tauri::command]
-async fn photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<String, Failure> {
+fn discard_photos(window: WebviewWindow, state: State<'_, AppState>, staged: Vec<String>) -> Result<(), Failure> {
+    main_window(&window)?;
+    discard_staged(&state, Some(&staged));
+    Ok(())
+}
+
+/// Uploaded photos (upload_photo) as one message, with the caption, maybe
+/// quoting another message; sent in the background. If it can't be
+/// queued, the photos stay staged to try again.
+#[tauri::command]
+async fn send_photos(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    chat: String,
+    staged: Vec<String>,
+    caption: String,
+    reply_to: Option<String>,
+) -> Result<Message, Failure> {
+    main_window(&window)?;
+    let caption = caption.trim().to_string();
+    if caption.len() > 20_000 {
+        return Err(failure("Captions can be up to 20,000 characters"));
+    }
+    let unique: std::collections::BTreeSet<&String> = staged.iter().collect();
+    if staged.is_empty() || staged.len() > vchat_core::envelope::MAX_PHOTOS || unique.len() != staged.len() {
+        return Err(failure("Send up to 10 photos at a time"));
+    }
+    let photos: Vec<vchat_core::StagedPhoto> = {
+        let mut map = lock(&state.staged);
+        if staged.iter().any(|id| map.get(id).is_none_or(|(c, _)| *c != chat)) {
+            return Err(failure("Those photos need uploading again"));
+        }
+        staged.iter().filter_map(|id| map.remove(id)).map(|(_, p)| p).collect()
+    };
+    let result = blocking(state.data_dir.clone(), {
+        let (chat, photos) = (chat.clone(), photos.clone());
+        move |client| client.queue_staged_photos(&chat, &photos, &caption, reply_to.as_deref())
+    })
+    .await;
+    match result {
+        Ok(message) => {
+            flush_and_emit(window.app_handle(), state.data_dir.clone());
+            Ok(message)
+        }
+        Err(e) => {
+            let mut map = lock(&state.staged);
+            for photo in photos {
+                map.insert(photo.id.clone(), (chat.clone(), photo));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// A photo (`index` of a message's several), as a data: URL for an <img>.
+#[tauri::command]
+async fn photo(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    message: String,
+    index: Option<usize>,
+) -> Result<String, Failure> {
     use base64::Engine;
     main_window(&window)?;
-    let jpeg = blocking(state.data_dir.clone(), move |client| client.photo(&message)).await?;
+    let path = photo_path(state.data_dir.clone(), message, index.unwrap_or(0)).await?;
+    let jpeg = tauri::async_runtime::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(|_| failure("Something went wrong"))?
+        .map_err(|_| failure("Couldn't read the photo"))?;
     Ok(format!(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(jpeg)
@@ -624,9 +746,14 @@ async fn photo(window: WebviewWindow, state: State<'_, AppState>, message: Strin
 
 /// "Save to phone": into the gallery (Pictures/vChat).
 #[tauri::command]
-async fn save_photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
+async fn save_photo(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    message: String,
+    index: Option<usize>,
+) -> Result<(), Failure> {
     main_window(&window)?;
-    let path = blocking(state.data_dir.clone(), move |client| client.photo_file(&message)).await?;
+    let path = photo_path(state.data_dir.clone(), message, index.unwrap_or(0)).await?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || app.push().save_image(&path))
         .await
@@ -901,6 +1028,8 @@ pub fn run() {
     builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
+            // Uploaded last run but never sent: nothing refers to them now.
+            vchat_core::clear_staged_photos(&dir.join(core::DB_FILE));
             let signed_in = Store::new(&dir).load().is_some();
             app.manage(AppState {
                 api: Api::new()?,
@@ -909,6 +1038,7 @@ pub fn run() {
                 pending: Mutex::new(None),
                 push_registered: AtomicBool::new(false),
                 shared: std::sync::Mutex::new(Vec::new()),
+                staged: std::sync::Mutex::new(Default::default()),
             });
             // FCM tokens change; refresh the server's copy on every start.
             if signed_in {
@@ -949,7 +1079,9 @@ pub fn run() {
             rename,
             set_notify,
             set_save_photos,
-            send_photo,
+            upload_photo,
+            send_photos,
+            discard_photos,
             photo,
             save_photo,
             react,
