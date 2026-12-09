@@ -6,7 +6,7 @@
   // Design screens 7–9: swipe a bubble toward the middle (or long-press →
   // Reply) to quote it; pick several photos and they wait in a tray above
   // the composer, then go as one message with the text as their caption.
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import PhotoBubble from './PhotoBubble.svelte';
   import ReactionBar from './ReactionBar.svelte';
@@ -58,21 +58,28 @@
 
   let text = $state('');
   let error = $state('');
-  // How many photos are being encrypted and uploaded (0: none).
-  let uploading = $state(0);
   let list: HTMLElement | undefined = $state();
   let picker: HTMLInputElement | undefined = $state();
   let field: HTMLTextAreaElement | undefined = $state();
   let reacting = $state<Message | null>(null);
   let replying = $state<Message | null>(null);
+  // False once this conversation is closed: a send still finishing then
+  // touches nothing on screen.
+  let alive = true;
 
   // Photos waiting to be sent, picked here or shared from another app:
   // one tray, kept per chat so they don't follow you elsewhere. They go as
-  // one message, the text as their caption.
-  let tray = $state<(SharedImage & { chat: string })[]>([]);
+  // one message, the text as their caption. Each is uploaded on its own
+  // (Rust keeps it, `staged`), so a failed one is all that's tried again.
+  type TrayItem = SharedImage & { chat: string; staged?: string; failed?: boolean };
+  let tray = $state<TrayItem[]>([]);
   let loadingTray = $state(0);
   let trayNote = $state('');
   const shown = $derived(tray.filter((t) => t.chat === chat.id));
+  // Sends in progress, by chat: how many photos are up so far.
+  let progress = $state<Record<string, { done: number; total: number }>>({});
+  const busy = $derived(!!progress[chat.id]);
+
   /** Room for more photos in this chat's tray; says so when some don't fit. */
   function room(chatId: string, wanted: number) {
     const free = Math.max(0, MAX_PHOTOS - tray.filter((t) => t.chat === chatId).length);
@@ -90,24 +97,34 @@
     loadingTray += kept.length;
     for (const file of kept) {
       try {
-        tray = [...tray, { ...(await thumbnail(file)), chat: chatId }];
+        const item = { ...(await thumbnail(file)), chat: chatId };
+        if (alive) tray = [...tray, item];
       } catch (e) {
-        error = (e as { message?: string })?.message ?? "Couldn't open that photo.";
+        if (alive) error = (e as { message?: string })?.message ?? "Couldn't open that photo.";
       } finally {
         loadingTray -= 1;
       }
     }
   }
-  function unpick(item: SharedImage) {
+  /** Uploaded but not going to be sent: Rust drops them. */
+  function discard(items: TrayItem[]) {
+    const staged = items.flatMap((t) => (t.staged ? [t.staged] : []));
+    for (const t of items) t.staged = undefined;
+    if (staged.length) call('discard_photos', { staged }).catch(() => {});
+  }
+  function unpick(item: TrayItem) {
+    discard([item]);
     tray = tray.filter((t) => t !== item);
     trayNote = '';
   }
-  // Another chat: the reply doesn't come along.
+  // Another chat: the reply doesn't come along, and uploads for the other
+  // chats' trays are dropped (their photos are uploaded again when sent).
   $effect(() => {
-    void chat.id;
+    const id = chat.id;
     untrack(() => {
       replying = null;
       trayNote = '';
+      discard(tray.filter((t) => t.chat !== id && !progress[t.chat]));
     });
   });
 
@@ -118,11 +135,13 @@
   }
 
   // Tapping a quote shows the original, flashed for a moment. One this
-  // phone doesn't have (from before it joined) just stays a quote.
+  // phone doesn't have (from before it joined) just stays a quote, marked
+  // as the sender's word for it.
   let flashing = $state<string | null>(null);
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   function jumpTo(event: Event, id: string) {
     event.stopPropagation();
+    event.preventDefault();
     if (pressed) return;
     const line = list?.querySelector(`[data-id="${CSS.escape(id)}"]`);
     if (!line) return;
@@ -139,7 +158,8 @@
   let dropped = new Set<string>();
   let cardTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
-    const url = firstUrl(text);
+    // With photos in the tray the text is their caption: no card.
+    const url = shown.length ? null : firstUrl(text);
     if (url === cardUrl) return;
     clearTimeout(cardTimer);
     card = null;
@@ -167,6 +187,7 @@
   function openWeb(event: Event, url: string) {
     event.stopPropagation();
     event.preventDefault();
+    if (pressed) return; // the end of a long-press or swipe, not a tap
     call('open_web', { url }).catch((e) => (error = (e as { message?: string })?.message ?? "Couldn't open it."));
   }
 
@@ -180,6 +201,7 @@
     clearTimeout(pressTimer);
     pressTimer = setTimeout(() => {
       pressed = true;
+      gesture = null; // reacting now, not swiping
       reacting = m;
       navigator.vibrate?.(15);
     }, 420);
@@ -197,12 +219,19 @@
   let swipe = $state<{ id: string; dx: number } | null>(null);
   let gesture: { m: Message; pointer: number; x: number; y: number; dir: number; engaged: boolean; buzzed: boolean } | null =
     null;
+  // Starting this close to the left edge is Android's back gesture, not a swipe.
+  const EDGE = 24;
   function down(e: PointerEvent, m: Message) {
     pressed = false;
     gesture = null;
-    if (m.state !== 'sent' || !e.isPrimary) return;
+    if (m.state !== 'sent' || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
     pressStart(m);
-    gesture = { m, pointer: e.pointerId, x: e.clientX, y: e.clientY, dir: m.outgoing ? -1 : 1, engaged: false, buzzed: false };
+    const dir = e.clientX < EDGE ? 0 : m.outgoing ? -1 : 1;
+    gesture = { m, pointer: e.pointerId, x: e.clientX, y: e.clientY, dir, engaged: false, buzzed: false };
+  }
+  function leave() {
+    pressEnd();
+    if (gesture && !gesture.engaged) gesture = null;
   }
   function move(e: PointerEvent) {
     const g = gesture;
@@ -218,7 +247,11 @@
       }
       g.engaged = true;
       pressed = true;
-      (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+      try {
+        (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+      } catch {
+        // The pointer's gone already; the swipe just ends early.
+      }
     }
     const pull = Math.max(0, Math.min(SWIPE_MAX, dx * g.dir));
     if (pull >= SWIPE_AT && !g.buzzed) navigator.vibrate?.(10);
@@ -231,7 +264,18 @@
     gesture = null;
     if (g?.engaged && e.type === 'pointerup' && g.buzzed) startReply(g.m);
     swipe = null;
+    // The click that follows a long-press or swipe has been ignored by now.
+    if (pressed) setTimeout(() => (pressed = false), 0);
   }
+
+  onDestroy(() => {
+    alive = false;
+    clearTimeout(pressTimer);
+    clearTimeout(flashTimer);
+    clearTimeout(cardTimer);
+    // Uploaded for a send that won't happen now (a send under way finishes).
+    discard(tray.filter((t) => !progress[t.chat]));
+  });
 
   async function react(m: Message, emoji: string) {
     reacting = null;
@@ -301,42 +345,83 @@
 
   async function send(event: SubmitEvent) {
     event.preventDefault();
-    if (uploading) return;
+    if (busy || loadingTray > 0) return;
     if (shown.length) return sendPhotos();
     const body = text.trim();
     if (!body) return;
     error = '';
+    const chatId = chat.id;
+    const replyId = replying?.id ?? null;
     const link = card && body.includes(card.url) ? card : null;
     text = '';
     try {
-      onsent(await call('send', { chat: chat.id, text: body, link, reply_to: replying?.id ?? null }));
-      replying = null;
+      const sent = await call('send', { chat: chatId, text: body, link, reply_to: replyId });
+      if (!alive || chat.id !== chatId) return;
+      onsent(sent);
+      if (replying?.id === replyId) replying = null;
       dropped = new Set();
     } catch (e) {
-      text = body;
+      if (!alive || chat.id !== chatId) return;
+      if (!text.trim()) text = body;
       error = (e as { message?: string })?.message ?? "Couldn't send.";
     }
   }
 
-  // The tray's photos as one message, the text as their caption. On
-  // failure everything stays put to try again.
+  // The tray's photos as one message, the text as their caption. Each is
+  // prepared and uploaded in turn (only one photo's bytes in hand at a
+  // time); one that fails is marked, the rest stay uploaded, and sending
+  // again tries only what's left. The chat and quote are fixed here: if
+  // you go to another chat meanwhile, this still goes to this one, and
+  // leaves the other's composer alone.
   async function sendPhotos() {
-    const picked = shown;
+    const chatId = chat.id;
+    const replyId = replying?.id ?? null;
     const caption = text.trim();
+    const items = tray.filter((t) => t.chat === chatId);
+    const here = () => alive && chat.id === chatId;
     error = '';
-    uploading = picked.length;
+    let done = items.filter((t) => t.staged).length;
+    progress[chatId] = { done, total: items.length };
+    let failed = 0;
+    for (const item of items.filter((t) => !t.staged)) {
+      item.failed = false;
+      try {
+        item.staged = await call('upload_photo', { chat: chatId, ...(await preparePhoto(item.file)) });
+        progress[chatId] = { done: ++done, total: items.length };
+      } catch {
+        item.failed = true;
+        failed += 1;
+      }
+    }
     try {
-      const photos = [];
-      for (const p of picked) photos.push(await preparePhoto(p.file));
-      onsent(await call('send_photos', { chat: chat.id, photos, caption, reply_to: replying?.id ?? null }));
-      text = '';
-      replying = null;
-      tray = tray.filter((t) => !picked.includes(t));
+      if (failed) {
+        if (here()) {
+          error =
+            failed === 1
+              ? "A photo didn't upload (marked). Send again to retry it."
+              : `${failed} photos didn't upload (marked). Send again to retry them.`;
+        } else {
+          discard(items);
+        }
+        return;
+      }
+      const sent = await call('send_photos', {
+        chat: chatId,
+        staged: items.map((t) => t.staged!),
+        caption,
+        reply_to: replyId,
+      });
+      tray = tray.filter((t) => !items.includes(t));
+      if (!here()) return;
+      onsent(sent);
+      if (text.trim() === caption) text = '';
+      if (replying?.id === replyId) replying = null;
       trayNote = '';
     } catch (e) {
-      error = (e as { message?: string })?.message ?? "Couldn't send the photos.";
+      if (here()) error = (e as { message?: string })?.message ?? "Couldn't send the photos.";
+      else discard(items);
     } finally {
-      uploading = 0;
+      delete progress[chatId];
     }
   }
 
@@ -359,9 +444,10 @@
     loadingTray += kept.length;
     for (const path of kept) {
       try {
-        tray = [...tray, { ...(await sharedPhoto(path)), chat: chatId }];
+        const item = { ...(await sharedPhoto(path)), chat: chatId };
+        if (alive) tray = [...tray, item];
       } catch (e) {
-        error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
+        if (alive) error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
       } finally {
         loadingTray -= 1;
       }
@@ -412,7 +498,7 @@
         onpointerdown={(e) => down(e, m)}
         onpointermove={move}
         onpointerup={release}
-        onpointerleave={pressEnd}
+        onpointerleave={leave}
         onpointercancel={release}
         oncontextmenu={(e) => {
           e.preventDefault();
@@ -433,17 +519,29 @@
           <span class="sender">{m.sender_handle}</span>
         {/if}
         {#if m.reply_to && m.reply_preview}
-          <span
-            class="quote"
-            class:yours={m.reply_preview.sender.toLowerCase() === me.toLowerCase()}
-            role="button"
-            tabindex="0"
-            onclick={(e) => jumpTo(e, m.reply_to!)}
-            onkeydown={(e) => e.key === 'Enter' && jumpTo(e, m.reply_to!)}
-          >
-            <b>{personName(m.reply_preview.sender, me, chat)}</b>
-            <span class="qt">{m.reply_preview.text}</span>
-          </span>
+          {#if m.reply_found}
+            <span
+              class="quote"
+              class:yours={m.reply_preview.sender.toLowerCase() === me.toLowerCase()}
+              role="button"
+              tabindex="0"
+              aria-label="Quoting {personName(m.reply_preview.sender, me, chat)}: {m.reply_preview.text}. Show the message."
+              onclick={(e) => jumpTo(e, m.reply_to!)}
+              onkeydown={(e) => {
+                e.stopPropagation();
+                if (e.key === 'Enter' || e.key === ' ') jumpTo(e, m.reply_to!);
+              }}
+            >
+              <b>{personName(m.reply_preview.sender, me, chat)}</b>
+              <span class="qt">{m.reply_preview.text}</span>
+            </span>
+          {:else}
+            <!-- Not on this phone: only the sender's word for what it said. -->
+            <span class="quote unverified">
+              <b>{personName(m.reply_preview.sender, me, chat)} · not on this phone</b>
+              <span class="qt">{m.reply_preview.text}</span>
+            </span>
+          {/if}
         {/if}
         {#if photosOf(m).length}<PhotoBubble message={m} />{/if}
         {#if m.body}
@@ -527,8 +625,15 @@
 
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
-  {#if uploading}
-    <p class="fine">Encrypting and uploading {uploading === 1 ? 'the photo' : `${uploading} photos`}…</p>
+  {#if progress[chat.id]}
+    {@const p = progress[chat.id]}
+    <p class="fine" role="status">
+      {#if p.done < p.total}
+        Encrypting and uploading {p.total === 1 ? 'the photo' : `${p.done + 1} of ${p.total}`}…
+      {:else}
+        Sending…
+      {/if}
+    </p>
   {/if}
   {#if replying}
     <div class="quotebar">
@@ -539,24 +644,25 @@
       <button type="button" class="drop" onclick={() => (replying = null)} aria-label="Don't reply"><Icon name="close" size={16} /></button>
     </div>
   {/if}
-  {#if loadingTray > 0}<p class="fine">Getting the photos ready…</p>{/if}
+  {#if loadingTray > 0}<p class="fine" role="status">Getting the photos ready…</p>{/if}
   {#if shown.length}
     <div class="tray" aria-label="Photos to send">
       {#each shown as p, i (p.id)}
-        <span class="th">
-          <img src={p.url} alt="Photo {i + 1}" />
-          <button type="button" class="x" onclick={() => unpick(p)} disabled={uploading > 0} aria-label="Remove photo {i + 1}">
+        <span class="th" class:failed={p.failed}>
+          <img src={p.url} alt={p.failed ? `Photo ${i + 1}, didn't upload` : `Photo ${i + 1}`} />
+          {#if p.failed}<span class="bad" aria-hidden="true"><Icon name="alert" /></span>{/if}
+          <button type="button" class="x" onclick={() => unpick(p)} disabled={busy} aria-label="Remove photo {i + 1}">
             <Icon name="close" size={12} />
           </button>
         </span>
       {/each}
       {#if shown.length < MAX_PHOTOS}
-        <button type="button" class="add" onclick={() => picker?.click()} disabled={uploading > 0} aria-label="Add photos">
+        <button type="button" class="add" onclick={() => picker?.click()} disabled={busy} aria-label="Add photos">
           <Icon name="plus" />
         </button>
       {/if}
     </div>
-    <p class="traynote">
+    <p class="traynote" role="status">
       {shown.length === 1 ? '1 photo · add a caption below' : `${shown.length} photos · they'll send together`}
       {#if trayNote}<br />{trayNote}{/if}
     </p>
@@ -581,7 +687,7 @@
       class="round"
       onclick={() => picker?.click()}
       aria-label="Add photos"
-      disabled={uploading > 0 || shown.length >= MAX_PHOTOS}
+      disabled={busy || shown.length >= MAX_PHOTOS}
     >
       <Icon name="image" />
     </button>
@@ -589,6 +695,7 @@
     <textarea
       bind:this={field}
       bind:value={text}
+      disabled={busy}
       rows="1"
       placeholder={shown.length ? 'Add a caption' : `Message ${channel ? `#${chat.title}` : chatName(chat)}`}
       aria-label="Message"
@@ -599,7 +706,7 @@
         }
       }}
     ></textarea>
-    <button class="round send" type="submit" disabled={(!text.trim() && !shown.length) || uploading > 0 || loadingTray > 0} aria-label="Send">
+    <button class="round send" type="submit" disabled={(!text.trim() && !shown.length) || busy || loadingTray > 0} aria-label="Send">
       <Icon name="send" />
     </button>
   </div>
@@ -860,6 +967,13 @@
     color: var(--me-ink);
     opacity: 0.9;
   }
+  /* The sender's word only: muted, a dashed edge, nothing to tap. */
+  .quote.unverified {
+    cursor: default;
+    opacity: 0.75;
+    border-left-style: dashed;
+    font-style: italic;
+  }
   .me .msg.failed .quote {
     border-left-color: var(--coll-plum);
     background: var(--coll-plum-soft);
@@ -909,22 +1023,41 @@
     gap: 8px;
     overflow-x: auto;
     min-width: 0;
-    padding-top: 2px;
+    /* Room for the ✕ buttons' targets, which reach past the thumbnails. */
+    padding: 8px 8px 2px 0;
+    margin-top: -6px;
   }
+  /* Not overflow: hidden, which would clip the ✕'s target: the image is rounded instead. */
   .th {
     position: relative;
     flex: none;
     width: 72px;
     height: 72px;
     border-radius: 14px;
-    overflow: hidden;
     background: var(--line-soft);
   }
   .th img {
+    border-radius: 14px;
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
+  }
+  .th.failed {
+    outline: 2px solid var(--danger);
+    outline-offset: -2px;
+  }
+  .th .bad {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--card);
+    color: var(--danger);
   }
   .th .x {
     position: absolute;
@@ -939,6 +1072,18 @@
     color: #fff;
     display: grid;
     place-items: center;
+  }
+  /* A 44px target around the small circle. */
+  .th .x::before {
+    content: '';
+    position: absolute;
+    inset: -11px;
+  }
+  /* app.css sizes every icon 22px; this one sits in a 22px circle. */
+  .th .x :global(svg.i) {
+    width: 12px;
+    height: 12px;
+    stroke-width: 2.6;
   }
   .tray .add {
     flex: none;

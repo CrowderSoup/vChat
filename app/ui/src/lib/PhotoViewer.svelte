@@ -10,14 +10,19 @@
   // svelte-ignore state_referenced_locally
   let index = $state(start);
   let srcs = $state<Record<number, string>>({});
+  let failed = $state<Record<number, boolean>>({});
   let note = $state('');
   const src = $derived(srcs[index] ?? '');
 
   // Decrypted when shown; kept, so swiping back is instant.
   $effect(() => {
     const at = index;
-    if (srcs[at]) return;
-    call('photo', { message: message.id, index: at }).then((url) => (srcs[at] = url));
+    if (srcs[at] || failed[at]) return;
+    let cancelled = false;
+    call('photo', { message: message.id, index: at })
+      .then((url) => !cancelled && (srcs[at] = url))
+      .catch(() => !cancelled && (failed[at] = true));
+    return () => (cancelled = true);
   });
 
   function go(step: number) {
@@ -30,29 +35,38 @@
   // Swipe: the picture follows the finger; far enough → the next one.
   let startX = 0;
   let startY = 0;
-  let dragging = false;
+  let pointer: number | null = null;
   let dx = $state(0);
   function down(e: PointerEvent) {
-    if (count < 2 || !e.isPrimary || (e.target as Element).closest('button')) return;
-    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    if (count < 2 || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    if ((e.target as Element).closest('button')) return;
+    try {
+      (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    } catch {
+      // Gone already: no swipe.
+    }
     startX = e.clientX;
     startY = e.clientY;
-    dragging = true;
+    pointer = e.pointerId;
     dx = 0;
   }
   function move(e: PointerEvent) {
-    if (!dragging) return;
+    if (e.pointerId !== pointer) return;
     const x = e.clientX - startX;
     if (Math.abs(e.clientY - startY) > Math.abs(x) && Math.abs(x) < 10) return;
     // Resist past the ends.
     const edge = (x > 0 && index === 0) || (x < 0 && index === count - 1);
     dx = edge ? x / 3 : x;
   }
-  function up() {
-    if (!dragging) return;
-    dragging = false;
-    if (dx < -60) go(1);
-    else if (dx > 60) go(-1);
+  // Only a finger lifted turns the page; a cancelled pointer (the system
+  // took the gesture) just springs back.
+  function up(e: PointerEvent) {
+    if (e.pointerId !== pointer) return;
+    pointer = null;
+    if (e.type === 'pointerup') {
+      if (dx < -60) go(1);
+      else if (dx > 60) go(-1);
+    }
     dx = 0;
   }
 
@@ -75,14 +89,14 @@
 
 <svelte:window onkeydown={key} />
 
-<div class="viewer" role="dialog" aria-label="Photo">
+<div class="viewer" role="dialog" aria-modal="true" aria-label="Photo">
   <div class="top">
     <button class="iconbtn" onclick={onclose} aria-label="Close"><Icon name="back" /></button>
     <div class="who">
       <b>{message.outgoing ? 'You' : message.sender_handle}</b>
       <span>{new Date(message.sent_at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span>
     </div>
-    {#if count > 1}<span class="count">{index + 1} / {count}</span>{/if}
+    {#if count > 1}<span class="count" aria-live="polite">{index + 1} / {count}</span>{/if}
   </div>
   <div
     class="pic"
@@ -93,7 +107,13 @@
     role="presentation"
   >
     <div class="slide" class:moving={dx !== 0} style:transform="translateX({dx}px)">
-      {#if src}<img {src} alt={message.body || 'Photo'} draggable="false" />{:else}<p>Decrypting…</p>{/if}
+      {#if src}
+        <img {src} alt={message.body || 'Photo'} draggable="false" />
+      {:else if failed[index]}
+        <p>Couldn't load this photo.</p>
+      {:else}
+        <p>Decrypting…</p>
+      {/if}
     </div>
     {#if count > 1}
       <button class="nav prev" onclick={() => go(-1)} disabled={index === 0} aria-label="Previous photo"><Icon name="back" /></button>
@@ -195,10 +215,22 @@
   .next {
     right: 10px;
   }
-  /* Arrows for a mouse; fingers swipe. */
+  /* Arrows for a mouse; fingers swipe. Without a mouse they're still
+     there for screen readers, just not drawn. */
   @media (pointer: fine) {
     .nav {
       display: grid;
+    }
+  }
+  @media not all and (pointer: fine) {
+    .nav {
+      display: block;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
   }
   .caption {

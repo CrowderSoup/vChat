@@ -56,6 +56,9 @@ export type Message = {
   /** The message this one quotes, and what it said. */
   reply_to?: string | null;
   reply_preview?: ReplyPreview | null;
+  /** The quoted message is on this device and the preview is from it;
+   * otherwise the preview is only the sender's word. */
+  reply_found?: boolean;
 };
 /** A quoted message: who sent it (handle) and the start of its text. */
 export type ReplyPreview = { sender: string; text: string };
@@ -157,10 +160,15 @@ type Commands = {
   rename: [{ chat: string; title: string }, Chat];
   set_notify: [{ chat: string; mode: string }, null];
   set_save_photos: [{ chat: string; on: boolean }, null];
+  /** Encrypt and upload one photo for a message in `chat`; returns its
+   * staged id (Rust keeps the rest). */
+  upload_photo: [{ chat: string } & NewPhoto, string];
+  /** Uploaded photos not going to be sent after all. */
+  discard_photos: [{ staged: string[] }, null];
   send_photos: [
     {
       chat: string;
-      photos: NewPhoto[];
+      staged: string[];
       caption: string;
       reply_to?: string | null;
     },
@@ -581,9 +589,23 @@ fakeMessages.push(
     sent_at: Date.now() - minute,
     reply_to: "m0",
     reply_preview: quoteOf(fakeMessages[0]),
+    reply_found: true,
+    reactions: [],
+  },
+  {
+    ...fakeMessages[2],
+    id: "m-old-quote",
+    body: "Still on for that?",
+    sent_at: Date.now() - minute / 2,
+    reply_to: "m-from-before-this-phone",
+    reply_preview: { sender: "AveryQuinn", text: "Dinner at Grandma's on Sunday, 5pm" },
+    reply_found: false,
     reactions: [],
   },
 );
+/** Photos uploaded in the browser, not yet sent. */
+const fakeStaged = new Map<string, NewPhoto>();
+let fakeUploads = 0;
 /** Photos sent in the browser: shown as picked. */
 const fakePhotos = new Map<string, string>();
 function fakePicture(message: string, index: number): string {
@@ -596,8 +618,8 @@ function fakePicture(message: string, index: number): string {
 function fakeQuote(replyTo: string | null | undefined) {
   const quoted = replyTo && fakeMessages.find((m) => m.id === replyTo);
   return quoted
-    ? { reply_to: quoted.id, reply_preview: quoteOf(quoted) }
-    : { reply_to: null, reply_preview: null };
+    ? { reply_to: quoted.id, reply_preview: quoteOf(quoted), reply_found: true }
+    : { reply_to: null, reply_preview: null, reply_found: false };
 }
 function fakeSending(message: Message): Message {
   fakeMessages.push(message);
@@ -714,11 +736,27 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return fakePicture(a.message, Number(a.index ?? 0));
     case "save_photo":
       return null;
+    case "upload_photo": {
+      const photo = args as Commands["upload_photo"][0];
+      await sleep(400);
+      // ?flaky: the second upload fails once, to try a retry.
+      fakeUploads += 1;
+      if (new URLSearchParams(location.search).has("flaky") && fakeUploads === 2)
+        throw { message: "Couldn't upload the photo. (pretend)" };
+      const id = `staged-${fakeUploads}`;
+      fakeStaged.set(id, photo);
+      return id;
+    }
+    case "discard_photos":
+      for (const id of (args as { staged: string[] }).staged) fakeStaged.delete(id);
+      return null;
     case "send_photos": {
-      const { photos, caption, reply_to } = args as Commands["send_photos"][0];
-      await sleep(400 * photos.length);
+      const { staged, caption, reply_to } = args as Commands["send_photos"][0];
       const id = `m${fakeMessages.length}`;
-      const refs = photos.map((p, i) => {
+      const refs = staged.map((sid, i) => {
+        const p = fakeStaged.get(sid);
+        if (!p) throw { message: "Those photos need uploading again" };
+        fakeStaged.delete(sid);
         fakePhotos.set(`${id}/${i}`, `data:image/jpeg;base64,${p.jpeg}`);
         return { ...fakeRef(i), width: p.width, height: p.height, preview: p.preview };
       });
