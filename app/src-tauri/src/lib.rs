@@ -241,12 +241,18 @@ fn open_link(window: WebviewWindow, url: String) -> Result<(), Failure> {
 /// Sign this device out: the server forgets its token, and so does this
 /// device. Works offline too (the server side then waits for the admin).
 #[tauri::command]
-async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
+async fn sign_out(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    vtodo: State<'_, vtodo::Vtodo>,
+) -> Result<Status, Failure> {
     main_window(&window)?;
     live::set(window.app_handle(), state.data_dir.clone(), false);
     if let Some(session) = state.store.load() {
         let _ = state.api.sign_out(&session.token).await;
     }
+    // vTodo too: revoked (best effort) and forgotten, before the rest goes.
+    vtodo.disconnect().await;
     let dir = state.data_dir.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || core::forget(&dir)).await;
     // Chat names live on in notifications and shortcuts otherwise, and

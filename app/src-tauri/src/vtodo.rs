@@ -16,6 +16,8 @@ use crate::{failure, main_window, Failure};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{State, WebviewWindow};
 use tokio::sync::Mutex;
@@ -156,7 +158,24 @@ impl Store {
 
 /// Signing out of vChat forgets the vTodo connection on this device too.
 pub fn forget(data_dir: &Path) {
-    let _ = std::fs::remove_file(data_dir.join(FILE));
+    let path = data_dir.join(FILE);
+    bump(&path);
+    let _ = std::fs::remove_file(path);
+}
+
+/// How many times each token file has been forgotten (Disconnect, signing
+/// out of vChat, a revoked device). A refresh or sign-in already on its way
+/// checks it before saving, so it can't bring forgotten tokens back.
+static FORGOTTEN: StdMutex<Option<HashMap<PathBuf, u64>>> = StdMutex::new(None);
+
+fn forgotten(path: &Path) -> u64 {
+    let all = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.as_ref().and_then(|m| m.get(path)).copied().unwrap_or(0)
+}
+
+fn bump(path: &Path) {
+    let mut all = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_insert(0) += 1;
 }
 
 // --- requests, built apart from sending so tests can look at them ----------
@@ -182,9 +201,12 @@ fn refresh_request(http: &reqwest::Client, base: &str, refresh_token: &str) -> r
     ])
 }
 
-fn revoke_request(http: &reqwest::Client, base: &str, token: &str) -> reqwest::RequestBuilder {
-    http.post(format!("{base}/o/revoke_token/"))
-        .form(&[("token", token), ("client_id", CLIENT_ID)])
+fn revoke_request(http: &reqwest::Client, base: &str, token: &str, hint: &str) -> reqwest::RequestBuilder {
+    http.post(format!("{base}/o/revoke_token/")).form(&[
+        ("token", token),
+        ("token_type_hint", hint),
+        ("client_id", CLIENT_ID),
+    ])
 }
 
 /// A task to add, as the window sends it.
@@ -263,6 +285,8 @@ impl From<Error> for Failure {
 }
 
 struct Pending {
+    /// `forgotten()` when it started: signed out meanwhile, don't save.
+    epoch: u64,
     device_code: String,
     link: String,
     interval: Duration,
@@ -323,7 +347,7 @@ impl Vtodo {
     }
 
     /// Approved: learn who this is (tasks get assigned to them) and keep it.
-    async fn finish(&self, response: TokenResponse) -> Result<Tokens> {
+    async fn finish(&self, response: TokenResponse, epoch: u64) -> Result<Tokens> {
         let me: Me = self
             .http
             .get(format!("{}/api/v1/me/", self.base))
@@ -340,6 +364,10 @@ impl Vtodo {
             user_id: me.id,
             username: me.username,
         };
+        let _one = self.refreshing.lock().await;
+        if forgotten(&self.store.path) != epoch {
+            bail!("signed out while connecting");
+        }
         self.store.save(&tokens)?;
         Ok(tokens)
     }
@@ -354,6 +382,7 @@ impl Vtodo {
         // Held until the new tokens are saved: a second caller waits here,
         // then finds them, instead of spending the old refresh token again.
         let _one = self.refreshing.lock().await;
+        let epoch = forgotten(&self.store.path);
         // Someone else may have refreshed while this waited.
         let current = self.store.load().ok_or(Error::NotConnected)?;
         if current.fresh(now()) && stale != Some(current.access_token.as_str()) {
@@ -377,6 +406,11 @@ impl Vtodo {
                 return Err(Error::NotConnected);
             };
             let tokens = current.refreshed(body, now());
+            // Forgotten while the refresh was out (a revoked vChat device
+            // doesn't wait for this lock): don't bring the tokens back.
+            if forgotten(&self.store.path) != epoch {
+                return Err(Error::NotConnected);
+            }
             if self.store.save(&tokens).is_err() {
                 self.store.clear();
                 return Err(Error::Other("Couldn't save the vTodo connection. Connect it again from You.".into()));
@@ -434,6 +468,25 @@ impl Vtodo {
         response.json().await.map_err(|_| Error::Other("vTodo sent something unexpected".into()))
     }
 
+    /// Disconnect (or sign out of vChat): forget the tokens and ask vTodo to
+    /// revoke them, best effort (offline, they're still gone from here).
+    /// Holds the refresh lock throughout, so a refresh on its way can't save
+    /// them again or spend the refresh token being revoked.
+    pub async fn disconnect(&self) {
+        let _one = self.refreshing.lock().await;
+        *self.pending.lock().await = None;
+        let tokens = self.store.load();
+        bump(&self.store.path);
+        self.store.clear();
+        if let Some(tokens) = tokens {
+            let (token, hint) = match tokens.refresh_token {
+                Some(refresh) => (refresh, "refresh_token"),
+                None => (tokens.access_token, "access_token"),
+            };
+            let _ = revoke_request(&self.http, &self.base, &token, hint).send().await;
+        }
+    }
+
     async fn add_task(&self, task: &NewTask) -> Result<i64, Error> {
         let user = self.store.load().ok_or(Error::NotConnected)?.user_id;
         let body = task_body(task, user).map_err(|e| Error::Other(e.to_string()))?;
@@ -480,8 +533,9 @@ pub struct ConnectStarted {
     expires_in: u64,
 }
 
-/// Get a code from vTodo and open its approval page in the browser. Then
-/// call `vtodo_connect_wait`.
+/// Get a code from vTodo for the sheet to show. The browser opens only when
+/// the person taps "Open vTodo to approve" (`vtodo_connect_open`). Then call
+/// `vtodo_connect_wait`.
 #[tauri::command]
 pub async fn vtodo_connect_start(window: WebviewWindow, vtodo: State<'_, Vtodo>) -> Result<ConnectStarted, Failure> {
     main_window(&window)?;
@@ -490,12 +544,12 @@ pub async fn vtodo_connect_start(window: WebviewWindow, vtodo: State<'_, Vtodo>)
         .await
         .map_err(|_| failure("Couldn't reach vTodo. Check your connection and try again."))?;
     *vtodo.pending.lock().await = Some(Pending {
+        epoch: forgotten(&vtodo.store.path),
         device_code: started.device_code,
         link: started.verification_uri_complete.clone(),
         interval: Duration::from_secs(started.interval.max(1)),
         deadline: Instant::now() + Duration::from_secs(started.expires_in),
     });
-    let _ = crate::open(&window, &started.verification_uri_complete);
     Ok(ConnectStarted {
         user_code: started.user_code,
         link: started.verification_uri_complete,
@@ -527,12 +581,12 @@ pub async fn vtodo_connect_wait(window: WebviewWindow, vtodo: State<'_, Vtodo>) 
     main_window(&window)?;
     let mut slower = Duration::ZERO;
     loop {
-        let Some((code, interval, deadline)) = vtodo
+        let Some((code, interval, deadline, epoch)) = vtodo
             .pending
             .lock()
             .await
             .as_ref()
-            .map(|p| (p.device_code.clone(), p.interval, p.deadline))
+            .map(|p| (p.device_code.clone(), p.interval, p.deadline, p.epoch))
         else {
             return Ok(ConnectResult::Cancelled);
         };
@@ -564,7 +618,7 @@ pub async fn vtodo_connect_wait(window: WebviewWindow, vtodo: State<'_, Vtodo>) 
             Poll::Denied => return Ok(ConnectResult::Denied),
             Poll::Approved(response) => {
                 let tokens = vtodo
-                    .finish(response)
+                    .finish(response, epoch)
                     .await
                     .map_err(|_| failure("Approved, but couldn't finish connecting. Try again."))?;
                 return Ok(ConnectResult::Connected {
@@ -588,11 +642,7 @@ pub async fn vtodo_connect_cancel(window: WebviewWindow, vtodo: State<'_, Vtodo>
 #[tauri::command]
 pub async fn vtodo_disconnect(window: WebviewWindow, vtodo: State<'_, Vtodo>) -> Result<(), Failure> {
     main_window(&window)?;
-    if let Some(tokens) = vtodo.store.load() {
-        vtodo.store.clear();
-        let token = tokens.refresh_token.unwrap_or(tokens.access_token);
-        let _ = revoke_request(&vtodo.http, &vtodo.base, &token).send().await;
-    }
+    vtodo.disconnect().await;
     Ok(())
 }
 
@@ -910,11 +960,14 @@ mod tests {
         let dir = temp_dir("me");
         let vtodo = Vtodo::with_base(&dir, base).unwrap();
         let tokens = vtodo
-            .finish(TokenResponse {
-                access_token: "a1".into(),
-                expires_in: Some(3600),
-                refresh_token: Some("r1".into()),
-            })
+            .finish(
+                TokenResponse {
+                    access_token: "a1".into(),
+                    expires_in: Some(3600),
+                    refresh_token: Some("r1".into()),
+                },
+                forgotten(&vtodo.store.path),
+            )
             .await
             .unwrap();
         assert_eq!((tokens.user_id, tokens.username.as_str()), (7, "avery"));
@@ -934,6 +987,68 @@ mod tests {
         assert!(matches!(result, Err(Error::NotConnected)));
         assert!(seen.lock().unwrap()[0].starts_with("POST /o/token/"), "no API call with a stale token");
         assert!(vtodo.store.load().is_none(), "forgotten");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revoke_request_names_the_refresh_token() {
+        let http = reqwest::Client::new();
+        let request = revoke_request(&http, "https://vtodo.test", "r1", "refresh_token").build().unwrap();
+        assert_eq!(request.url().as_str(), "https://vtodo.test/o/revoke_token/");
+        assert_eq!(body_of(&request), "token=r1&token_type_hint=refresh_token&client_id=vchat");
+    }
+
+    #[tokio::test]
+    async fn disconnect_forgets_and_revokes_the_refresh_token() {
+        let (base, seen) = serve(vec![(200, "")]);
+        let dir = temp_dir("disconnect");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        vtodo.store.save(&tokens("a1", now() + 3000)).unwrap();
+        vtodo.disconnect().await;
+        assert!(vtodo.store.load().is_none());
+        assert!(seen.lock().unwrap()[0].ends_with("token=r1&token_type_hint=refresh_token&client_id=vchat"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_lands_after_sign_out_isnt_saved() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = temp_dir("late");
+        let vtodo = Vtodo::with_base(&dir, base).unwrap();
+        vtodo.store.save(&tokens("a1", now() + 10)).unwrap();
+        // vTodo answers the refresh only after vChat has signed out (a
+        // revoked device forgets without waiting for the refresh lock).
+        let gone = dir.clone();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut content = vec![0; length];
+            reader.read_exact(&mut content).unwrap();
+            forget(&gone);
+            let body = r#"{"access_token":"a2","expires_in":3600,"refresh_token":"r2"}"#;
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let result: Result<Vec<Workspace>, Error> = vtodo.get_json("/api/v1/workspaces/", None).await;
+        assert!(matches!(result, Err(Error::NotConnected)));
+        assert!(vtodo.store.load().is_none(), "not brought back");
         let _ = std::fs::remove_dir_all(dir);
     }
 
