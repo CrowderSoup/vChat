@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         // ML Kit entity extraction needs 23; the app is 24.
-        minSdk = 24
+        minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
     }
 
