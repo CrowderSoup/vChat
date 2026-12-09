@@ -1,9 +1,12 @@
 //! While the app is on screen: a server-sent-events connection that says
 //! "something arrived", so it syncs at once. While it's open the server
 //! doesn't use FCM for this device; so it's closed the moment the app is
-//! hidden (`set(false)`), and push takes over.
+//! hidden (`set(false)`), and push takes over. The same stream brings
+//! `delivered` (✓✓ for your messages) and `typing` (someone else in a chat),
+//! which only ever arrive this way.
 
 use crate::session::Store as SessionStore;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,6 +14,40 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 static RUNNING: Mutex<Option<watch::Sender<bool>>> = Mutex::new(None);
+
+/// Your messages that reached everyone in a group (✓✓).
+#[derive(Deserialize)]
+struct Delivered {
+    group_id: String,
+    ids: Vec<String>,
+}
+
+/// Someone else in a group is typing.
+#[derive(Deserialize)]
+struct Typing {
+    group_id: String,
+    handle: String,
+}
+
+#[derive(Clone, Serialize)]
+struct TypingEvent {
+    chat: String,
+    handle: String,
+}
+
+/// One server-sent event: its name and its data (lines joined).
+fn parse(event: &str) -> Option<(&str, String)> {
+    let mut name = None;
+    let mut data = Vec::new();
+    for line in event.lines() {
+        if let Some(value) = line.strip_prefix("event:") {
+            name = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.trim_start());
+        }
+    }
+    name.map(|n| (n, data.join("\n")))
+}
 
 /// Start or stop the live connection.
 pub fn set(app: &AppHandle, data_dir: PathBuf, on: bool) {
@@ -67,8 +104,20 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
                             pending.push_str(&String::from_utf8_lossy(&bytes));
                             while let Some(end) = pending.find("\n\n") {
                                 let event: String = pending.drain(..end + 2).collect();
-                                if event.lines().any(|l| l.trim() == "event: wake") {
-                                    crate::sync_and_emit(&app, data_dir.clone());
+                                match parse(&event) {
+                                    Some(("wake", _)) => crate::sync_and_emit(&app, data_dir.clone()),
+                                    Some(("delivered", data)) => {
+                                        if let Ok(d) = serde_json::from_str::<Delivered>(&data) {
+                                            crate::mark_delivered(&app, data_dir.clone(), d.group_id, d.ids);
+                                        }
+                                    }
+                                    // Straight to the window: nothing to store.
+                                    Some(("typing", data)) => {
+                                        if let Ok(t) = serde_json::from_str::<Typing>(&data) {
+                                            let _ = app.emit("vchat-typing", TypingEvent { chat: t.group_id, handle: t.handle });
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -87,5 +136,20 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
             _ = tokio::time::sleep(wait) => {}
         }
         let _ = app.emit("vchat-live", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn events_parse() {
+        assert_eq!(parse("event: wake\ndata: {}\n\n"), Some(("wake", "{}".to_string())));
+        assert_eq!(
+            parse("event: typing\ndata: {\"group_id\":\"g\",\"handle\":\"AveryQuinn\"}\n\n"),
+            Some(("typing", r#"{"group_id":"g","handle":"AveryQuinn"}"#.to_string()))
+        );
+        assert_eq!(parse(": ping\n\n"), None);
     }
 }

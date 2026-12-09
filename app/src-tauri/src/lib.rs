@@ -429,6 +429,19 @@ async fn auto_save(app: &AppHandle, dir: PathBuf, events: &[Event]) {
     }
 }
 
+/// The server says these messages of yours reached everyone: mark them ✓✓
+/// and tell the window.
+pub(crate) fn mark_delivered(app: &AppHandle, dir: PathBuf, chat: String, ids: Vec<String>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(events) = blocking(dir, move |client| client.mark_delivered(Some(&chat), &ids)).await {
+            if !events.is_empty() {
+                let _ = app.emit("vchat-changed", events);
+            }
+        }
+    });
+}
+
 /// Flush the outbox in the background, then tell the window.
 fn flush_and_emit(app: &AppHandle, dir: PathBuf) {
     let app = app.clone();
@@ -502,6 +515,18 @@ async fn send(
     .await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
+}
+
+/// "I'm typing" in a chat, for the others' open apps. The window calls this
+/// at most every few seconds while you type, and not at all when "Show when
+/// I'm typing" is off. Best effort: no error if it doesn't get there.
+#[tauri::command]
+async fn typing(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    if let Some(session) = state.store.load() {
+        let _ = state.api.typing(&session.token, &chat).await;
+    }
+    Ok(())
 }
 
 // --- spaces, channels, photos (M4) --------------------------------------------
@@ -1061,6 +1086,7 @@ pub fn run() {
             messages,
             start_dm,
             send,
+            typing,
             retry,
             sync_now,
             set_live,

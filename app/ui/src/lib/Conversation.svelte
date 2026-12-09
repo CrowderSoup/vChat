@@ -1,8 +1,11 @@
 <script lang="ts">
   // Design screens 5 (a DM) and 6 (a channel). Sending shows a clock (in the
-  // outbox), then one check once the server has it; a failed message is
-  // outlined in red, tap to retry. In a channel: who sent what, and
-  // @mentions of you get a teal edge. Photos load (decrypt) when shown.
+  // outbox), then one check once the server has it, two once it's on a
+  // device of everyone else in the chat (never "read": there are no read
+  // receipts). A failed message is outlined in red, tap to retry. In a
+  // channel: who sent what, and @mentions of you get a teal edge. Photos
+  // load (decrypt) when shown. Someone typing shows as dots at the bottom
+  // (UI pass screen 5).
   // Design screens 7–9: swipe a bubble toward the middle (or long-press →
   // Reply) to quote it; pick several photos and they wait in a tray above
   // the composer, then go as one message with the text as their caption.
@@ -23,6 +26,7 @@
     quoteOf,
     sharedPhoto,
     thumbnail,
+    showTyping,
     type Chat,
     type Draft,
     type SharedImage,
@@ -35,6 +39,7 @@
     messages,
     me,
     spaceTitle,
+    typingName = null,
     onback,
     onsent,
     oninfo,
@@ -46,6 +51,8 @@
     messages: Message[];
     me: string;
     spaceTitle: string | null;
+    /** Who's typing here right now, if anyone ("Avery"). */
+    typingName?: string | null;
     onback: () => void;
     onsent: (m: Message) => void;
     oninfo: () => void;
@@ -343,6 +350,24 @@
     return () => observer.disconnect();
   });
 
+  // "I'm typing" at most every 4 s while there's text and it's being
+  // edited; the others' dots last 6 s after the last one. Never when the
+  // setting is off.
+  let typedAt = 0;
+  let typedChat = '';
+  function typed() {
+    if (!text.trim() || !showTyping()) return;
+    const now = Date.now();
+    if (typedChat === chat.id && now - typedAt < 4000) return;
+    typedAt = now;
+    typedChat = chat.id;
+    call('typing', { chat: chat.id }).catch(() => {});
+  }
+  $effect(() => {
+    // Dots appearing at the bottom: keep them in view if you're there.
+    if (typingName && atBottom) tick().then(() => toBottom());
+  });
+
   async function send(event: SubmitEvent) {
     event.preventDefault();
     if (busy || loadingTray > 0) return;
@@ -352,6 +377,7 @@
     error = '';
     const chatId = chat.id;
     const replyId = replying?.id ?? null;
+    typedAt = 0; // their dots went with the message: typing again shows at once
     const link = card && body.includes(card.url) ? card : null;
     text = '';
     try {
@@ -581,7 +607,11 @@
             Didn't send · Tap to retry <Icon name="refresh" size={12} />
           {:else}
             {time(m.sent_at)}
-            {#if m.outgoing}<Icon name="check" size={12} />{/if}
+            {#if m.outgoing}
+              <span class="mark" role="img" aria-label={m.delivered ? 'Delivered' : 'Sent'}>
+                <Icon name={m.delivered ? 'check2' : 'check'} size={m.delivered ? 14 : 12} />
+              </span>
+            {/if}
           {/if}
         </span>
       </button>
@@ -599,7 +629,13 @@
       </div>
     {/if}
   {/each}
-  {#if messages.length === 0}
+  {#if typingName}
+    <div class="line typing-line" role="status">
+      <span class="typing" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="typing-word">{typingName} is typing…</span>
+    </div>
+  {/if}
+  {#if messages.length === 0 && !typingName}
     <p class="fine start">
       {channel ? `This is the start of #${chat.title}.` : `Say hi to ${chatName(chat)}.`} Only people in it can read it.
     </p>
@@ -699,6 +735,7 @@
       rows="1"
       placeholder={shown.length ? 'Add a caption' : `Message ${channel ? `#${chat.title}` : chatName(chat)}`}
       aria-label="Message"
+      oninput={typed}
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey && window.matchMedia('(pointer: fine)').matches) {
           e.preventDefault();
@@ -1231,6 +1268,60 @@
   }
   .start {
     margin: auto 20px;
+  }
+  .mark {
+    display: inline-flex;
+  }
+  .typing-line {
+    align-items: center;
+    gap: 8px;
+  }
+  .typing {
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+    padding: 12px 14px;
+    border-radius: 18px;
+    border-bottom-left-radius: 6px;
+    background: var(--card);
+    border: 1px solid var(--edge);
+    box-shadow: 0 1px 2px rgb(17 22 29 / 0.08);
+  }
+  .typing i {
+    display: block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ink-subtle);
+    animation: typing-blink 1.2s infinite;
+  }
+  .typing i:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+  .typing i:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+  @keyframes typing-blink {
+    0%,
+    60%,
+    100% {
+      opacity: 0.3;
+      transform: translateY(0);
+    }
+    30% {
+      opacity: 1;
+      transform: translateY(-2px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .typing i {
+      animation: none;
+      opacity: 0.6;
+    }
+  }
+  .typing-word {
+    font: 650 0.8125rem/1.2 var(--font-ui);
+    color: var(--ink-subtle);
   }
   .newer-wrap {
     position: relative;

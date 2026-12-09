@@ -1,6 +1,7 @@
 <script lang="ts">
   // Design screen 3: each space with its channels, then direct messages.
-  // Bold with a count when unread; a muted bell when notifications are down.
+  // Bold with a count when unread; a muted bell when notifications are down;
+  // "typing…" in teal while someone there is.
   import Icon from './Icon.svelte';
   import Logo from './Logo.svelte';
   import { chatName, when, type Chat, type ChatSummary } from './backend.ts';
@@ -9,11 +10,14 @@
     summaries,
     spaces,
     me,
+    typing = {},
     onopen,
     onnew,
   }: {
     summaries: ChatSummary[];
     spaces: Chat[];
+    /** Chat id → who's typing there. */
+    typing?: Record<string, string>;
     me: string;
     onopen: (chat: string) => void;
     onnew: () => void;
@@ -52,7 +56,11 @@
           {s.chat.kind === 'channel' ? s.chat.title : chatName(s.chat)}
           {#if s.chat.notify !== 'all'}<Icon name="bell-off" size={13} />{/if}
         </span>
-        <span class="meta">{preview(s)}</span>
+        {#if typing[s.chat.id]}
+          <span class="meta typing-meta" aria-label="{typing[s.chat.id]} is typing">typing…</span>
+        {:else}
+          <span class="meta">{preview(s)}</span>
+        {/if}
       </span>
       <span class="side">
         {#if s.last}<span>{when(s.last.sent_at)}</span>{/if}
@@ -127,6 +135,11 @@
   .row.unread .meta {
     color: var(--ink-soft);
     font-weight: 600;
+  }
+  .row .meta.typing-meta {
+    color: var(--teal);
+    font-style: italic;
+    font-weight: 700;
   }
   .badge {
     flex: none;

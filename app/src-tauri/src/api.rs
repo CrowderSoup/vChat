@@ -199,6 +199,21 @@ impl Api {
         })
     }
 
+    /// "I'm typing" in a group (base64 id), for the others' open apps. The
+    /// server keeps nothing; a lost one just means no dots. Short timeout:
+    /// a stale one is worse than none.
+    pub async fn typing(&self, token: &str, group_id: &str) -> Result<()> {
+        self.http
+            .post(self.url("/api/typing"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "group_id": group_id }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("couldn't reach vChat")?;
+        Ok(())
+    }
+
     pub async fn sign_out(&self, token: &str) -> Result<()> {
         self.http
             .post(self.url("/api/devices/current/sign-out"))

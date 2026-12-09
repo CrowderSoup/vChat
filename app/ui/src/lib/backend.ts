@@ -47,6 +47,8 @@ export type Message = {
   sent_at: number;
   outgoing: boolean;
   state: "pending" | "sent" | "failed";
+  /** Outgoing: on a device of everyone else in the chat (✓✓). Never "read". */
+  delivered: boolean;
   mentions: string[];
   /** The first photo; `photos` has them all (one for a single photo). */
   photo: PhotoRef | null;
@@ -138,6 +140,7 @@ type Commands = {
     },
     Message,
   ];
+  typing: [{ chat: string }, null];
   link_preview: [{ url: string }, LinkPage | null];
   open_web: [{ url: string }, null];
   retry: [{ message: string }, null];
@@ -205,6 +208,37 @@ export async function onChanged(callback: () => void): Promise<() => void> {
   }
   fakeListeners.add(callback);
   return () => fakeListeners.delete(callback);
+}
+
+/** Someone else is typing in a chat (only while the app is open). */
+export type Typing = { chat: string; handle: string };
+
+/** Called when someone in a chat is typing (the server's live signal). */
+export async function onTyping(
+  callback: (typing: Typing) => void,
+): Promise<() => void> {
+  if (inTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<Typing>("vchat-typing", (e) => callback(e.payload));
+  }
+  fakeTyping.add(callback);
+  return () => fakeTyping.delete(callback);
+}
+
+/** "Show when I'm typing" (on unless turned off), kept on this device. */
+const SHOW_TYPING = "vchat-show-typing";
+export function showTyping(): boolean {
+  return typeof localStorage === "undefined" || localStorage.getItem(SHOW_TYPING) !== "off";
+}
+export function setShowTyping(on: boolean) {
+  localStorage.setItem(SHOW_TYPING, on ? "on" : "off");
+}
+
+/** Who's typing, as the chat shows it: the DM's display name for the other
+ * person, otherwise their handle. */
+export function typingName(chat: Chat, handle: string): string {
+  const peer = chat.kind === "dm" && chat.peer_handle?.toLowerCase() === handle.toLowerCase();
+  return peer && chat.title ? chat.title : handle;
 }
 
 /** The name a chat goes by: "#general" for a channel, else their display
@@ -519,6 +553,7 @@ let fakeSignedIn =
 let fakeGranted = false;
 let fakeCancelled = false;
 const fakeListeners = new Set<() => void>();
+const fakeTyping = new Set<(t: Typing) => void>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fakeChat: Chat = {
   id: "chat-avery",
@@ -558,6 +593,7 @@ const fakeMessages: Message[] = [
   sent_at: Date.now() - (ago as number) * minute,
   outgoing: outgoing as boolean,
   state: "sent",
+  delivered: true,
   mentions: [],
   photo: null,
   reactions: i === 0 ? [{ emoji: "❤️", handles: ["aaron"] }] : [],
@@ -623,10 +659,35 @@ function fakeQuote(replyTo: string | null | undefined) {
 }
 function fakeSending(message: Message): Message {
   fakeMessages.push(message);
+  const changed = () => fakeListeners.forEach((l) => l());
+  // ✓ when the server has it, ✓✓ when it's on her phone; then she types
+  // a reply.
   setTimeout(() => {
     message.state = "sent";
-    fakeListeners.forEach((l) => l());
+    changed();
   }, 1200);
+  setTimeout(() => {
+    message.delivered = true;
+    changed();
+    fakeTyping.forEach((l) => l({ chat: message.chat, handle: "AveryQuinn" }));
+  }, 3000);
+  setTimeout(() => {
+    fakeMessages.push({
+      id: `m${fakeMessages.length}`,
+      chat: message.chat,
+      sender_handle: "AveryQuinn",
+      body: "👍",
+      kind: "text",
+      sent_at: Date.now(),
+      outgoing: false,
+      state: "sent",
+      delivered: false,
+      mentions: [],
+      photo: null,
+      reactions: [],
+    });
+    changed();
+  }, 6500);
   return message;
 }
 let fakeUnread = 1;
@@ -769,6 +830,7 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         sent_at: Date.now(),
         outgoing: true,
         state: "pending",
+        delivered: false,
         mentions: [],
         photo: refs[0],
         photos: refs,
@@ -786,6 +848,7 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         sent_at: Date.now(),
         outgoing: true,
         state: "pending",
+        delivered: false,
         mentions: [],
         photo: null,
         link: (args as { link?: LinkPreview | null }).link ?? null,
@@ -793,6 +856,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         ...fakeQuote((args as { reply_to?: string | null }).reply_to),
       });
     }
+    case "typing":
+      return null;
     default:
       return null;
   }

@@ -21,6 +21,8 @@
     <path d="M4 12l16-8-6 16-2.5-6.5z" /><path d="M11.5 13.5L20 4" />
   {:else if name === 'check'}
     <path d="M5 12.5l4.5 4.5L19 7.5" />
+  {:else if name === 'check2'}
+    <path d="M2.5 12.5l4.5 4.5L16.5 7.5" /><path d="M11.5 16.5l.5.5L21.5 7.5" />
   {:else if name === 'clock'}
     <circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
   {:else if name === 'refresh'}
