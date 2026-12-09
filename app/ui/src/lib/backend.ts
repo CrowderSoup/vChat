@@ -110,6 +110,16 @@ export type Shared = {
   photos: string[];
   skipped: number;
 };
+/** What the phone's model found in a message (lib/suggest.ts). */
+export type Extracted = { entities: import('./suggest.ts').Entity[]; ready: boolean };
+export type VtodoStatus = { connected: boolean; username: string | null };
+export type VtodoConnectResult =
+  | { result: 'connected'; username: string }
+  | { result: 'denied' }
+  | { result: 'expired' }
+  | { result: 'cancelled' };
+export type VtodoWorkspace = { id: number; name: string; kind: string; can_write: boolean };
+export type VtodoProject = { id: number; name: string };
 export type ChatSummary = {
   chat: Chat;
   last: Message | null;
@@ -184,6 +194,32 @@ type Commands = {
   link_status: [Record<string, never>, LinkStatus];
   approve_device: [{ device: string }, null];
   reject_device: [{ device: string }, null];
+  // Suggested actions (lib/suggest.ts, ActionChips.svelte).
+  extract_entities: [{ text: string; reference_time_ms: number }, Extracted];
+  open_calendar: [
+    {
+      title: string;
+      begin_ms: number | null;
+      end_ms: number | null;
+      all_day: boolean;
+      location: string | null;
+      description: string | null;
+    },
+    null,
+  ];
+  open_map: [{ address: string }, null];
+  vtodo_status: [Record<string, never>, VtodoStatus];
+  vtodo_connect_start: [Record<string, never>, SignInStarted];
+  vtodo_connect_open: [Record<string, never>, null];
+  vtodo_connect_wait: [Record<string, never>, VtodoConnectResult];
+  vtodo_connect_cancel: [Record<string, never>, null];
+  vtodo_disconnect: [Record<string, never>, null];
+  vtodo_workspaces: [Record<string, never>, VtodoWorkspace[]];
+  vtodo_projects: [{ workspace: number }, VtodoProject[]];
+  vtodo_add_task: [
+    { workspace: number; project: number | null; title: string; notes: string; due: string | null },
+    number,
+  ];
 };
 
 const inTauri =
@@ -584,6 +620,10 @@ const fakeMessages: Message[] = [
   ["AveryQuinn", "Are we still doing tacos tonight?", 6, false],
   ["aaron", "Yes! I'll grab tortillas on the way home", 5, true],
   ["AveryQuinn", "Perfect. Also 10 miles Saturday?", 3, false],
+  // Suggested actions (design screen 13).
+  ["AveryQuinn", "Mom invited us for dinner Saturday at 6", 2.5, false],
+  ["AveryQuinn", "Also can you grab dog food on the way home?", 1.5, false],
+  ["AveryQuinn", "Vet moved to 2140 Oak St, same time", 0.5, false],
 ].map(([sender, body, ago, outgoing], i) => ({
   id: `m${i}`,
   chat: fakeChat.id,
@@ -691,6 +731,34 @@ function fakeSending(message: Message): Message {
   return message;
 }
 let fakeUnread = 1;
+let fakeVtodo: string | null = null;
+let fakeVtodoCancelled = false;
+
+/** Stands in for ML Kit in the browser: a weekday "at 6", a street address. */
+function fakeExtract(text: string, reference: number): Extracted {
+  const entities: Extracted['entities'] = [];
+  const day = /\b(sun|mon|tues|wednes|thurs|fri|satur)day(?: at (\d{1,2})(?::(\d\d))?)?/i.exec(text);
+  if (day) {
+    const names = ['sun', 'mon', 'tues', 'wednes', 'thurs', 'fri', 'satur'];
+    const date = new Date(reference);
+    const ahead = (names.indexOf(day[1].toLowerCase()) - date.getDay() + 7) % 7;
+    date.setDate(date.getDate() + ahead);
+    const hour = day[2] ? Number(day[2]) : 0;
+    date.setHours(hour && hour < 8 ? hour + 12 : hour, Number(day[3] ?? 0), 0, 0);
+    entities.push({
+      type: 'datetime',
+      start: day.index,
+      end: day.index + day[0].length,
+      text: day[0],
+      datetime_ms: date.getTime(),
+      granularity: day[2] ? 'hour' : 'day',
+    });
+  }
+  const street = /\b\d{2,5} [A-Z][a-z]+ (?:St|Ave|Rd|Blvd|Dr|Ln|Way|Ct)\b\.?/.exec(text);
+  if (street)
+    entities.push({ type: 'address', start: street.index, end: street.index + street[0].length, text: street[0] });
+  return { entities, ready: true };
+}
 
 async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
   const user = { handle: "aaron", display_name: "Aaron" };
@@ -756,7 +824,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
     case "start_dm":
       return fakeChat;
     case "platform":
-      return "linux";
+      // ?android in the browser: lay out as the phone (calendar chips too).
+      return new URLSearchParams(location.search).has("android") ? "android" : "linux";
     case "font_scale":
       // ?scale=1.3 in the browser stands in for Android's font size.
       return Number(new URLSearchParams(location.search).get("scale")) || 1;
@@ -775,10 +844,49 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
     case "open_web":
     case "drop_share":
     case "opened_chat":
+    case "open_map":
+    case "open_calendar":
       return null;
     case "take_share":
       // Nothing is ever shared into the browser stand-in.
       return null;
+    case "extract_entities":
+      return fakeExtract(a.text, Number((args as { reference_time_ms: number }).reference_time_ms));
+    case "vtodo_status":
+      return { connected: !!fakeVtodo, username: fakeVtodo };
+    case "vtodo_connect_start":
+      fakeVtodoCancelled = false;
+      return {
+        user_code: "KHQ-4TZ",
+        link: "https://vtodo.crowdersoup.com/o/device/?user_code=KHQ-4TZ",
+        expires_in: 600,
+      };
+    case "vtodo_connect_wait":
+      await sleep(2000);
+      if (fakeVtodoCancelled) return { result: "cancelled" };
+      fakeVtodo = "aaron";
+      return { result: "connected", username: fakeVtodo };
+    case "vtodo_connect_cancel":
+      fakeVtodoCancelled = true;
+      return null;
+    case "vtodo_disconnect":
+      fakeVtodo = null;
+      return null;
+    case "vtodo_workspaces":
+      return [
+        { id: 1, name: "Personal", kind: "personal", can_write: true },
+        { id: 2, name: "Household", kind: "shared", can_write: true },
+      ];
+    case "vtodo_projects":
+      return Number(a.workspace) === 2
+        ? [
+            { id: 21, name: "Errands" },
+            { id: 22, name: "House projects" },
+          ]
+        : [{ id: 11, name: "Running" }];
+    case "vtodo_add_task":
+      await sleep(400);
+      return 42;
     case "waiting":
       return [];
     case "link_status":

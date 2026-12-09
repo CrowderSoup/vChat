@@ -60,5 +60,6 @@ pub fn forget(data_dir: &Path) {
         let _ = std::fs::remove_file(data_dir.join(format!("{DB_FILE}{suffix}")));
     }
     keys::delete(data_dir);
+    crate::vtodo::forget(data_dir);
     let _ = SessionStore::new(data_dir).clear();
 }

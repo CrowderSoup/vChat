@@ -1,0 +1,15 @@
+[package]
+name = "tauri-plugin-vchat-actions"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "vChat's suggested actions on Android: on-device entity extraction (ML Kit), the calendar's new-event screen, Maps."
+# Tauri finds the plugin's Android library through `links`.
+links = "tauri-plugin-vchat-actions"
+
+[dependencies]
+tauri = { version = "=2.12.5", features = [] }
+serde = { version = "=1.0.228", features = ["derive"] }
+
+[build-dependencies]
+tauri-plugin = { version = "=2.7.4", features = ["build"] }

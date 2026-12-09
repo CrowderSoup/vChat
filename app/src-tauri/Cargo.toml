@@ -25,6 +25,8 @@ log = "0.4"
 base64 = "0.22"
 reqwest = { version = "=0.11.27", default-features = false, features = ["rustls-tls", "json"] }
 tauri-plugin-vchat-push = { path = "../plugins/push" }
+# Suggested actions: on-device entity extraction, calendar, Maps (Android).
+tauri-plugin-vchat-actions = { path = "../plugins/actions" }
 # The client core: MLS, the server's API, local storage (core/crates/vchat-core).
 vchat-core = { path = "../../core/crates/vchat-core" }
 openmls_traits = "=0.6.0"

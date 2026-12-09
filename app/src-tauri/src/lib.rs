@@ -4,6 +4,7 @@
 //! the commands below, and Rust does the rest. Chats and messages come from
 //! the device's vChat core (core.rs), shared with the push service.
 
+mod actions;
 mod api;
 #[cfg(target_os = "android")]
 mod android_keys;
@@ -16,6 +17,7 @@ mod core;
 mod keys;
 mod live;
 mod session;
+mod vtodo;
 
 use api::{Api, Authed, LoginPoll};
 use serde::Serialize;
@@ -239,12 +241,18 @@ fn open_link(window: WebviewWindow, url: String) -> Result<(), Failure> {
 /// Sign this device out: the server forgets its token, and so does this
 /// device. Works offline too (the server side then waits for the admin).
 #[tauri::command]
-async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<Status, Failure> {
+async fn sign_out(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    vtodo: State<'_, vtodo::Vtodo>,
+) -> Result<Status, Failure> {
     main_window(&window)?;
     live::set(window.app_handle(), state.data_dir.clone(), false);
     if let Some(session) = state.store.load() {
         let _ = state.api.sign_out(&session.token).await;
     }
+    // vTodo too: revoked (best effort) and forgotten, before the rest goes.
+    vtodo.disconnect().await;
     let dir = state.data_dir.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || core::forget(&dir)).await;
     // Chat names live on in notifications and shortcuts otherwise, and
@@ -1047,7 +1055,8 @@ pub fn run() {
     init_logging();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_vchat_push::init());
+        .plugin(tauri_plugin_vchat_push::init())
+        .plugin(tauri_plugin_vchat_actions::init());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     builder
@@ -1065,6 +1074,7 @@ pub fn run() {
                 shared: std::sync::Mutex::new(Vec::new()),
                 staged: std::sync::Mutex::new(Default::default()),
             });
+            app.manage(vtodo::Vtodo::new(&dir)?);
             // FCM tokens change; refresh the server's copy on every start.
             if signed_in {
                 register_push(app.handle().clone());
@@ -1118,7 +1128,19 @@ pub fn run() {
             waiting,
             leave_chat,
             link_preview,
-            open_web
+            open_web,
+            actions::extract_entities,
+            actions::open_calendar,
+            actions::open_map,
+            vtodo::vtodo_status,
+            vtodo::vtodo_connect_start,
+            vtodo::vtodo_connect_open,
+            vtodo::vtodo_connect_wait,
+            vtodo::vtodo_connect_cancel,
+            vtodo::vtodo_disconnect,
+            vtodo::vtodo_workspaces,
+            vtodo::vtodo_projects,
+            vtodo::vtodo_add_task
         ])
         .run(tauri::generate_context!())
         .expect("error while running vChat");

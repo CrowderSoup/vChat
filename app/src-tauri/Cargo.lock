@@ -5449,6 +5449,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-vchat-actions"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
 name = "tauri-plugin-vchat-push"
 version = "0.1.0"
 dependencies = [
@@ -6062,6 +6071,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tauri-plugin-vchat-actions",
  "tauri-plugin-vchat-push",
  "tokio",
  "vchat-core",
