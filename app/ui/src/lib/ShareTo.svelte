@@ -3,7 +3,7 @@
   // chat in the share sheet's top row), so ask which chat it goes to.
   import ChatList from './ChatList.svelte';
   import Icon from './Icon.svelte';
-  import type { Chat, ChatSummary, SharedImage } from './backend.ts';
+  import type { Chat, ChatSummary } from './backend.ts';
 
   let {
     summaries,
@@ -11,6 +11,7 @@
     me,
     text,
     photos,
+    note,
     onpick,
     onnew,
     onclose,
@@ -19,15 +20,18 @@
     spaces: Chat[];
     me: string;
     text: string;
-    photos: SharedImage[];
+    /** How many photos (loaded once a chat is picked). */
+    photos: number;
+    /** Why some photos didn't come along, if they didn't. */
+    note: string;
     onpick: (chat: string) => void;
     onnew: () => void;
     onclose: () => void;
   } = $props();
 
   const what = $derived(
-    photos.length
-      ? `${photos.length === 1 ? '1 photo' : `${photos.length} photos`}${text ? ' and text' : ''}`
+    photos
+      ? `${photos === 1 ? '1 photo' : `${photos} photos`}${text ? ' and text' : ''}`
       : text,
   );
 </script>
@@ -40,9 +44,10 @@
     <button class="iconbtn" onclick={onclose} aria-label="Cancel"><Icon name="close" /></button>
   </div>
   <div class="what">
-    {#if photos.length}<img src={photos[0].url} alt="" />{/if}
+    {#if photos}<span class="icon"><Icon name="image" /></span>{/if}
     <span>{what}</span>
   </div>
+  {#if note}<p class="note copper" role="status">{note}</p>{/if}
   <div class="list">
     <ChatList {summaries} {spaces} {me} onopen={onpick} {onnew} />
   </div>
@@ -110,18 +115,25 @@
     color: var(--ink-soft);
     font-weight: 600;
   }
-  .what img {
+  .what .icon {
     width: 44px;
     height: 44px;
     border-radius: 8px;
-    object-fit: cover;
+    display: grid;
+    place-items: center;
     flex: none;
+    background: var(--teal-soft);
+    color: var(--teal);
   }
-  .what span {
+  .what span:not(.icon) {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+  }
+  .note {
+    flex: none;
+    margin: 0;
   }
   .list {
     overflow-y: auto;

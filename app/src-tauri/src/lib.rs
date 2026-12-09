@@ -244,7 +244,9 @@ async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<S
     }
     let dir = state.data_dir.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || core::forget(&dir)).await;
-    // Chat names live on in notifications and shortcuts otherwise.
+    // Chat names live on in notifications and shortcuts otherwise, and
+    // shared photos in the cache.
+    forget_shared(&state);
     let app = window.app_handle().clone();
     let _ = tauri::async_runtime::spawn_blocking(move || app.push().forget_chats()).await;
     state
@@ -433,23 +435,30 @@ async fn chats(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<
     blocking(state.data_dir.clone(), |client| client.chat_summaries()).await
 }
 
-/// A chat's messages; opening it marks it read (and clears its notification).
+/// A chat's messages; opening it marks it read.
 #[tauri::command]
 async fn messages(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<Vec<Message>, Failure> {
     main_window(&window)?;
-    let (info, messages) = blocking(state.data_dir.clone(), move |client| {
+    blocking(state.data_dir.clone(), move |client| {
         client.mark_read(&chat)?;
-        Ok((client.chat_info(&chat).ok(), client.messages(&chat)?))
+        client.messages(&chat)
     })
-    .await?;
-    if let Some(info) = info {
-        let app = window.app_handle().clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let name = info.title.clone().or(info.peer_handle.clone()).unwrap_or_default();
-            app.push().opened_chat(&info.id, &name, info.kind == "channel")
-        });
-    }
-    Ok(messages)
+    .await
+}
+
+/// The window opened a chat: clear its notification, and refresh its
+/// shortcut so chats you use show up in the share sheet. (Not on every
+/// reload of its messages.)
+#[tauri::command]
+async fn opened_chat(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    let info = blocking(state.data_dir.clone(), move |client| client.chat_info(&chat)).await?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = info.title.clone().or(info.peer_handle.clone()).unwrap_or_default();
+        app.push().opened_chat(&info.id, &name, info.kind == "channel")
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -718,12 +727,22 @@ async fn take_open_chat(window: WebviewWindow) -> Result<Option<String>, Failure
 }
 
 /// What another app shared into vChat, once: the chat picked in the share
-/// sheet (if any), text, and photos (paths for shared_photo).
+/// sheet (if any), text, and photos (paths for shared_photo). `skipped`:
+/// photos left out for being too big.
 #[derive(Serialize)]
 struct SharedIn {
     chat: Option<String>,
     text: String,
     photos: Vec<String>,
+    skipped: u32,
+}
+
+/// Delete the shared photos the window hasn't read (yet), and stop serving them.
+fn forget_shared(state: &AppState) {
+    let old = std::mem::take(&mut *state.shared.lock().unwrap_or_else(|e| e.into_inner()));
+    for path in old {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[tauri::command]
@@ -734,13 +753,27 @@ async fn take_share(window: WebviewWindow, state: State<'_, AppState>) -> Result
         .await
         .unwrap_or(None);
     let Some(shared) = shared else { return Ok(None) };
+    // A new share replaces one still waiting.
+    forget_shared(&state);
     *state.shared.lock().unwrap_or_else(|e| e.into_inner()) = shared.files.iter().map(PathBuf::from).collect();
     Ok(Some(SharedIn {
         chat: Some(shared.chat).filter(|c| !c.is_empty()),
         text: shared.text,
         photos: shared.files,
+        skipped: shared.skipped,
     }))
 }
+
+/// The share was cancelled ("Send to…" closed): delete its photos.
+#[tauri::command]
+fn drop_share(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), Failure> {
+    main_window(&window)?;
+    forget_shared(&state);
+    Ok(())
+}
+
+/// The most one shared photo may be (Kotlin copies no more than this).
+const SHARED_PHOTO_MAX: u64 = 15 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct SharedPhoto {
@@ -763,13 +796,19 @@ async fn shared_photo(window: WebviewWindow, state: State<'_, AppState>, path: S
         allowed.remove(at);
     }
     let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path);
+        let bytes = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > SHARED_PHOTO_MAX => Err(None),
+            _ => std::fs::read(&path).map_err(Some),
+        };
         let _ = std::fs::remove_file(&path);
         bytes
     })
     .await
     .map_err(|_| failure("Couldn't read the photo"))?
-    .map_err(|_| failure("Couldn't read the photo"))?;
+    .map_err(|e| match e {
+        None => failure("That photo is too big to send (15 MB at most)."),
+        Some(_) => failure("Couldn't read the photo"),
+    })?;
     Ok(SharedPhoto {
         mime: sniff_image(&bytes).into(),
         data: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -897,7 +936,9 @@ pub fn run() {
             set_live,
             take_open_chat,
             take_share,
+            drop_share,
             shared_photo,
+            opened_chat,
             font_scale,
             spaces,
             create_space,

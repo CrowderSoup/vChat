@@ -44,6 +44,9 @@ pub struct Shared {
     /// Absolute paths of the copied photos.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Photos left out for being too big.
+    #[serde(default)]
+    pub skipped: u32,
 }
 
 #[cfg(target_os = "android")]
@@ -110,7 +113,7 @@ impl<R: Runtime> Push<R> {
         self.handle
             .run_mobile_plugin::<Shared>("takeShare", ())
             .ok()
-            .filter(|s| !s.text.is_empty() || !s.files.is_empty())
+            .filter(|s| !s.text.is_empty() || !s.files.is_empty() || s.skipped > 0)
     }
 
     /// The chat was opened (and so read): drop its notification, and keep
@@ -127,7 +130,7 @@ impl<R: Runtime> Push<R> {
             .run_mobile_plugin::<serde::de::IgnoredAny>("openedChat", Args { chat, name, channel });
     }
 
-    /// Signed out: no chat notifications, kept lines or shortcuts left.
+    /// Signed out: no chat notifications, shortcuts or shared photos left.
     pub fn forget_chats(&self) {
         let _ = self.handle.run_mobile_plugin::<serde::de::IgnoredAny>("forgetChats", ());
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.app.RemoteInput
+import org.json.JSONObject
 
 /**
  * The notification's Reply and Mark as read buttons, and swiping it away.
@@ -27,12 +28,12 @@ class ReplyReceiver : BroadcastReceiver() {
                 PushBridge.ensureKeys()
                 when (intent.action) {
                     ACTION_REPLY -> if (!text.isNullOrEmpty()) {
-                        val sent = PushBridge.reply(dataDir, chat, text)
-                        if (sent) {
+                        val result = JSONObject(PushBridge.reply(dataDir, chat, text, Notifications.since(context, chat)))
+                        if (result.optBoolean("sent")) {
                             PushBridge.markRead(dataDir, chat)
                             // Keep the conversation up with your reply in it
                             // (design screen 10); opening the chat clears it.
-                            Notifications.replied(context, chat, text)
+                            Notifications.replied(context, chat, result.optJSONObject("notice"))
                         } else {
                             Notifications.replyFailed(context, notificationId)
                         }

@@ -14,6 +14,7 @@
     chatName,
     firstUrl,
     preparePhoto,
+    sharedPhoto,
     type Chat,
     type Draft,
     type SharedImage,
@@ -214,16 +215,32 @@
   // Photos shared into vChat, waiting to be sent (with the text as the
   // first one's caption). Kept per chat, so they don't follow you elsewhere.
   let tray = $state<(SharedImage & { chat: string })[]>([]);
+  let loadingTray = $state(0);
   const shown = $derived(tray.filter((t) => t.chat === chat.id));
   $effect(() => {
     if (!draft || draft.chat !== chat.id) return;
     const d = draft;
     untrack(() => {
       if (d.text) text = text.trim() ? `${text}\n${d.text}` : d.text;
-      tray = [...tray, ...d.photos.map((p) => ({ ...p, chat: d.chat }))];
+      if (d.note) error = d.note;
       ondraft();
+      loadShared(d.chat, d.photos);
     });
   });
+
+  /** One at a time, so only one photo's bytes are in flight at once. */
+  async function loadShared(chatId: string, paths: string[]) {
+    loadingTray += paths.length;
+    for (const path of paths) {
+      try {
+        tray = [...tray, { ...(await sharedPhoto(path)), chat: chatId }];
+      } catch (e) {
+        error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
+      } finally {
+        loadingTray -= 1;
+      }
+    }
+  }
 
   async function sendTray() {
     error = '';
@@ -378,6 +395,7 @@
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
   {#if uploading}<p class="fine">Encrypting and uploading the photo…</p>{/if}
+  {#if loadingTray > 0}<p class="fine">Getting the shared photos ready…</p>{/if}
   {#if card || cardLoading}
     <div class="draft-card">
       {#if card?.image}<img src="data:image/jpeg;base64,{card.image}" alt="" />{/if}
@@ -394,7 +412,7 @@
   {/if}
   {#if shown.length}
     <div class="tray" aria-label="Photos to send">
-      {#each shown as item, i (i)}
+      {#each shown as item (item.id)}
         <span class="thumb">
           <img src={item.url} alt="" />
           <button type="button" class="drop" onclick={() => (tray = tray.filter((t) => t !== item))} aria-label="Don't send this photo" disabled={uploading}>
@@ -421,7 +439,7 @@
         }
       }}
     ></textarea>
-    <button class="round send" type="submit" disabled={uploading || (!text.trim() && !shown.length)} aria-label="Send"><Icon name="send" /></button>
+    <button class="round send" type="submit" disabled={uploading || loadingTray > 0 || (!text.trim() && !shown.length)} aria-label="Send"><Icon name="send" /></button>
   </div>
 </form>
 

@@ -16,7 +16,7 @@ class VchatMessagingService : FirebaseMessagingService() {
         if (message.data["t"] != "wake") return
         val waiting = try {
             PushBridge.ensureKeys()
-            JSONObject(PushBridge.onWake(applicationInfo.dataDir))
+            JSONObject(PushBridge.onWake(applicationInfo.dataDir, Notifications.sinceJson(this)))
         } catch (e: Throwable) {
             Log.e(TAG, "wake failed", e)
             JSONObject()

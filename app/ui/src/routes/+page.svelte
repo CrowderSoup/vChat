@@ -13,10 +13,8 @@
     call,
     deviceName,
     onChanged,
-    sharedPhoto,
     type Chat,
     type Draft,
-    type SharedImage,
     type ChatSummary,
     type LinkStatus,
     type Message,
@@ -50,7 +48,8 @@
   let size = $state(typeof localStorage === 'undefined' ? 1 : textSize());
   // Shared from another app: waiting for a chat to be picked (sharing), or
   // headed for the open chat's composer (draft).
-  let sharing = $state<{ text: string; photos: SharedImage[] } | null>(null);
+  type Sharing = { text: string; photos: string[]; note: string };
+  let sharing = $state<Sharing | null>(null);
   let draft = $state<Draft | null>(null);
   function pickSize(value: number) {
     size = value;
@@ -99,34 +98,46 @@
   }
 
   /** Something was shared into vChat (Android's share sheet): straight to
-   * the chat picked there, else ask which chat. */
+   * the chat picked there, else ask which chat. The photos load once it's
+   * in the composer, one at a time. */
+  let takingShare = false;
   async function openFromShare() {
-    if (status?.state !== 'signed_in') return;
-    const shared = await call('take_share').catch(() => null);
-    if (!shared) return;
-    const photos: SharedImage[] = [];
-    for (const path of shared.photos) {
-      try {
-        photos.push(await sharedPhoto(path));
-      } catch {
-        // Skip the one that didn't come through.
+    // Start and coming to the front can both ask at once.
+    if (status?.state !== 'signed_in' || takingShare) return;
+    takingShare = true;
+    try {
+      const shared = await call('take_share').catch(() => null);
+      if (!shared) return;
+      const note =
+        shared.skipped === 0
+          ? ''
+          : shared.skipped === 1
+            ? "One photo was too big (over 15 MB, or 25 MB in all) or couldn't be read, so it was left out."
+            : `${shared.skipped} photos were too big (over 15 MB each, or 25 MB in all) or couldn't be read, so they were left out.`;
+      tab = 'chats';
+      newChat = false;
+      if (!shared.text && !shared.photos.length) {
+        syncError = note;
+        return;
       }
+      const content = { text: shared.text, photos: shared.photos, note };
+      if (shared.chat && summaries.some((s) => s.chat.id === shared.chat)) await shareTo(shared.chat, content);
+      else sharing = content;
+    } finally {
+      takingShare = false;
     }
-    if (!shared.text && !photos.length) {
-      syncError = "Couldn't open what was shared. Try sharing it again.";
-      return;
-    }
-    tab = 'chats';
-    newChat = false;
-    const content = { text: shared.text, photos };
-    if (shared.chat && summaries.some((s) => s.chat.id === shared.chat)) await shareTo(shared.chat, content);
-    else sharing = content;
   }
 
-  async function shareTo(chatId: string, content: { text: string; photos: SharedImage[] }) {
+  async function shareTo(chatId: string, content: Sharing) {
     sharing = null;
     draft = { chat: chatId, ...content };
     await open(chatId);
+  }
+
+  /** "Send to…" closed: its photos are deleted. */
+  function cancelShare() {
+    sharing = null;
+    call('drop_share').catch(() => {});
   }
 
   function setLive(on: boolean) {
@@ -258,6 +269,7 @@
     openChat = summary?.chat ?? null;
     settingsOpen = false;
     messages = openChat ? await call('messages', { chat: chatId }) : [];
+    if (openChat) call('opened_chat', { chat: chatId }).catch(() => {});
     summaries = summaries.map((s) => (s.chat.id === chatId ? { ...s, unread: 0 } : s));
   }
 
@@ -535,10 +547,11 @@
     {spaces}
     me={status.user.handle}
     text={sharing.text}
-    photos={sharing.photos}
+    photos={sharing.photos.length}
+    note={sharing.note}
     onpick={(chat) => sharing && shareTo(chat, sharing)}
-    onnew={() => ((sharing = null), (newChat = true))}
-    onclose={() => (sharing = null)}
+    onnew={() => (cancelShare(), (newChat = true))}
+    onclose={cancelShare}
   />
 {/if}
 

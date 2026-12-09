@@ -40,6 +40,7 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         // Before Rust opens the vChat core, which signs with this key.
         PushBridge.ensureKeys()
+        Notifications.cleanUp(activity)
         remember(activity.intent)
         // The WebView doesn't follow Android's font size on its own. Keep its
         // zoom at 100% (so it can never double up); the page asks for the
@@ -92,11 +93,14 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun remember(intent: Intent?) {
-        intent?.getStringExtra(Notifications.EXTRA_OPEN_CHAT)?.let {
+        // Reopened from Recents: Android hands back the intent that first
+        // started the task, an old share or notification tap. Not again.
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        intent.getStringExtra(Notifications.EXTRA_OPEN_CHAT)?.let {
             openChat = it
             intent.removeExtra(Notifications.EXTRA_OPEN_CHAT)
         }
-        if (intent != null && Sharing.isShare(intent)) {
+        if (Sharing.isShare(intent)) {
             Sharing.receive(activity, intent)
             // Taken: a recreated activity mustn't share it twice.
             intent.setAction(Intent.ACTION_MAIN)
@@ -113,6 +117,7 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
             result.put("chat", share?.optString("chat") ?: "")
             result.put("text", share?.optString("text") ?: "")
             result.put("files", share?.optJSONArray("files") ?: JSONArray())
+            result.put("skipped", share?.optInt("skipped") ?: 0)
             invoke.resolve(result)
         }.start()
     }
@@ -125,10 +130,12 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject())
     }
 
-    /** Signed out: drop every chat's notification, kept lines and shortcut. */
+    /** Signed out: drop every chat's notification and shortcut, and any
+     *  shared photos still in the cache. */
     @Command
     fun forgetChats(invoke: Invoke) {
         Notifications.forgetAll(activity)
+        Sharing.clear(activity)
         invoke.resolve(JSObject())
     }
 

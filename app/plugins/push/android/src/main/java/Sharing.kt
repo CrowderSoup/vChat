@@ -10,21 +10,27 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Text and photos shared into vChat from another app (design screen 12).
  * The photos are copied into the app's cache, since the other app's
  * permission to read them lasts only as long as this activity; Rust hands
- * them to the window (shared_photo), which deletes each once read.
+ * them to the window (shared_photo), which deletes each once read. At most
+ * 15 MB each and 25 MB in all; the rest are counted as skipped.
  */
 object Sharing {
     private const val TAG = "vChatPush"
     private const val MAX_PHOTOS = 10
-    private const val MAX_BYTES = 40L * 1024 * 1024
+    // The window holds each photo in memory (base64) to send it.
+    private const val MAX_BYTES = 15L * 1024 * 1024
+    private const val MAX_TOTAL = 25L * 1024 * 1024
     private const val MAX_TEXT = 20_000
 
     @Volatile private var copying: Thread? = null
-    @Volatile private var found: JSONObject? = null
+    // Taken once: the window asks on start and on coming to the front,
+    // which can overlap.
+    private val found = AtomicReference<JSONObject?>(null)
 
     fun isShare(intent: Intent?): Boolean =
         intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE
@@ -37,11 +43,15 @@ object Sharing {
         val uris = streams(intent)
         val type = intent.type ?: ""
         val app = context.applicationContext
-        found = null
+        found.set(null)
         val job = Thread {
             val files = JSONArray()
-            for (path in copy(app, uris, type)) files.put(path)
-            found = JSONObject().put("chat", chat).put("text", text).put("files", files)
+            val copied = copy(app, uris, type)
+            for (path in copied) files.put(path)
+            found.set(
+                JSONObject().put("chat", chat).put("text", text).put("files", files)
+                    .put("skipped", uris.size - copied.size),
+            )
         }
         copying = job
         job.start()
@@ -53,10 +63,13 @@ object Sharing {
             copying?.join(30_000)
         } catch (e: InterruptedException) {
         }
-        val share = found
-        found = null
-        copying = null
-        return share
+        return found.getAndSet(null)
+    }
+
+    /** Signed out: no shared photos left in the cache. */
+    fun clear(context: Context) {
+        found.set(null)
+        File(context.cacheDir, "shared").listFiles()?.forEach { it.delete() }
     }
 
     private fun streams(intent: Intent): List<Uri> {
@@ -82,10 +95,13 @@ object Sharing {
         dir.mkdirs()
         dir.listFiles()?.forEach { it.delete() }
         val paths = ArrayList<String>()
+        var room = MAX_TOTAL
         for ((i, uri) in uris.withIndex()) {
             try {
                 if (uri.scheme != "content") continue
-                if (uri.authority?.startsWith(context.packageName) == true) continue
+                val authority = uri.authority ?: continue
+                val owner = context.packageManager.resolveContentProvider(authority, 0)?.packageName
+                if (owner == context.packageName) continue
                 val type = context.contentResolver.getType(uri) ?: shareType
                 if (!type.startsWith("image/")) continue
                 val file = File(dir, "photo-$i-${System.currentTimeMillis()}")
@@ -99,7 +115,7 @@ object Sharing {
                             val n = from.read(buffer)
                             if (n < 0) break
                             total += n
-                            if (total > MAX_BYTES) {
+                            if (total > MAX_BYTES || total > room) {
                                 tooBig = true
                                 break
                             }
@@ -107,7 +123,12 @@ object Sharing {
                         }
                     }
                 }
-                if (tooBig || total == 0L) file.delete() else paths.add(file.absolutePath)
+                if (tooBig || total == 0L) {
+                    file.delete()
+                } else {
+                    room -= total
+                    paths.add(file.absolutePath)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "couldn't copy a shared photo", e)
             }

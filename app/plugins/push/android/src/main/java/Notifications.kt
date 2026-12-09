@@ -24,11 +24,11 @@ import org.json.JSONObject
 
 /**
  * One notification per chat, like a texting app (design screen 10): the
- * chat's unread messages stacked in a MessagingStyle, with a long-lived
- * shortcut per chat so it sits in Android's Conversations section and the
- * share sheet. The lines are kept per chat (SharedPreferences, the app's
- * private storage, never backed up) until the chat is read or the
- * notification dismissed, so each new message can repost the whole stack.
+ * chat's conversation in a MessagingStyle, with a long-lived shortcut per
+ * chat so it sits in Android's Conversations section and the share sheet.
+ * Rust supplies the lines from the encrypted database each time; all this
+ * keeps is, per chat with a notification up, the id of the message it
+ * starts at (no content), so the next post continues the same conversation.
  */
 object Notifications {
     private const val TAG = "vChatPush"
@@ -36,8 +36,10 @@ object Notifications {
     private const val GROUP = "vchat_chats"
     // Chat ids are positive hashes and test notices small positive numbers.
     private const val SUMMARY_ID = -7
-    private const val PREFS = "vchat_conversations"
-    private const val KEEP = 5
+    private const val PREFS = "vchat_notified"
+    // An earlier build kept message text here; it must not linger.
+    private const val OLD_PREFS = "vchat_conversations"
+    @Volatile private var cleaned = false
     const val EXTRA_OPEN_CHAT = "vchat_open_chat"
     // Matches res/xml/vchat_shortcuts.xml: chats offered in the share sheet.
     const val SHARE_CATEGORY = "com.crowdersoup.vchat.SHARE_TARGET"
@@ -159,43 +161,48 @@ object Notifications {
         }
     }
 
-    // --- the kept lines, per chat ---------------------------------------
+    // --- where each showing notification starts (ids only) ---------------
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    private fun load(context: Context, chat: String): JSONObject? =
-        prefs(context).getString(chat, null)?.let { try { JSONObject(it) } catch (e: Exception) { null } }
-
-    /** Add a line to the chat's stack (the last KEEP stay). */
-    @Synchronized
-    private fun append(context: Context, chat: String, name: String?, channel: Boolean?, line: JSONObject): JSONObject {
-        val convo = load(context, chat) ?: JSONObject()
-        if (name != null) convo.put("name", name)
-        if (channel != null) convo.put("channel", channel)
-        val old = convo.optJSONArray("lines") ?: JSONArray()
-        val lines = JSONArray()
-        for (i in maxOf(0, old.length() + 1 - KEEP) until old.length()) lines.put(old.get(i))
-        lines.put(line)
-        convo.put("lines", lines)
-        prefs(context).edit().putString(chat, convo.toString()).commit()
-        return convo
+    /** Delete what an earlier build stored (message text). Once per process. */
+    fun cleanUp(context: Context) {
+        if (cleaned) return
+        cleaned = true
+        try {
+            context.deleteSharedPreferences(OLD_PREFS)
+        } catch (e: Exception) {
+            Log.w(TAG, "couldn't delete old notification data", e)
+        }
     }
 
-    @Synchronized
-    private fun drop(context: Context, chat: String) {
-        prefs(context).edit().remove(chat).commit()
+    /** The message the chat's showing notification starts at, or "". */
+    fun since(context: Context, chat: String): String = prefs(context).getString(chat, null) ?: ""
+
+    /** All of them, as JSON (chat id → message id), for PushBridge.onWake. */
+    fun sinceJson(context: Context): String {
+        val out = JSONObject()
+        for ((chat, id) in prefs(context).all) if (id is String) out.put(chat, id)
+        return out.toString()
+    }
+
+    private fun forget(context: Context, chat: String) {
+        prefs(context).edit().remove(chat).apply()
     }
 
     // --- posting ---------------------------------------------------------
 
-    /** Post the chat's conversation from its kept lines. `quiet`: update it
-     *  without sound (your own reply). */
+    /** Post a chat's notice (background.rs Notice: name, channel, lines,
+     *  since). `quiet`: update it without sound (your own reply). */
     @SuppressLint("MissingPermission")
-    private fun postChat(context: Context, chat: String, convo: JSONObject, quiet: Boolean) {
+    private fun postChat(context: Context, notice: JSONObject, quiet: Boolean): Int? {
+        val chat = notice.optString("chat")
+        val lines = notice.optJSONArray("lines") ?: JSONArray()
+        if (chat.isEmpty() || lines.length() == 0) return null
         val manager = NotificationManagerCompat.from(context)
         val id = idFor(chat)
-        val name = convo.optString("name").ifEmpty { "vChat" }
-        val channel = convo.optBoolean("channel")
+        val name = notice.optString("name").ifEmpty { "vChat" }
+        val channel = notice.optBoolean("channel")
         val title = if (channel) "#$name" else name
 
         val me = Person.Builder().setName("You").setKey("me").build()
@@ -203,7 +210,6 @@ object Notifications {
         if (channel) style.setConversationTitle(title)
         style.setGroupConversation(channel)
         val people = HashMap<String, Person>()
-        val lines = convo.optJSONArray("lines") ?: JSONArray()
         var last = ""
         for (i in 0 until lines.length()) {
             val line = lines.optJSONObject(i) ?: continue
@@ -233,7 +239,7 @@ object Notifications {
             .setAutoCancel(true)
             .addAction(replyAction(context, chat, id))
             .addAction(readAction(context, chat, id))
-            // Swiped away: start the stack afresh next time (not read, though).
+            // Swiped away: start afresh next time (not read, though).
             .setDeleteIntent(broadcast(context, ReplyReceiver.ACTION_DISMISS, chat, id, mutable = false))
         // Tapping it opens this chat (PushPlugin.takeOpenChat).
         openIntent(context, chat)?.let {
@@ -243,7 +249,11 @@ object Notifications {
             manager.notify(id, builder.build())
         } catch (e: SecurityException) {
             Log.w(TAG, "notification permission missing", e)
+            return null
         }
+        val since = notice.optString("since")
+        if (since.isNotEmpty()) prefs(context).edit().putString(chat, since).apply()
+        return id
     }
 
     /** A notification that isn't a chat (a new device, a test). */
@@ -271,6 +281,12 @@ object Notifications {
         }
     }
 
+    private fun summaryShowing(context: Context): Boolean = try {
+        context.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == SUMMARY_ID }
+    } catch (e: Exception) {
+        false
+    }
+
     /** With two or more chats showing, Android bundles them under a summary. */
     @SuppressLint("MissingPermission")
     private fun summarize(context: Context, showing: Set<Int>, gone: Int?) {
@@ -285,15 +301,19 @@ object Notifications {
             Log.w(TAG, "couldn't list notifications", e)
         }
         if (gone != null) chats.remove(gone)
-        if (chats.size < 2) {
+        // Cancelling the summary takes the chats in its group with it, so it
+        // stays up (just updated) until the last chat's notification goes.
+        // It's first posted once two chats are showing.
+        if (chats.isEmpty()) {
             manager.cancel(SUMMARY_ID)
             return
         }
+        if (chats.size < 2 && !summaryShowing(context)) return
         val summary = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_vchat)
             .setColor(TEAL)
             .setContentTitle("vChat")
-            .setContentText("New messages in ${chats.size} chats")
+            .setContentText(if (chats.size == 1) "New messages" else "New messages in ${chats.size} chats")
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(lockScreen(context))
@@ -310,43 +330,32 @@ object Notifications {
         }
     }
 
-    /** Post what `json` holds ([Notice], background.rs): chat messages onto
-     *  their chat's stack, anything else on its own. */
+    /** Post what `json` holds ([Notice], background.rs): a chat's whole
+     *  conversation as one notification, anything else on its own. */
     fun show(context: Context, json: String) {
+        cleanUp(context)
         val items = try { JSONArray(json) } catch (e: Exception) { JSONArray() }
         if (items.length() == 0) return
         channel(context)
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
 
-        // Several messages for one chat in a wake: one post, all of them stacked.
-        val changed = LinkedHashMap<String, JSONObject>()
+        val posted = HashSet<Int>()
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
-            val chat = item.optString("chat")
-            if (chat.isEmpty()) {
+            if (item.optString("chat").isEmpty()) {
                 postPlain(context, item, item.optInt("id", i))
                 continue
             }
-            val name = item.optString("name").ifEmpty { item.optString("title", "vChat").trimStart('#') }
-            val line = JSONObject()
-                .put("who", item.optString("sender").ifEmpty { name })
-                .put("text", item.optString("text").ifEmpty { item.optString("body") })
-                .put("at", item.optLong("at", 0L).takeIf { it > 0 } ?: System.currentTimeMillis())
-            changed[chat] = append(context, chat, name, item.optBoolean("channel"), line)
+            postChat(context, item, quiet = false)?.let { posted.add(it) }
         }
-        for ((chat, convo) in changed) postChat(context, chat, convo, quiet = false)
-        if (changed.isNotEmpty()) summarize(context, changed.keys.map { idFor(it) }.toSet(), null)
+        if (posted.isNotEmpty()) summarize(context, posted, null)
     }
 
-    /** An inline reply went out: add it to the conversation as yours, so
-     *  Android shows it sent (and stops the spinner). */
-    fun replied(context: Context, chat: String, text: String) {
-        if (load(context, chat) == null) {
-            NotificationManagerCompat.from(context).cancel(idFor(chat))
-            return
-        }
-        val line = JSONObject().put("you", true).put("text", text).put("at", System.currentTimeMillis())
-        postChat(context, chat, append(context, chat, null, null, line), quiet = true)
+    /** An inline reply went out: repost the conversation (from Rust, with
+     *  your reply in it as yours), so Android shows it sent and stops the
+     *  spinner. */
+    fun replied(context: Context, chat: String, notice: JSONObject?) {
+        if (notice == null || postChat(context, notice, quiet = true) == null) read(context, chat)
     }
 
     /** The reply didn't go out (offline): say so on the notification. */
@@ -364,15 +373,15 @@ object Notifications {
 
     /** The chat was read (opened, or Mark as read): its notification goes. */
     fun read(context: Context, chat: String) {
-        drop(context, chat)
+        forget(context, chat)
         val id = idFor(chat)
         NotificationManagerCompat.from(context).cancel(id)
         summarize(context, emptySet(), id)
     }
 
-    /** Swiped away: forget the lines, so the next message starts a new stack. */
+    /** Swiped away: the next message starts a new conversation. */
     fun dismissed(context: Context, chat: String) {
-        drop(context, chat)
+        forget(context, chat)
         summarize(context, emptySet(), idFor(chat))
     }
 
@@ -384,9 +393,8 @@ object Notifications {
     }
 
     /** Signed out: no chat names left behind in shortcuts or notifications. */
-    @Synchronized
     fun forgetAll(context: Context) {
-        prefs(context).edit().clear().commit()
+        prefs(context).edit().clear().apply()
         NotificationManagerCompat.from(context).cancelAll()
         try {
             val ids = ShortcutManagerCompat.getDynamicShortcuts(context).map { it.id }

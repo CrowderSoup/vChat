@@ -10,9 +10,11 @@ object PushBridge {
         System.loadLibrary("vchat_app_lib")
     }
 
-    /** Sync; JSON {"notices": [{"id","title","body","chat"}], "saves": [path]}. */
+    /** Sync; JSON {"notices": [Notice], "saves": [path]} (background.rs).
+     *  `since`: JSON chat id → message id, where each notification still
+     *  showing starts (Notifications.sinceJson). */
     @JvmStatic
-    external fun onWake(dataDir: String): String
+    external fun onWake(dataDir: String, since: String): String
 
     /** Give Rust the Keystore signing key (DeviceKeys). Idempotent. */
     @JvmStatic
@@ -29,9 +31,11 @@ object PushBridge {
         }
     }
 
-    /** Encrypt and send a reply from a notification. True once the server has it. */
+    /** Encrypt and send a reply from a notification. JSON {"sent": bool,
+     *  "notice": Notice|null}: once the server has it, the conversation
+     *  with the reply in it, starting at `since`. */
     @JvmStatic
-    external fun reply(dataDir: String, chat: String, text: String): Boolean
+    external fun reply(dataDir: String, chat: String, text: String, since: String): String
 
     /** Mark a chat read (from a notification). */
     @JvmStatic
