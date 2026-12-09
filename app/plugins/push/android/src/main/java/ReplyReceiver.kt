@@ -4,17 +4,20 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 
 /**
- * The notification's Reply and Mark as read buttons. Rust does the work
- * (PushBridge.reply encrypts and sends like any message), off the main
- * thread, with the app possibly closed.
+ * The notification's Reply and Mark as read buttons, and swiping it away.
+ * Rust does the work (PushBridge.reply encrypts and sends like any message),
+ * off the main thread, with the app possibly closed.
  */
 class ReplyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val chat = intent.getStringExtra(EXTRA_CHAT) ?: return
+        if (intent.action == ACTION_DISMISS) {
+            Notifications.dismissed(context, chat)
+            return
+        }
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION, 0)
         val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_REPLY)?.toString()?.trim()
         val dataDir = context.applicationInfo.dataDir
@@ -27,14 +30,16 @@ class ReplyReceiver : BroadcastReceiver() {
                         val sent = PushBridge.reply(dataDir, chat, text)
                         if (sent) {
                             PushBridge.markRead(dataDir, chat)
-                            NotificationManagerCompat.from(context).cancel(notificationId)
+                            // Keep the conversation up with your reply in it
+                            // (design screen 10); opening the chat clears it.
+                            Notifications.replied(context, chat, text)
                         } else {
                             Notifications.replyFailed(context, notificationId)
                         }
                     }
                     ACTION_READ -> {
                         PushBridge.markRead(dataDir, chat)
-                        NotificationManagerCompat.from(context).cancel(notificationId)
+                        Notifications.read(context, chat)
                     }
                 }
             } catch (e: Throwable) {
@@ -48,6 +53,7 @@ class ReplyReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_REPLY = "com.crowdersoup.vchat.REPLY"
         const val ACTION_READ = "com.crowdersoup.vchat.MARK_READ"
+        const val ACTION_DISMISS = "com.crowdersoup.vchat.DISMISSED"
         const val EXTRA_CHAT = "chat"
         const val EXTRA_NOTIFICATION = "notification"
         const val KEY_REPLY = "reply"

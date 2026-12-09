@@ -7,12 +7,16 @@
   import Icon from '#lib/Icon.svelte';
   import Logo from '#lib/Logo.svelte';
   import NewChat from '#lib/NewChat.svelte';
+  import ShareTo from '#lib/ShareTo.svelte';
   import { TEXT_SIZES, phoneScale, setTextSize, textSize } from '#lib/textSize.ts';
   import {
     call,
     deviceName,
     onChanged,
+    sharedPhoto,
     type Chat,
+    type Draft,
+    type SharedImage,
     type ChatSummary,
     type LinkStatus,
     type Message,
@@ -44,6 +48,10 @@
   let push = $state<PushStatus | null>(null);
   let testNote = $state('');
   let size = $state(typeof localStorage === 'undefined' ? 1 : textSize());
+  // Shared from another app: waiting for a chat to be picked (sharing), or
+  // headed for the open chat's composer (draft).
+  let sharing = $state<{ text: string; photos: SharedImage[] } | null>(null);
+  let draft = $state<Draft | null>(null);
   function pickSize(value: number) {
     size = value;
     setTextSize(value);
@@ -88,6 +96,37 @@
     tab = 'chats';
     newChat = false;
     await open(chat);
+  }
+
+  /** Something was shared into vChat (Android's share sheet): straight to
+   * the chat picked there, else ask which chat. */
+  async function openFromShare() {
+    if (status?.state !== 'signed_in') return;
+    const shared = await call('take_share').catch(() => null);
+    if (!shared) return;
+    const photos: SharedImage[] = [];
+    for (const path of shared.photos) {
+      try {
+        photos.push(await sharedPhoto(path));
+      } catch {
+        // Skip the one that didn't come through.
+      }
+    }
+    if (!shared.text && !photos.length) {
+      syncError = "Couldn't open what was shared. Try sharing it again.";
+      return;
+    }
+    tab = 'chats';
+    newChat = false;
+    const content = { text: shared.text, photos };
+    if (shared.chat && summaries.some((s) => s.chat.id === shared.chat)) await shareTo(shared.chat, content);
+    else sharing = content;
+  }
+
+  async function shareTo(chatId: string, content: { text: string; photos: SharedImage[] }) {
+    sharing = null;
+    draft = { chat: chatId, ...content };
+    await open(chatId);
   }
 
   function setLive(on: boolean) {
@@ -136,6 +175,7 @@
       await refreshPush();
       setLive(document.visibilityState === 'visible');
       await openFromNotification();
+      await openFromShare();
     })();
     // On screen: a live connection to the server. Hidden: close it, so
     // push notifications take over.
@@ -144,7 +184,7 @@
       setLive(visible);
       if (visible) {
         refreshPush();
-        reload().then(openFromNotification);
+        reload().then(openFromNotification).then(openFromShare);
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -300,6 +340,8 @@
     onsent={sent}
     oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
     onphoto={(m) => ((viewing = m), pushLayer('photo'))}
+    {draft}
+    ondraft={() => (draft = null)}
   />
   {#if settingsOpen}
     <ChatSettings
@@ -486,6 +528,18 @@
 {/if}
 {#if newChat && signedIn}
   <NewChat {spaces} onclose={() => (newChat = false)} onstarted={started} />
+{/if}
+{#if sharing && status?.state === 'signed_in'}
+  <ShareTo
+    {summaries}
+    {spaces}
+    me={status.user.handle}
+    text={sharing.text}
+    photos={sharing.photos}
+    onpick={(chat) => sharing && shareTo(chat, sharing)}
+    onnew={() => ((sharing = null), (newChat = true))}
+    onclose={() => (sharing = null)}
+  />
 {/if}
 
 <style>

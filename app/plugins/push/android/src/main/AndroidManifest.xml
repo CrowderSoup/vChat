@@ -17,6 +17,33 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+        <!-- vChat in the share sheet (design screen 12). The activity Tauri
+             generates (gen/android, made in CI) gets the share target list
+             merged in; the share intents arrive through an alias of it, so
+             nothing here depends on editing the generated manifest. Android
+             needs the target declared before an alias, and the merger puts
+             the app's own manifest first. -->
+        <activity android:name="com.crowdersoup.vchat.MainActivity">
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/vchat_shortcuts" />
+        </activity>
+        <activity-alias
+            android:name="com.crowdersoup.vchat.ShareActivity"
+            android:targetActivity="com.crowdersoup.vchat.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity-alias>
         <!-- The notification's Reply and Mark as read buttons. -->
         <receiver
             android:name="com.crowdersoup.vchat.push.ReplyReceiver"

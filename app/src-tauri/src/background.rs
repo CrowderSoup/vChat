@@ -8,13 +8,24 @@ use serde::Serialize;
 use std::path::Path;
 use vchat_core::Event;
 
-/// One notification for Kotlin to post (`Notifications.show`).
-#[derive(Serialize)]
+/// One notification for Kotlin to post (`Notifications.show`). Desktop uses
+/// title and body; Android stacks a chat's messages into one conversation
+/// (MessagingStyle) from `name`, `sender`, `text`, `channel` and `at`.
+#[derive(Serialize, Default)]
 pub struct Notice {
     pub id: i32,
     pub title: String,
     pub body: String,
     pub chat: String,
+    /// The chat's name: their name for a DM, the channel's without "#".
+    pub name: String,
+    /// Who wrote it (a channel's sender; for a DM, `name`).
+    pub sender: String,
+    /// The message alone, without "sender: ".
+    pub text: String,
+    pub channel: bool,
+    /// When it was sent (ms since the epoch).
+    pub at: i64,
 }
 
 fn runtime() -> Option<tokio::runtime::Runtime> {
@@ -42,7 +53,7 @@ pub fn device_notices(client: &vchat_core::Client<crate::keys::AppSigner>, befor
             id: notice_id(&d.id),
             title: "New device signed in as you".into(),
             body: format!("{}: open vChat to approve it or sign it out.", d.name),
-            chat: String::new(),
+            ..Default::default()
         })
         .collect()
 }
@@ -69,16 +80,22 @@ pub fn notices_for(client: &vchat_core::Client<crate::keys::AppSigner>, events: 
         } else {
             message.body.clone()
         };
-        let (title, body) = if chat.kind == "channel" {
-            (format!("#{name}"), format!("{}: {text}", message.sender_handle))
+        let channel = chat.kind == "channel";
+        let (title, body, sender) = if channel {
+            (format!("#{name}"), format!("{}: {text}", message.sender_handle), message.sender_handle.clone())
         } else {
-            (name, text)
+            (name.clone(), text.clone(), name.clone())
         };
         notices.push(Notice {
             id: notice_id(&message.chat),
             title,
             body,
             chat: message.chat.clone(),
+            name,
+            sender,
+            text,
+            channel,
+            at: message.sent_at,
         });
     }
     Ok(notices)
@@ -92,7 +109,7 @@ struct Wake {
 }
 
 /// Sync, and say what to notify about and which photos to save:
-/// JSON `{"notices": [{"id","title","body","chat"}], "saves": [path]}`.
+/// JSON `{"notices": [Notice], "saves": [path]}`.
 pub fn on_wake(data_dir: &Path) -> String {
     let mut wake = Wake::default();
 
@@ -126,7 +143,7 @@ pub fn on_wake(data_dir: &Path) -> String {
                 id: n.id as i32,
                 title: n.title,
                 body: n.body,
-                chat: String::new(),
+                ..Default::default()
             }));
         }
     }

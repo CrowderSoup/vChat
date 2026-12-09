@@ -18,11 +18,19 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.firebase.messaging.FirebaseMessaging
+import org.json.JSONArray
 
 /** What the app's Rust asks of Android: the FCM token and the permission. */
 @InvokeArg
 class SaveArgs {
     lateinit var path: String
+}
+
+@InvokeArg
+class ChatArgs {
+    lateinit var chat: String
+    var name: String? = null
+    var channel: Boolean = false
 }
 
 @TauriPlugin
@@ -78,7 +86,7 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // A notification tapped while the app was running.
+    // A notification tapped, or a share, while the app was running.
     override fun onNewIntent(intent: Intent) {
         remember(intent)
     }
@@ -88,6 +96,40 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
             openChat = it
             intent.removeExtra(Notifications.EXTRA_OPEN_CHAT)
         }
+        if (intent != null && Sharing.isShare(intent)) {
+            Sharing.receive(activity, intent)
+            // Taken: a recreated activity mustn't share it twice.
+            intent.setAction(Intent.ACTION_MAIN)
+        }
+    }
+
+    /** What another app shared into vChat, once: {chat, text, files}. */
+    @Command
+    fun takeShare(invoke: Invoke) {
+        // Waits for the photos to finish copying, so not on the main thread.
+        Thread {
+            val share = Sharing.take()
+            val result = JSObject()
+            result.put("chat", share?.optString("chat") ?: "")
+            result.put("text", share?.optString("text") ?: "")
+            result.put("files", share?.optJSONArray("files") ?: JSONArray())
+            invoke.resolve(result)
+        }.start()
+    }
+
+    /** A chat was opened (read): clear its notification, refresh its shortcut. */
+    @Command
+    fun openedChat(invoke: Invoke) {
+        val args = invoke.parseArgs(ChatArgs::class.java)
+        Notifications.opened(activity, args.chat, args.name ?: "", args.channel)
+        invoke.resolve(JSObject())
+    }
+
+    /** Signed out: drop every chat's notification, kept lines and shortcut. */
+    @Command
+    fun forgetChats(invoke: Invoke) {
+        Notifications.forgetAll(activity)
+        invoke.resolve(JSObject())
     }
 
     @Command
