@@ -39,7 +39,21 @@ export function learnPlatform() {
 
 // --- per message: what was found, what was dismissed ------------------------
 
-type Kept = { e?: Entity[]; d?: string[] };
+// Only what the chips use (dates and addresses), and only where they are in
+// the message, not their words: the text is the message's, read again.
+type Spot = Omit<Entity, 'text'>;
+type Kept = { e?: Spot[]; d?: string[] };
+const USED = new Set(['datetime', 'address']);
+
+function spots(entities: Entity[]): Spot[] {
+  return entities
+    .filter((e) => USED.has(e.type))
+    .map(({ type, start, end, datetime_ms, granularity }) => ({ type, start, end, datetime_ms, granularity }));
+}
+
+function withText(body: string, kept: Spot[]): Entity[] {
+  return kept.map((e) => ({ ...e, text: body.slice(e.start, e.end) }));
+}
 let kept: Record<string, Kept> | null = null;
 
 function cache(): Record<string, Kept> {
@@ -88,15 +102,16 @@ let line: Promise<unknown> = Promise.resolve();
  * next time the message is shown. */
 export function entitiesFor(message: Message): Promise<Entity[]> {
   const known = cache()[message.id]?.e;
-  if (known) return Promise.resolve(known);
+  if (known) return Promise.resolve(withText(message.body, known));
   if (!worthExtracting(message.body)) return Promise.resolve([]);
   const pending = asking.get(message.id);
   if (pending) return pending;
   const ask = line
     .then(() => call('extract_entities', { text: message.body, reference_time_ms: message.sent_at }))
     .then((found) => {
-      if (found.ready) keep(message.id, { e: found.entities });
-      return found.entities;
+      const kept = spots(found.entities);
+      if (found.ready) keep(message.id, { e: kept });
+      return withText(message.body, kept);
     })
     .catch(() => [] as Entity[])
     .finally(() => asking.delete(message.id));
@@ -188,6 +203,8 @@ export type PressAction = { label: string; icon: string; run: () => void };
 /** Long-press (design screen 16): any message is two taps from a task or
  * an event, whether or not anything was found in it. */
 export function pressActions(message: Message, from: string): PressAction[] {
+  // Even with suggestions off, the menu needs to know about the calendar.
+  learnPlatform();
   if (!message.body) return [];
   const text = message.body;
   const actions: PressAction[] = [
