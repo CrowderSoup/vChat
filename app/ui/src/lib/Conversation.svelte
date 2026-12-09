@@ -519,7 +519,7 @@
   }
   .names h1 {
     margin: 0;
-    font-size: 1.05rem;
+    font-size: 1.125rem;
     line-height: 1.2;
     white-space: nowrap;
     overflow: hidden;
@@ -529,9 +529,12 @@
     display: flex;
     gap: 4px;
     align-items: center;
-    font-size: 0.74rem;
-    font-weight: 600;
+    font-size: 0.8125rem;
+    font-weight: 650;
     color: var(--success);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .convo {
     flex: 1;
@@ -547,10 +550,10 @@
   }
   .day {
     align-self: center;
-    font: 700 0.7rem/1 var(--font-ui);
+    font: 700 0.8125rem/1 var(--font-ui);
     color: var(--ink-subtle);
     background: var(--line-soft);
-    padding: 5px 10px;
+    padding: 6px 12px;
     border-radius: 999px;
     margin: 6px 0;
   }
@@ -561,14 +564,15 @@
     justify-content: flex-end;
   }
   .msg {
-    max-width: 78%;
-    padding: 8px 12px 6px;
+    max-width: var(--bubble-max, 78%);
+    padding: 9px 13px 7px;
     border-radius: 18px;
     border-bottom-left-radius: 6px;
     background: var(--card);
-    border: 1px solid var(--line);
+    border: 1px solid var(--edge);
+    box-shadow: 0 1px 2px rgb(17 22 29 / 0.08);
     color: var(--ink);
-    font: 500 0.95rem/1.4 var(--font-ui);
+    font: 550 1.0625rem/1.45 var(--font-ui);
     text-align: left;
     display: flex;
     flex-direction: column;
@@ -593,7 +597,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    height: 26px;
+    min-height: 1.75rem;
     padding: 0 8px;
     border-radius: 999px;
     border: 1px solid var(--line);
@@ -625,7 +629,7 @@
     box-shadow: inset 3px 0 0 var(--teal);
   }
   .sender {
-    font: 800 0.74rem/1.3 var(--font-ui);
+    font: 800 0.8125rem/1.3 var(--font-ui);
     color: var(--coll-plum);
   }
   .body {
@@ -648,20 +652,21 @@
     justify-content: flex-end;
     align-items: center;
     gap: 3px;
-    font-size: 0.68rem;
-    font-weight: 600;
+    font-size: 0.8125rem;
+    font-weight: 650;
     color: var(--ink-subtle);
-    margin-top: 2px;
+    margin-top: 3px;
   }
   .me .msg {
-    background: var(--teal);
-    color: var(--on-teal);
+    background: var(--me-bg);
+    color: var(--me-ink);
     border-color: transparent;
+    box-shadow: none;
     border-radius: 18px;
     border-bottom-right-radius: 6px;
   }
   .me .msg .t {
-    color: var(--on-teal);
+    color: var(--me-ink);
     opacity: 0.85;
   }
   .me .msg.pending {
@@ -689,13 +694,13 @@
   .newer {
     position: absolute;
     bottom: 10px;
-    height: 34px;
+    min-height: 34px;
     padding: 0 14px;
     border-radius: 999px;
     border: 0;
     background: var(--teal);
     color: var(--on-teal);
-    font: 700 0.8rem/1 var(--font-ui);
+    font: 700 0.8125rem/1 var(--font-ui);
     box-shadow: var(--shadow-md);
   }
   .composer {
@@ -714,6 +719,9 @@
   }
   textarea {
     flex: 1;
+    /* field-sizing sizes the height to the text; an explicit width keeps the
+       placeholder from widening it and squeezing the buttons. */
+    width: 0;
     min-height: 44px;
     max-height: 140px;
     resize: none;
@@ -722,7 +730,7 @@
     background: var(--card);
     border: 1px solid var(--line);
     padding: 11px 16px;
-    font: 500 0.95rem/1.35 var(--font-ui);
+    font: 500 1.0625rem/1.35 var(--font-ui);
     color: var(--ink);
     outline: none;
     min-width: 0;

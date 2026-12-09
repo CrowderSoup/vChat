@@ -318,7 +318,7 @@
   }
   .btn.small {
     width: auto;
-    height: 36px;
+    min-height: 36px;
     padding: 0 14px;
     border-radius: 12px;
     font-size: 0.86rem;

@@ -33,7 +33,19 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         // Before Rust opens the vChat core, which signs with this key.
         PushBridge.ensureKeys()
         remember(activity.intent)
+        // The WebView doesn't follow Android's font size on its own. Keep its
+        // zoom at 100% (so it can never double up); the page asks for the
+        // phone's scale instead (fontScale) and sizes text from it.
+        webView.settings.textZoom = 100
         watchKeyboard(webView)
+    }
+
+    /** Android's font size setting, as a multiplier (1.0 = default). */
+    @Command
+    fun fontScale(invoke: Invoke) {
+        val result = JSObject()
+        result.put("scale", activity.resources.configuration.fontScale.toDouble())
+        invoke.resolve(result)
     }
 
     // The app draws edge to edge, so the WebView isn't resized for the

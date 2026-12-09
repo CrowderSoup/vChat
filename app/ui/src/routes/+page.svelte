@@ -7,6 +7,7 @@
   import Icon from '#lib/Icon.svelte';
   import Logo from '#lib/Logo.svelte';
   import NewChat from '#lib/NewChat.svelte';
+  import { TEXT_SIZES, phoneScale, setTextSize, textSize } from '#lib/textSize.ts';
   import {
     call,
     deviceName,
@@ -42,6 +43,11 @@
   let confirmSignOut = $state(false);
   let push = $state<PushStatus | null>(null);
   let testNote = $state('');
+  let size = $state(typeof localStorage === 'undefined' ? 1 : textSize());
+  function pickSize(value: number) {
+    size = value;
+    setTextSize(value);
+  }
 
   const signedIn = $derived(status?.state === 'signed_in');
 
@@ -399,6 +405,27 @@
             </div>
           </div>
         </div>
+        <div class="section">Reading</div>
+        <div class="card">
+          <div class="preview">
+            <span class="bubble">Can you start the rice? 🍚<span class="t">6:09 PM</span></span>
+          </div>
+          <div class="sizes" role="radiogroup" aria-label="Text size">
+            {#each TEXT_SIZES as option (option.value)}
+              <button
+                role="radio"
+                aria-checked={size === option.value}
+                style:font-size="{0.86 * option.value}rem"
+                onclick={() => pickSize(option.value)}>{option.label}</button
+              >
+            {/each}
+          </div>
+          <div class="row">
+            <div class="text">
+              <span class="meta wrap">On top of your phone's text size{phoneScale() !== 1 ? ` (${Math.round(phoneScale() * 100)}%)` : ''}.</span>
+            </div>
+          </div>
+        </div>
         <div class="section">This phone</div>
         <div class="card">
           <div class="row">
@@ -611,7 +638,7 @@
   }
   .btn.small {
     width: auto;
-    height: 38px;
+    min-height: 38px;
     padding: 0 16px;
     border-radius: 12px;
     font-size: 0.88rem;
@@ -619,9 +646,58 @@
   }
   .allow {
     align-items: center;
+    flex-wrap: wrap;
+  }
+  .preview {
+    padding: 14px;
+    background: var(--paper);
+  }
+  .bubble {
+    display: inline-flex;
+    flex-direction: column;
+    max-width: 78%;
+    padding: 9px 13px 7px;
+    border-radius: 18px;
+    border-bottom-left-radius: 6px;
+    background: var(--card);
+    border: 1px solid var(--edge);
+    box-shadow: 0 1px 2px rgb(17 22 29 / 0.08);
+    font: 550 1.0625rem/1.45 var(--font-ui);
+  }
+  .bubble .t {
+    align-self: flex-end;
+    font-size: 0.8125rem;
+    font-weight: 650;
+    color: var(--ink-subtle);
+  }
+  .sizes {
+    display: grid;
+    /* Three across, stacking when the text is huge. */
+    grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
+    gap: 4px;
+    margin: 10px 12px 2px;
+    padding: 4px;
+    border-radius: 14px;
+    background: var(--line-soft);
+  }
+  .sizes button {
+    min-height: 40px;
+    border: 0;
+    border-radius: 10px;
+    background: none;
+    font-weight: 700;
+    color: var(--ink-soft);
+  }
+  .sizes [aria-checked='true'] {
+    background: var(--card);
+    color: var(--teal);
+    box-shadow: var(--shadow-sm);
+  }
+  .meta.wrap {
+    white-space: normal;
   }
   .allow div {
-    flex: 1;
+    flex: 1 1 12rem;
   }
   .allow p {
     margin: 2px 0 0;

@@ -3,7 +3,16 @@
   import '#lib/theme/tokens.css';
   import '../app.css';
   import { onMount } from 'svelte';
+  import { refreshScale } from '#lib/textSize.ts';
   let { children } = $props();
+
+  // Text follows Android's font size; she may change it while we're away.
+  onMount(() => {
+    refreshScale();
+    const onVisible = () => document.visibilityState === 'visible' && refreshScale();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  });
 
   // --kb: how much of the page the keyboard covers. Android reports the
   // keyboard's height (--kb-native, from the push plugin); where the WebView
