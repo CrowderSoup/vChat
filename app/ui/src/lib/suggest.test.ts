@@ -30,6 +30,9 @@ describe('taskFrom', () => {
     expect(taskFrom('Pick up milk on Friday', now)).toEqual({ title: 'Pick up milk', due: '2026-12-11' });
     expect(taskFrom('we need to buy more coffee', now)?.title).toBe('Buy more coffee');
     expect(taskFrom("We're out of eggs", now)?.title).toBe('Buy eggs');
+    expect(taskFrom('We are out of coffee', now)?.title).toBe('Buy coffee');
+    expect(taskFrom('Book the dentist for Ellie', now)?.title).toBe('Book the dentist for Ellie');
+    expect(taskFrom("Don't forget to call the vet", now)?.title).toBe('Call the vet');
     expect(taskFrom('we need milk and bread', now)?.title).toBe('Buy milk and bread');
   });
 
@@ -42,6 +45,28 @@ describe('taskFrom', () => {
       'Take care',
       'ok',
       'Mom invited us for dinner Saturday at 6',
+      // "we need …" that isn't shopping
+      'We need more time',
+      "We're out of time",
+      'We need help',
+      'We need a vacation',
+      'we need it by friday',
+      // "need you to" / "remember to" without an errand
+      'I need you to know I love you',
+      'I always remember to lock up',
+      'Remember to breathe lol',
+      // sayings
+      'Will you get home safe?',
+      'Could you make it to dinner Sunday?',
+      'Please take care of yourself',
+      'Would you get a load of this guy',
+      'get some rest',
+      'Please get some rest',
+      'Can you tell me what time it is?',
+      'Could you help me out',
+      // errand verbs as nouns
+      'Book club is Tuesday',
+      'Return of the Jedi is on tonight',
     ]) {
       expect(taskFrom(text, now), text).toBeNull();
     }
@@ -146,6 +171,9 @@ describe('suggestions', () => {
       label: 'Add to calendar · Sat',
       title: 'Birthday',
       allDay: true,
+      // UTC midnight to UTC midnight, as CalendarContract wants for all-day.
+      begin: Date.UTC(2026, 11, 12),
+      end: Date.UTC(2026, 11, 13),
     });
   });
 
@@ -163,5 +191,8 @@ describe('worthExtracting', () => {
     expect(worthExtracting('Thank you!! Love you')).toBe(false);
     expect(worthExtracting('Vet moved to 2140 Oak St')).toBe(true);
     expect(worthExtracting('Dinner Saturday?')).toBe(true);
+    expect(worthExtracting('Dinner on December 24')).toBe(true);
+    expect(worthExtracting('Going to the market, need anything?')).toBe(false);
+    expect(worthExtracting('Decided on the blue one')).toBe(false);
   });
 });

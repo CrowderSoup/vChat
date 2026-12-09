@@ -49,22 +49,38 @@ const VERBS =
 // At the start of a sentence, only clear errands: "Get home safe" and
 // "Take care" aren't tasks.
 const ERRANDS = 'pick up|grab|buy|order|book|call|schedule|renew|pay|return|mail|drop off';
+// The same, matched as typed: "Pick up milk", not "Book club is Tuesday"
+// or "Return of the Jedi". The thing after it starts lowercase (or a
+// number) and isn't one of the words that make the verb a noun.
+const ERRANDS_CASED = ERRANDS.split('|')
+  .map((v) => `[${v[0].toUpperCase()}${v[0]}]${v.slice(1)}`)
+  .join('|');
+const NOT_AN_OBJECT = 'club|clubs|of|was|is|are|were|has|had|will|night|day|list|fair|store|shop|report|signing|policy';
 
 const REQUESTS: RegExp[] = [
   // "can you grab dog food", "could you please call the vet"
   new RegExp(`\\b(?:can|could|would|will) you\\s+(?:please\\s+|pls\\s+|also\\s+)?((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
-  // Reminders and asks with any verb.
-  /\b(?:don'?t|do not) forget to\s+([^.?!;\n]+)/i,
+  // Reminders: "remind me to" takes any verb; the others need an errand
+  // ("I need you to know…", "remember to breathe" aren't tasks).
   /\bremind me to\s+([^.?!;\n]+)/i,
-  /\bremember to\s+([^.?!;\n]+)/i,
-  /\b(?:i |we )?need you to\s+([^.?!;\n]+)/i,
+  new RegExp(`\\b(?:don'?t|do not) forget to\\s+((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
+  new RegExp(`\\bremember to\\s+((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
+  new RegExp(`\\bneed you to\\s+((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
   new RegExp(`\\bwe need to\\s+((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
   // "please pick up milk", or a sentence that starts "Pick up milk".
   new RegExp(`\\bplease\\s+((?:${VERBS})\\b[^.?!;\\n]*)`, 'i'),
-  new RegExp(`(?:^|[.?!]\\s+)((?:${ERRANDS})\\b[^.?!;\\n]*)`, 'i'),
+  new RegExp(`(?:^|[.?!]\\s+)((?:${ERRANDS_CASED})\\s+(?!(?:${NOT_AN_OBJECT})\\b)[a-z0-9][^.?!;\\n]*)`),
 ];
-// "we need milk" (a thing, not a verb): buy it.
+// Sayings, not errands: "will you get home safe?", "could you make it to
+// dinner?", "please take care of yourself", "tell me…".
+const IDIOM =
+  /^(?:(?:get|make|take)\s+(?:home|back|here|there|it\b|care|a load|some rest|rest|some sleep|sure|ready|better|well|going|along|over|it easy|a break|fun)|(?:tell|help|ask)\s+me\b)/i;
+
+// "we need milk", "we're out of coffee" (a thing, not a verb): buy it. Only
+// in a short message, and not for "we need more time", "…help", "…it".
 const NEED_THING = /\bwe(?:'re| are)? (?:need|out of)\s+(?!to\b|you\b)((?:more\s+)?[a-z][^.?!;,\n]*)/i;
+const NOT_A_THING =
+  /^(?:(?:a|an|some|more|the|any)\s+)*(?:it|them|this|that|these|those|him|her|us|me|help|time|rest|break|vacation|holiday|sleep|space|talk|minute|moment|money|advice|answers?|plan|nap|date|night|day|word|chat|hug|love|to)\b/i;
 
 // Said about when, not what: they go from the title (and set the due date).
 const TAIL =
@@ -79,15 +95,15 @@ export function taskFrom(text: string, now: Date = new Date()): TaskIdea | null 
   let phrase: string | null = null;
   for (const re of REQUESTS) {
     const match = re.exec(body);
-    if (match) {
+    if (match && !IDIOM.test(match[1].trim())) {
       phrase = match[1];
       break;
     }
   }
   let buy = false;
-  if (!phrase) {
+  if (!phrase && body.split(/\s+/).length <= 8) {
     const thing = NEED_THING.exec(body);
-    if (thing) {
+    if (thing && !NOT_A_THING.test(thing[1].trim())) {
       phrase = thing[1];
       buy = true;
     }
@@ -193,7 +209,9 @@ export function eventFrom(
   let begin = when.datetime_ms;
   let end = begin + 3_600_000;
   if (allDay) {
-    begin = new Date(begin).setHours(0, 0, 0, 0);
+    // Android's calendar wants all-day events at UTC midnight (CalendarContract).
+    const day = new Date(begin);
+    begin = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
     end = begin + 86_400_000;
   }
   const place = entities.find((e) => e.type === 'address');
@@ -238,6 +256,6 @@ export function suggestions(
 export function worthExtracting(text: string): boolean {
   return (
     text.length >= 6 &&
-    /\d|\b(today|tonight|tomorrow|morning|afternoon|evening|noon|midnight|weekend|week|month|(mon|tues|wednes|thurs|fri|satur|sun)day|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(text)
+    /\d|\b(today|tonight|tomorrow|morning|afternoon|evening|noon|midnight|weekend|week|month|(mon|tues|wednes|thurs|fri|satur|sun)day|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\b/i.test(text)
   );
 }
