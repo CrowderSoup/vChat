@@ -6,8 +6,10 @@
 //! - `VchatMessagingService`: receives FCM wake-ups even when the app is
 //!   closed, calls into the app's Rust (`PushBridge`, JNI, implemented in the
 //!   app crate) to fetch what's waiting, and posts the notifications.
-//! - `Notifications`: the channel, and the lock-screen version with no content
+//! - `Notifications`: one conversation per chat (MessagingStyle, a long-lived
+//!   shortcut each), the channel, and the lock-screen version with no content
 //!   (previews off by default, plan decision 11).
+//! - `Sharing`: text and photos shared into vChat from other apps.
 //!
 //! On other platforms the plugin does nothing.
 
@@ -28,6 +30,23 @@ struct TokenResponse {
 #[derive(Debug, Deserialize)]
 struct OpenChatResponse {
     chat: String,
+}
+
+/// What another app shared into vChat (the share sheet): text, photos
+/// copied into the app's cache, and the chat if one was picked there.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct Shared {
+    /// The chat picked in the share sheet's top row; empty for plain vChat.
+    #[serde(default)]
+    pub chat: String,
+    #[serde(default)]
+    pub text: String,
+    /// Absolute paths of the copied photos.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Photos left out for being too big.
+    #[serde(default)]
+    pub skipped: u32,
 }
 
 #[cfg(target_os = "android")]
@@ -89,6 +108,33 @@ impl<R: Runtime> Push<R> {
             .filter(|c| !c.is_empty())
     }
 
+    /// What was shared into vChat, once.
+    pub fn take_share(&self) -> Option<Shared> {
+        self.handle
+            .run_mobile_plugin::<Shared>("takeShare", ())
+            .ok()
+            .filter(|s| !s.text.is_empty() || !s.files.is_empty() || s.skipped > 0)
+    }
+
+    /// The chat was opened (and so read): drop its notification, and keep
+    /// its shortcut (Conversations, the share sheet) fresh.
+    pub fn opened_chat(&self, chat: &str, name: &str, channel: bool) {
+        #[derive(serde::Serialize)]
+        struct Args<'a> {
+            chat: &'a str,
+            name: &'a str,
+            channel: bool,
+        }
+        let _ = self
+            .handle
+            .run_mobile_plugin::<serde::de::IgnoredAny>("openedChat", Args { chat, name, channel });
+    }
+
+    /// Signed out: no chat notifications, shortcuts or shared photos left.
+    pub fn forget_chats(&self) {
+        let _ = self.handle.run_mobile_plugin::<serde::de::IgnoredAny>("forgetChats", ());
+    }
+
     /// Android's font size setting as a multiplier (1.0 if unknown).
     pub fn font_scale(&self) -> f64 {
         self.handle
@@ -123,6 +169,11 @@ impl<R: Runtime> Push<R> {
     pub fn take_open_chat(&self) -> Option<String> {
         None
     }
+    pub fn take_share(&self) -> Option<Shared> {
+        None
+    }
+    pub fn opened_chat(&self, _chat: &str, _name: &str, _channel: bool) {}
+    pub fn forget_chats(&self) {}
     pub fn font_scale(&self) -> f64 {
         1.0
     }

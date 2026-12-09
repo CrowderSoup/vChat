@@ -18,11 +18,19 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.firebase.messaging.FirebaseMessaging
+import org.json.JSONArray
 
 /** What the app's Rust asks of Android: the FCM token and the permission. */
 @InvokeArg
 class SaveArgs {
     lateinit var path: String
+}
+
+@InvokeArg
+class ChatArgs {
+    lateinit var chat: String
+    var name: String? = null
+    var channel: Boolean = false
 }
 
 @TauriPlugin
@@ -32,6 +40,7 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         // Before Rust opens the vChat core, which signs with this key.
         PushBridge.ensureKeys()
+        Notifications.cleanUp(activity)
         remember(activity.intent)
         // The WebView doesn't follow Android's font size on its own. Keep its
         // zoom at 100% (so it can never double up); the page asks for the
@@ -78,16 +87,56 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // A notification tapped while the app was running.
+    // A notification tapped, or a share, while the app was running.
     override fun onNewIntent(intent: Intent) {
         remember(intent)
     }
 
     private fun remember(intent: Intent?) {
-        intent?.getStringExtra(Notifications.EXTRA_OPEN_CHAT)?.let {
+        // Reopened from Recents: Android hands back the intent that first
+        // started the task, an old share or notification tap. Not again.
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        intent.getStringExtra(Notifications.EXTRA_OPEN_CHAT)?.let {
             openChat = it
             intent.removeExtra(Notifications.EXTRA_OPEN_CHAT)
         }
+        if (Sharing.isShare(intent)) {
+            Sharing.receive(activity, intent)
+            // Taken: a recreated activity mustn't share it twice.
+            intent.setAction(Intent.ACTION_MAIN)
+        }
+    }
+
+    /** What another app shared into vChat, once: {chat, text, files}. */
+    @Command
+    fun takeShare(invoke: Invoke) {
+        // Waits for the photos to finish copying, so not on the main thread.
+        Thread {
+            val share = Sharing.take()
+            val result = JSObject()
+            result.put("chat", share?.optString("chat") ?: "")
+            result.put("text", share?.optString("text") ?: "")
+            result.put("files", share?.optJSONArray("files") ?: JSONArray())
+            result.put("skipped", share?.optInt("skipped") ?: 0)
+            invoke.resolve(result)
+        }.start()
+    }
+
+    /** A chat was opened (read): clear its notification, refresh its shortcut. */
+    @Command
+    fun openedChat(invoke: Invoke) {
+        val args = invoke.parseArgs(ChatArgs::class.java)
+        Notifications.opened(activity, args.chat, args.name ?: "", args.channel)
+        invoke.resolve(JSObject())
+    }
+
+    /** Signed out: drop every chat's notification and shortcut, and any
+     *  shared photos still in the cache. */
+    @Command
+    fun forgetChats(invoke: Invoke) {
+        Notifications.forgetAll(activity)
+        Sharing.clear(activity)
+        invoke.resolve(JSObject())
     }
 
     @Command

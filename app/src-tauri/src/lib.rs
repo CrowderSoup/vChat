@@ -36,6 +36,9 @@ struct AppState {
     pending: Mutex<Option<(String, Duration, Instant)>>,
     /// This device's FCM token reached the server this run.
     push_registered: AtomicBool,
+    /// Photos shared into vChat (take_share), the only files shared_photo
+    /// will read.
+    shared: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +244,11 @@ async fn sign_out(window: WebviewWindow, state: State<'_, AppState>) -> Result<S
     }
     let dir = state.data_dir.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || core::forget(&dir)).await;
+    // Chat names live on in notifications and shortcuts otherwise, and
+    // shared photos in the cache.
+    forget_shared(&state);
+    let app = window.app_handle().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || app.push().forget_chats()).await;
     state
         .store
         .clear()
@@ -436,6 +444,21 @@ async fn messages(window: WebviewWindow, state: State<'_, AppState>, chat: Strin
         client.messages(&chat)
     })
     .await
+}
+
+/// The window opened a chat: clear its notification, and refresh its
+/// shortcut so chats you use show up in the share sheet. (Not on every
+/// reload of its messages.)
+#[tauri::command]
+async fn opened_chat(window: WebviewWindow, state: State<'_, AppState>, chat: String) -> Result<(), Failure> {
+    main_window(&window)?;
+    let info = blocking(state.data_dir.clone(), move |client| client.chat_info(&chat)).await?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = info.title.clone().or(info.peer_handle.clone()).unwrap_or_default();
+        app.push().opened_chat(&info.id, &name, info.kind == "channel")
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -703,6 +726,112 @@ async fn take_open_chat(window: WebviewWindow) -> Result<Option<String>, Failure
         .unwrap_or(None))
 }
 
+/// What another app shared into vChat, once: the chat picked in the share
+/// sheet (if any), text, and photos (paths for shared_photo). `skipped`:
+/// photos left out for being too big.
+#[derive(Serialize)]
+struct SharedIn {
+    chat: Option<String>,
+    text: String,
+    photos: Vec<String>,
+    skipped: u32,
+}
+
+/// Delete the shared photos the window hasn't read (yet), and stop serving them.
+fn forget_shared(state: &AppState) {
+    let old = std::mem::take(&mut *state.shared.lock().unwrap_or_else(|e| e.into_inner()));
+    for path in old {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tauri::command]
+async fn take_share(window: WebviewWindow, state: State<'_, AppState>) -> Result<Option<SharedIn>, Failure> {
+    main_window(&window)?;
+    let app = window.app_handle().clone();
+    let shared = tauri::async_runtime::spawn_blocking(move || app.push().take_share())
+        .await
+        .unwrap_or(None);
+    let Some(shared) = shared else { return Ok(None) };
+    // A new share replaces one still waiting.
+    forget_shared(&state);
+    *state.shared.lock().unwrap_or_else(|e| e.into_inner()) = shared.files.iter().map(PathBuf::from).collect();
+    Ok(Some(SharedIn {
+        chat: Some(shared.chat).filter(|c| !c.is_empty()),
+        text: shared.text,
+        photos: shared.files,
+        skipped: shared.skipped,
+    }))
+}
+
+/// The share was cancelled ("Send to…" closed): delete its photos.
+#[tauri::command]
+fn drop_share(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), Failure> {
+    main_window(&window)?;
+    forget_shared(&state);
+    Ok(())
+}
+
+/// The most one shared photo may be (Kotlin copies no more than this).
+const SHARED_PHOTO_MAX: u64 = 15 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct SharedPhoto {
+    mime: String,
+    data: String,
+}
+
+/// A shared photo's bytes (base64), read once and then deleted. Only the
+/// files take_share handed out.
+#[tauri::command]
+async fn shared_photo(window: WebviewWindow, state: State<'_, AppState>, path: String) -> Result<SharedPhoto, Failure> {
+    use base64::Engine;
+    main_window(&window)?;
+    let path = PathBuf::from(path);
+    {
+        let mut allowed = state.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = allowed.iter().position(|p| *p == path) else {
+            return Err(failure("That photo is gone. Share it again."));
+        };
+        allowed.remove(at);
+    }
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > SHARED_PHOTO_MAX => Err(None),
+            _ => std::fs::read(&path).map_err(Some),
+        };
+        let _ = std::fs::remove_file(&path);
+        bytes
+    })
+    .await
+    .map_err(|_| failure("Couldn't read the photo"))?
+    .map_err(|e| match e {
+        None => failure("That photo is too big to send (15 MB at most)."),
+        Some(_) => failure("Couldn't read the photo"),
+    })?;
+    Ok(SharedPhoto {
+        mime: sniff_image(&bytes).into(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// The image type from its first bytes, for the window to decode it.
+fn sniff_image(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        "image/heic"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 /// The app came to the front (true) or went to the background (false).
 #[tauri::command]
 fn set_live(window: WebviewWindow, state: State<'_, AppState>, on: bool) -> Result<(), Failure> {
@@ -779,6 +908,7 @@ pub fn run() {
                 store: Store::new(&dir),
                 pending: Mutex::new(None),
                 push_registered: AtomicBool::new(false),
+                shared: std::sync::Mutex::new(Vec::new()),
             });
             // FCM tokens change; refresh the server's copy on every start.
             if signed_in {
@@ -805,6 +935,10 @@ pub fn run() {
             sync_now,
             set_live,
             take_open_chat,
+            take_share,
+            drop_share,
+            shared_photo,
+            opened_chat,
             font_scale,
             spaces,
             create_space,
@@ -834,6 +968,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_photos_are_sniffed() {
+        assert_eq!(super::sniff_image(&[0xff, 0xd8, 0xff, 0xe0]), "image/jpeg");
+        assert_eq!(super::sniff_image(b"\x89PNG\r\n\x1a\n"), "image/png");
+        assert_eq!(super::sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(super::sniff_image(b"nope"), "application/octet-stream");
+    }
+
     /// Tauri decodes the window icon as 8-bit RGBA; a 16-bit PNG panics at
     /// startup ("invalid icon"), before the window ever shows (v0.1.1 on
     /// Android). The PNG header: bit depth at byte 24, colour type at 25 (6 = RGBA).

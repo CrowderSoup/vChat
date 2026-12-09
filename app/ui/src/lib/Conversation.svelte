@@ -3,7 +3,7 @@
   // outbox), then one check once the server has it; a failed message is
   // outlined in red, tap to retry. In a channel: who sent what, and
   // @mentions of you get a teal edge. Photos load (decrypt) when shown.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import PhotoBubble from './PhotoBubble.svelte';
   import ReactionBar from './ReactionBar.svelte';
@@ -14,7 +14,10 @@
     chatName,
     firstUrl,
     preparePhoto,
+    sharedPhoto,
     type Chat,
+    type Draft,
+    type SharedImage,
     type LinkPreview,
     type Message,
   } from './backend.ts';
@@ -28,6 +31,8 @@
     onsent,
     oninfo,
     onphoto,
+    draft = null,
+    ondraft = () => {},
   }: {
     chat: Chat;
     messages: Message[];
@@ -37,6 +42,10 @@
     onsent: (m: Message) => void;
     oninfo: () => void;
     onphoto: (m: Message) => void;
+    /** Shared from another app: text for the composer, photos for the tray. */
+    draft?: Draft | null;
+    /** The draft was taken in. */
+    ondraft?: () => void;
   } = $props();
 
   let text = $state('');
@@ -169,6 +178,7 @@
 
   async function send(event: SubmitEvent) {
     event.preventDefault();
+    if (shown.length) return sendTray();
     const body = text.trim();
     if (!body) return;
     error = '';
@@ -195,6 +205,53 @@
       const caption = text.trim();
       onsent(await call('send_photo', { chat: chat.id, caption, ...photo }));
       text = '';
+    } catch (e) {
+      error = (e as { message?: string })?.message ?? "Couldn't send the photo.";
+    } finally {
+      uploading = false;
+    }
+  }
+
+  // Photos shared into vChat, waiting to be sent (with the text as the
+  // first one's caption). Kept per chat, so they don't follow you elsewhere.
+  let tray = $state<(SharedImage & { chat: string })[]>([]);
+  let loadingTray = $state(0);
+  const shown = $derived(tray.filter((t) => t.chat === chat.id));
+  $effect(() => {
+    if (!draft || draft.chat !== chat.id) return;
+    const d = draft;
+    untrack(() => {
+      if (d.text) text = text.trim() ? `${text}\n${d.text}` : d.text;
+      if (d.note) error = d.note;
+      ondraft();
+      loadShared(d.chat, d.photos);
+    });
+  });
+
+  /** One at a time, so only one photo's bytes are in flight at once. */
+  async function loadShared(chatId: string, paths: string[]) {
+    loadingTray += paths.length;
+    for (const path of paths) {
+      try {
+        tray = [...tray, { ...(await sharedPhoto(path)), chat: chatId }];
+      } catch (e) {
+        error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
+      } finally {
+        loadingTray -= 1;
+      }
+    }
+  }
+
+  async function sendTray() {
+    error = '';
+    uploading = true;
+    try {
+      for (const item of shown) {
+        const photo = await preparePhoto(item.file);
+        onsent(await call('send_photo', { chat: chat.id, caption: text.trim(), ...photo }));
+        text = '';
+        tray = tray.filter((t) => t !== item);
+      }
     } catch (e) {
       error = (e as { message?: string })?.message ?? "Couldn't send the photo.";
     } finally {
@@ -338,6 +395,7 @@
 <form class="composer" onsubmit={send}>
   {#if error}<p class="note error" role="alert">{error}</p>{/if}
   {#if uploading}<p class="fine">Encrypting and uploading the photo…</p>{/if}
+  {#if loadingTray > 0}<p class="fine">Getting the shared photos ready…</p>{/if}
   {#if card || cardLoading}
     <div class="draft-card">
       {#if card?.image}<img src="data:image/jpeg;base64,{card.image}" alt="" />{/if}
@@ -350,6 +408,18 @@
         {/if}
       </span>
       <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" size={16} /></button>
+    </div>
+  {/if}
+  {#if shown.length}
+    <div class="tray" aria-label="Photos to send">
+      {#each shown as item (item.id)}
+        <span class="thumb">
+          <img src={item.url} alt="" />
+          <button type="button" class="drop" onclick={() => (tray = tray.filter((t) => t !== item))} aria-label="Don't send this photo" disabled={uploading}>
+            <Icon name="close" size={14} />
+          </button>
+        </span>
+      {/each}
     </div>
   {/if}
   <div class="fields">
@@ -369,7 +439,7 @@
         }
       }}
     ></textarea>
-    <button class="round send" type="submit" disabled={!text.trim()} aria-label="Send"><Icon name="send" /></button>
+    <button class="round send" type="submit" disabled={uploading || loadingTray > 0 || (!text.trim() && !shown.length)} aria-label="Send"><Icon name="send" /></button>
   </div>
 </form>
 
@@ -702,6 +772,37 @@
     color: var(--on-teal);
     font: 700 0.8125rem/1 var(--font-ui);
     box-shadow: var(--shadow-md);
+  }
+  .tray {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+  }
+  .thumb {
+    position: relative;
+    flex: none;
+    width: 72px;
+    height: 72px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--line-soft);
+    background: var(--card);
+  }
+  .thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .thumb .drop {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 26px;
+    height: 26px;
+    margin: 0;
+    background: var(--paper);
+    box-shadow: var(--shadow-sm);
   }
   .composer {
     flex: none;

@@ -80,6 +80,15 @@ export type LinkStatus = {
   awaiting: boolean;
   pending: PendingDevice[];
 };
+/** Something shared into vChat from another app (Android's share sheet):
+ * the chat picked there, if any, text, and photos (for shared_photo), and
+ * how many photos were left out (too big, or unreadable). */
+export type Shared = {
+  chat: string | null;
+  text: string;
+  photos: string[];
+  skipped: number;
+};
 export type ChatSummary = {
   chat: Chat;
   last: Message | null;
@@ -108,6 +117,10 @@ type Commands = {
   sync_now: [Record<string, never>, null];
   set_live: [{ on: boolean }, null];
   take_open_chat: [Record<string, never>, string | null];
+  take_share: [Record<string, never>, Shared | null];
+  shared_photo: [{ path: string }, { mime: string; data: string }];
+  drop_share: [Record<string, never>, null];
+  opened_chat: [{ chat: string }, null];
   font_scale: [Record<string, never>, number];
   spaces: [Record<string, never>, Chat[]];
   create_space: [{ name: string }, Chat];
@@ -377,6 +390,35 @@ export async function preparePhoto(file: File) {
   }
 }
 
+/** A shared photo, ready for the composer's tray: the File for
+ * preparePhoto, and a data: URL to show it (the CSP allows no blob: URLs). */
+export type SharedImage = { id: number; file: File; url: string };
+
+/** What to put in a chat's composer once it opens: shared text, and the
+ * shared photos' paths (loaded one at a time, by the composer). */
+export type Draft = {
+  chat: string;
+  text: string;
+  photos: string[];
+  /** Why some photos didn't come along, if they didn't. */
+  note: string;
+};
+
+let sharedIds = 0;
+
+/** A photo shared into vChat. Read once: Rust deletes its copy. */
+export async function sharedPhoto(path: string): Promise<SharedImage> {
+  const { mime, data } = await call("shared_photo", { path });
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return {
+    id: ++sharedIds,
+    file: new File([bytes], "shared", { type: mime }),
+    url: `data:${mime};base64,${data}`,
+  };
+}
+
 /** "4:52 PM" today, "Mon" this week, "Nov 30" before that. */
 export function when(ms: number, now: Date = new Date()): string {
   const date = new Date(ms);
@@ -536,6 +578,11 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
             image_type: null,
           };
     case "open_web":
+    case "drop_share":
+    case "opened_chat":
+      return null;
+    case "take_share":
+      // Nothing is ever shared into the browser stand-in.
       return null;
     case "waiting":
       return [];

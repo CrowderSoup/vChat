@@ -27,7 +27,9 @@ kotlin {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.9.0")
+    // 1.10+ for IntentCompat's typed extras; setAuthenticationRequired,
+    // pushDynamicShortcut and long-lived shortcuts are older.
+    implementation("androidx.core:core-ktx:1.13.1")
     // FCM. Firebase starts itself from res/values/firebase.xml (the values
     // the google-services Gradle plugin would generate), so the app module
     // needs no Google plugin.

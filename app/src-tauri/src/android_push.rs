@@ -3,7 +3,7 @@
 //! open; a panic must never cross into Java, so each is caught.
 
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::jstring;
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -17,10 +17,13 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_onWake<'local>
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     data_dir: JString<'local>,
+    since: JString<'local>,
 ) -> jstring {
     crate::init_logging();
     let dir = PathBuf::from(string(&mut env, &data_dir));
-    let json = catch_unwind(AssertUnwindSafe(|| crate::background::on_wake(&dir))).unwrap_or_else(|_| "[]".into());
+    let since = string(&mut env, &since);
+    let json =
+        catch_unwind(AssertUnwindSafe(|| crate::background::on_wake(&dir, &since))).unwrap_or_else(|_| "{}".into());
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -48,8 +51,11 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_registerKeys<'
     let _ = catch_unwind(AssertUnwindSafe(|| crate::android_keys::register(&mut env, &keys)));
 }
 
-/// Reply from a notification: queue it and send now. True once the server
-/// has it; false leaves it in the outbox for the next sync.
+/// Reply from a notification: queue it and send now. JSON
+/// `{"sent": bool, "notice": Notice|null}`: once the server has it, the
+/// chat's conversation with the reply in it, for Kotlin to repost (`since`:
+/// where the showing notification starts). Not sent leaves it in the outbox
+/// for the next sync.
 #[no_mangle]
 pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_reply<'local>(
     mut env: JNIEnv<'local>,
@@ -57,26 +63,37 @@ pub extern "system" fn Java_com_crowdersoup_vchat_push_PushBridge_reply<'local>(
     data_dir: JString<'local>,
     chat: JString<'local>,
     text: JString<'local>,
-) -> jboolean {
+    since: JString<'local>,
+) -> jstring {
     crate::init_logging();
     let dir = PathBuf::from(string(&mut env, &data_dir));
     let chat = string(&mut env, &chat);
     let text = string(&mut env, &text);
-    let sent = catch_unwind(AssertUnwindSafe(|| {
+    let since = string(&mut env, &since);
+    let result = catch_unwind(AssertUnwindSafe(|| {
         crate::core::with(&dir, |client| {
             let queued = client.queue_text(&chat, &text)?;
             let changed = client.flush_outbox()?;
-            Ok(changed.iter().any(|m| m.id == queued.id && m.state == "sent"))
+            if !changed.iter().any(|m| m.id == queued.id && m.state == "sent") {
+                return Ok(None);
+            }
+            // Sent, even if the conversation can't be read back (then Kotlin
+            // just clears the notification).
+            Ok(Some(crate::background::replied_notice(client, &chat, &since, &queued.id).ok()))
         })
     }));
-    match sent {
-        Ok(Ok(true)) => JNI_TRUE,
+    let json = match result {
+        Ok(Ok(Some(notice))) => serde_json::json!({ "sent": true, "notice": notice }),
+        Ok(Ok(None)) => serde_json::json!({ "sent": false, "notice": null }),
         Ok(Err(e)) => {
             log::warn!("reply failed: {e}");
-            JNI_FALSE
+            serde_json::json!({ "sent": false, "notice": null })
         }
-        _ => JNI_FALSE,
-    }
+        Err(_) => serde_json::json!({ "sent": false, "notice": null }),
+    };
+    env.new_string(json.to_string())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
