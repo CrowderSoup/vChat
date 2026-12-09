@@ -12,7 +12,9 @@ import base64
 import binascii
 import json
 import logging
+import re
 import threading
+import time
 
 from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
@@ -28,9 +30,17 @@ from apps.devices.models import Device
 from apps.push import fcm
 
 from . import live
-from .models import Envelope, Group, GroupMember, KeyPackage, Waiting
+from .models import Delivery, Envelope, Group, GroupMember, KeyPackage, Waiting
 
 log = logging.getLogger(__name__)
+
+# A message's id, as its sender's device chose it (a UUID today).
+MESSAGE_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+MAX_DELIVERED_ASK = 500
+# One typing signal per device per this many seconds; the rest are dropped.
+TYPING_SECONDS = 3.0
+_typing_lock = threading.Lock()
+_typing_at: dict[str, float] = {}
 
 MAX_BLOB = 256 * 1024
 MAX_KEY_PACKAGE = 16 * 1024
@@ -416,11 +426,15 @@ def commit(request):
 @api
 def message(request):
     """An application message for the group's current epoch, to every member
-    but the sender."""
+    but the sender. With `message_id` (optional: older apps don't send it),
+    the server tracks when it reaches the others' devices (✓✓)."""
     data = _json(request)
     group_id = _group_id(data.get("group_id"))
     epoch = _int(data.get("epoch"), "epoch")
     raw = _bytes(data.get("data"), limit=MAX_BLOB, field="data")
+    message_id = data.get("message_id")
+    if message_id is not None and (not isinstance(message_id, str) or not MESSAGE_ID.match(message_id)):
+        raise BadRequest("message_id is up to 64 letters, digits and dashes")
     sender = request.device
     with transaction.atomic():
         group = _locked_group(group_id, sender)
@@ -429,12 +443,84 @@ def message(request):
         if epoch != group.epoch:
             return JsonResponse({"error": "stale epoch", "epoch": group.epoch}, status=409)
         recipients = list(Device.objects.filter(group_memberships__group=group).exclude(pk=sender.pk))
+        delivery = _delivery(group, message_id, request.user, recipients) if message_id else None
         Envelope.objects.bulk_create(
-            Envelope(recipient=d, group=group, kind="application", epoch=epoch, sender=sender, data=raw)
+            Envelope(
+                recipient=d,
+                group=group,
+                kind="application",
+                epoch=epoch,
+                sender=sender,
+                data=raw,
+                # Your own other devices getting it doesn't make it delivered.
+                delivery=delivery if d.user_id != sender.user_id else None,
+            )
             for d in recipients
         )
         _wake([d.pk for d in recipients])
     return JsonResponse({"status": "sent"})
+
+
+def _delivery(group, message_id, user, recipients):
+    """The message's delivery record: waiting on every other person in the
+    group. None when there's nobody else (a DM with someone who hasn't
+    installed vChat yet stays at one check)."""
+    others = sorted({d.user_id for d in recipients if d.user_id != user.pk and d.revoked_at is None})
+    if not others:
+        return None
+    delivery, _ = Delivery.objects.get_or_create(
+        group=group, message_id=message_id, defaults={"sender": user, "waiting": others}
+    )
+    # A resend of the same message adds to the same record; someone else's
+    # id is left alone.
+    return delivery if delivery.sender_id == user.pk else None
+
+
+def _acked(device, up_to):
+    """This device has these envelopes: the people it belongs to are no longer
+    waited on for their messages. Returns the deliveries that just finished."""
+    ids = list(
+        Envelope.objects.filter(
+            recipient=device, id__lte=up_to, delivery__isnull=False, delivery__delivered_at__isnull=True
+        )
+        .values_list("delivery_id", flat=True)
+        .distinct()
+    )
+    if not ids:
+        return []
+    done = []
+    now = timezone.now()
+    for delivery in Delivery.objects.select_for_update().filter(pk__in=ids, delivered_at__isnull=True).order_by("pk"):
+        if device.user_id not in delivery.waiting:
+            continue
+        delivery.waiting = [u for u in delivery.waiting if u != device.user_id]
+        if not delivery.waiting:
+            delivery.delivered_at = now
+            done.append(delivery)
+        delivery.save(update_fields=["waiting", "delivered_at"])
+    return done
+
+
+def _tell_delivered(done):
+    """After the transaction commits: the senders' open apps (all their
+    devices) hear which messages got there. Closed ones ask on their next
+    sync (POST /api/delivered); never a push."""
+    if not done:
+        return
+    by_sender: dict[int, dict[str, list[str]]] = {}
+    for delivery in done:
+        by_sender.setdefault(delivery.sender_id, {}).setdefault(delivery.group_id, []).append(delivery.message_id)
+    devices = {
+        user_id: [str(pk) for pk in Device.objects.filter(user_id=user_id, revoked_at__isnull=True).values_list("pk", flat=True)]
+        for user_id in by_sender
+    }
+
+    def run():
+        for user_id, groups in by_sender.items():
+            for group_id, ids in groups.items():
+                live.send(devices[user_id], "delivered", {"group_id": group_id, "ids": ids})
+
+    transaction.on_commit(run)
 
 
 # --- delivery ---------------------------------------------------------------
@@ -476,15 +562,70 @@ def sync(request):
 @device_required
 @api
 def ack(request):
-    """This device has processed everything up to `up_to`: drop it."""
+    """This device has processed everything up to `up_to`: drop it. (Which
+    also tells senders their messages got here: the ✓✓.)"""
     up_to = _int(_json(request).get("up_to"), "up_to")
-    deleted, _ = Envelope.objects.filter(recipient=request.device, id__lte=up_to).delete()
+    with transaction.atomic():
+        _tell_delivered(_acked(request.device, up_to))
+        deleted, _ = Envelope.objects.filter(recipient=request.device, id__lte=up_to).delete()
     return JsonResponse({"deleted": deleted})
+
+
+@csrf_exempt
+@require_POST
+@device_required
+@api
+def delivered(request):
+    """Which of these messages (ids the caller's person sent) have reached
+    everyone: for catching up on ✓✓ missed while the app was closed."""
+    ids = _json(request).get("ids") or []
+    if not isinstance(ids, list) or len(ids) > MAX_DELIVERED_ASK or not all(isinstance(i, str) for i in ids):
+        raise BadRequest(f"ids: up to {MAX_DELIVERED_ASK} message ids")
+    found = Delivery.objects.filter(
+        sender=request.user, message_id__in=ids, delivered_at__isnull=False
+    ).values_list("message_id", flat=True)
+    return JsonResponse({"delivered": sorted(set(found))})
+
+
+@csrf_exempt
+@require_POST
+@device_required
+@api
+def typing(request):
+    """Tell the others in a group whose apps are open right
+    now that this person is typing. Content-free, never stored, never pushed: an app that isn't open
+    simply doesn't hear it. At most one per device every few seconds."""
+    group_id = _group_id(_json(request).get("group_id"))
+    device = request.device
+    if not GroupMember.objects.filter(group_id=group_id, device=device).exists():
+        return JsonResponse({"error": "not found"}, status=404)
+    now = time.monotonic()
+    key = str(device.pk)
+    with _typing_lock:
+        if now - _typing_at.get(key, float("-inf")) < TYPING_SECONDS:
+            return JsonResponse({"status": "ok"})
+        _typing_at[key] = now
+        if len(_typing_at) > 1000:  # forget devices that have stopped
+            for k in [k for k, t in _typing_at.items() if now - t >= TYPING_SECONDS]:
+                del _typing_at[k]
+    others = (
+        GroupMember.objects.filter(group_id=group_id, device__revoked_at__isnull=True)
+        .exclude(device__user=request.user)
+        .values_list("device_id", flat=True)
+    )
+    live.send(live.listening(others), "typing", {"group_id": group_id, "handle": request.user.handle})
+    return JsonResponse({"status": "ok"})
+
+
+def _sse(name: str, data: dict) -> bytes:
+    return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
 
 
 async def events(request):
     """Server-sent events for an open app: `wake` when something arrives
-    (then the app syncs). Ends after a few minutes; the app reconnects."""
+    (then the app syncs); `delivered` (ids of your messages that reached
+    everyone) and `typing` (who, in which group). Ends after a few minutes;
+    the app reconnects."""
     device = await sync_to_async(device_from_request)(request)
     if device is None:
         return JsonResponse({"error": "unauthorized"}, status=401)
@@ -492,7 +633,7 @@ async def events(request):
 
     async def stream():
         entry = live.subscribe(device_id)
-        _, event = entry
+        event = entry.event
         loop = asyncio.get_running_loop()
         deadline = loop.time() + STREAM_SECONDS
         try:
@@ -502,7 +643,11 @@ async def events(request):
                 try:
                     await asyncio.wait_for(event.wait(), HEARTBEAT_SECONDS)
                     event.clear()
-                    yield b"event: wake\ndata: {}\n\n"
+                    wake, queued = entry.take()
+                    for name, data in queued:
+                        yield _sse(name, data)
+                    if wake:
+                        yield b"event: wake\ndata: {}\n\n"
                 except TimeoutError:
                     yield b": ping\n\n"
         finally:

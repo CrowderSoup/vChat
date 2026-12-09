@@ -38,7 +38,7 @@ const ATTEMPTS: usize = 4;
 
 const CHAT_COLS: &str = "group_id, kind, peer_handle, title, space, notify, save_photos";
 const MESSAGE_COLS: &str =
-    "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo, link, photos, reply_to, reply_preview";
+    "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo, link, photos, reply_to, reply_preview, delivered";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Chat {
@@ -68,6 +68,9 @@ pub struct Message {
     pub outgoing: bool,
     /// Outgoing: "pending" (in the outbox), "sent", or "failed". Incoming: "sent".
     pub state: String,
+    /// Outgoing and sent: it's on a device of everyone else in the chat (✓✓).
+    /// Never "read": vChat has no read receipts.
+    pub delivered: bool,
     pub mentions: Vec<String>,
     /// The first photo (as before several photos).
     pub photo: Option<PhotoRef>,
@@ -132,6 +135,8 @@ pub enum Event {
     Message { message: Message },
     /// Someone reacted (or took a reaction back) to a message.
     Reaction { chat: String, message: String },
+    /// Your message reached everyone in the chat (✓✓).
+    Delivered { chat: String, message: String },
     /// This device is out of a chat (you left it, here or on another device).
     ChatLeft { chat: String },
     /// A message or commit that couldn't be processed (M5: "Repair chat").
@@ -542,7 +547,7 @@ impl<S: DeviceSigner> Client<S> {
 
     fn send_info(&mut self, group_id: &[u8], info: &ChatInfo) -> Result<()> {
         let payload = serde_json::to_vec(&AppMessage::info(info.clone())).map_err(|e| Error::Mls(e.to_string()))?;
-        self.send_payload(group_id, &payload)
+        self.send_payload(group_id, &payload, None)
     }
 
     /// Add people (all their devices) to an existing group.
@@ -807,7 +812,7 @@ impl<S: DeviceSigner> Client<S> {
 
     fn leave_group(&mut self, group_id: &[u8]) -> Result<()> {
         let payload = serde_json::to_vec(&AppMessage::leave()).map_err(|e| Error::Mls(e.to_string()))?;
-        self.send_payload(group_id, &payload)?;
+        self.send_payload(group_id, &payload, None)?;
         self.api.leave_group(group_id)?;
         self.forget(group_id)
     }
@@ -1154,8 +1159,8 @@ impl<S: DeviceSigner> Client<S> {
         let inserted = self.store.db.execute(
             "INSERT OR IGNORE INTO vchat_messages
                (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo, link,
-                photos, reply_to, reply_preview)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                photos, reply_to, reply_preview, delivered)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
             params![
                 message.id,
                 group_id,
@@ -1337,16 +1342,18 @@ impl<S: DeviceSigner> Client<S> {
     /// server or MLS refuses is marked failed and the rest go on. Returns
     /// the messages whose state changed.
     pub fn flush_outbox(&mut self) -> Result<Vec<Message>> {
-        let pending: Vec<(String, Vec<u8>, Vec<u8>)> = {
+        let pending: Vec<(String, Vec<u8>, Vec<u8>, String)> = {
             let mut statement = self.store.db.prepare(
-                "SELECT id, group_id, payload FROM vchat_messages WHERE state = 'pending' ORDER BY received_at, rowid",
+                "SELECT id, group_id, payload, kind FROM vchat_messages WHERE state = 'pending' ORDER BY received_at, rowid",
             )?;
-            let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let mut changed = Vec::new();
-        for (id, group_id, payload) in pending {
-            let state = match self.send_payload(&group_id, &payload) {
+        for (id, group_id, payload, kind) in pending {
+            // Messages get ✓✓; a reaction doesn't show one.
+            let track = (kind != "reaction").then_some(id.as_str());
+            let state = match self.send_payload(&group_id, &payload, track) {
                 Ok(()) => "sent",
                 Err(Error::Network(_)) | Err(Error::Unauthorized) => break,
                 Err(_) => "failed",
@@ -1379,7 +1386,7 @@ impl<S: DeviceSigner> Client<S> {
                 &format!("SELECT {MESSAGE_COLS}, group_id FROM vchat_messages WHERE id = ?1"),
                 [id],
                 |r| {
-                    let chat = b64(&r.get::<_, Vec<u8>>(13)?);
+                    let chat = b64(&r.get::<_, Vec<u8>>(14)?);
                     row_message(r, &chat)
                 },
             )
@@ -1396,14 +1403,15 @@ impl<S: DeviceSigner> Client<S> {
             }))
     }
 
-    fn send_payload(&mut self, group_id: &[u8], plaintext: &[u8]) -> Result<()> {
+    /// Encrypt and send. `message_id`: track its delivery (✓✓).
+    fn send_payload(&mut self, group_id: &[u8], plaintext: &[u8], message_id: Option<&str>) -> Result<()> {
         for attempt in 0..ATTEMPTS {
             let mut group = self.load(group_id)?;
             let out = group
                 .create_message(&self.store.provider, &self.signer, plaintext)
                 .map_err(mls)?;
             let data = out.tls_serialize_detached().map_err(mls)?;
-            match self.api.send(group_id, group.epoch().as_u64(), &data) {
+            match self.api.send(group_id, group.epoch().as_u64(), &data, message_id) {
                 Ok(()) => return Ok(()),
                 Err(Error::Conflict) if attempt + 1 < ATTEMPTS => {
                     self.sync_inner()?;
@@ -1471,19 +1479,76 @@ impl<S: DeviceSigner> Client<S> {
         Err(Error::Conflict)
     }
 
+    // --- delivered marks and typing -------------------------------------------
+
+    /// Ask the server which of your sent messages have reached everyone since
+    /// (what an open app hears live, caught up after it was closed). Only
+    /// recent ones: the server forgets after 30 days.
+    pub fn refresh_delivered(&mut self) -> Result<Vec<Event>> {
+        const MONTH_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+        let waiting: Vec<String> = {
+            let mut statement = self.store.db.prepare(
+                "SELECT id FROM vchat_messages
+                 WHERE outgoing = 1 AND state = 'sent' AND delivered = 0 AND kind != 'reaction' AND received_at > ?1
+                 ORDER BY received_at DESC LIMIT 500",
+            )?;
+            let rows = statement.query_map([now_ms() - MONTH_MS], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        if waiting.is_empty() {
+            return Ok(Vec::new());
+        }
+        let delivered = self.api.delivered(&waiting)?;
+        self.mark_delivered(None, &delivered)
+    }
+
+    /// These messages of yours reached everyone (the server said so, live or
+    /// on asking). `chat`: only in that chat. Returns an event per message
+    /// that changed.
+    pub fn mark_delivered(&mut self, chat: Option<&str>, ids: &[String]) -> Result<Vec<Event>> {
+        let group = chat.map(unb64).transpose()?;
+        let mut events = Vec::new();
+        for id in ids {
+            let changed = self.store.db.execute(
+                "UPDATE vchat_messages SET delivered = 1
+                 WHERE id = ?1 AND outgoing = 1 AND delivered = 0 AND (?2 IS NULL OR group_id = ?2)",
+                params![id, group],
+            )?;
+            if changed == 1 {
+                if let Some(message) = self.message(id)? {
+                    events.push(Event::Delivered {
+                        chat: message.chat,
+                        message: message.id,
+                    });
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    /// Tell the others in a chat whose apps are open that you're typing.
+    /// Content-free and not an MLS message (that would cost a ratchet step).
+    pub fn typing(&self, chat: &str) -> Result<()> {
+        self.api.typing(&unb64(chat)?)
+    }
+
     // --- receiving ------------------------------------------------------------
 
     /// Fetch and process everything waiting for this device, in order (and
     /// tell the server it can drop them), then send anything in the outbox.
     pub fn sync(&mut self) -> Result<Vec<Event>> {
         self.register()?;
-        let events = self.sync_inner()?;
+        let mut events = self.sync_inner()?;
         for (group_id, handle) in std::mem::take(&mut self.departures) {
             if let Err(e) = self.remove_departed(&group_id, &handle) {
                 log::warn!("couldn't take someone who left out of a chat: {e}");
             }
         }
         let _ = self.flush_outbox();
+        match self.refresh_delivered() {
+            Ok(delivered) => events.extend(delivered),
+            Err(e) => log::warn!("couldn't check which messages were delivered: {e}"),
+        }
         let _ = self.refresh_own_devices();
         if let Err(e) = self.add_waiting() {
             log::warn!("adding people who've installed vChat: {e}");
@@ -1805,6 +1870,8 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
         reply_preview: reply_preview.and_then(|p| serde_json::from_str(&p).ok()),
         reply_found: false,
         link: link.and_then(|l| serde_json::from_str(&l).ok()),
+        // NULL: sent before delivered marks existed; shown as one check.
+        delivered: r.get::<_, Option<i64>>(13)? == Some(1),
         reactions: Vec::new(),
     })
 }

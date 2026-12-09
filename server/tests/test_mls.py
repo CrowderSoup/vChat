@@ -342,3 +342,199 @@ def test_leaving_a_group(dm, aaron_phone, avery_phone):
     # The last one out: the group goes.
     aaron_phone.post("/api/groups/leave", {"group_id": dm})
     assert not Group.objects.filter(id=dm).exists()
+
+
+# --- delivered marks (✓✓) ----------------------------------------------------------------
+
+
+@pytest.fixture
+def heard(monkeypatch, django_capture_on_commit_callbacks):
+    """What the live hub was asked to send: (device ids, event, data)."""
+    sent = []
+    monkeypatch.setattr(live, "send", lambda ids, name, data: sent.append((sorted(map(str, ids)), name, data)) or 0)
+    monkeypatch.setattr(live, "listening", lambda ids: [str(d) for d in ids])
+    return sent
+
+
+def _send(phone, group, epoch, message_id=None):
+    body = {"group_id": group, "epoch": epoch, "data": b64(b"ciphertext")}
+    if message_id:
+        body["message_id"] = message_id
+    return phone.post("/api/groups/messages", body)
+
+
+def _ack_all(phone):
+    envelopes = phone.sync()
+    phone.post("/api/ack", {"up_to": envelopes[-1]["id"] if envelopes else 0})
+
+
+def _delivered(phone, ids):
+    return phone.post("/api/delivered", {"ids": ids}).json()["delivered"]
+
+
+def test_a_dm_is_delivered_when_their_device_acks(dm, aaron_phone, avery_phone, heard, django_capture_on_commit_callbacks):
+    assert _send(aaron_phone, dm, 1, "m-1").json() == {"status": "sent"}
+    assert _delivered(aaron_phone, ["m-1"]) == []
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-1", "nope"]) == ["m-1"]
+    # Aaron's open apps hear it at once.
+    assert heard == [([str(aaron_phone.device.pk)], "delivered", {"group_id": dm, "ids": ["m-1"]})]
+    # The envelope is gone; the record stays, so later asks still work.
+    assert Envelope.objects.count() == 0
+    assert _delivered(aaron_phone, ["m-1"]) == ["m-1"]
+    # Only the sender's person can ask about it.
+    assert _delivered(avery_phone, ["m-1"]) == []
+
+
+def test_your_other_devices_dont_count(dm, aaron, aaron_phone, avery_phone, heard, django_capture_on_commit_callbacks):
+    laptop = Phone(aaron, "Laptop").ready()
+    aaron_phone.post(
+        "/api/groups/commit",
+        {"group_id": dm, "epoch": 1, "commit": b64(b"c"), "welcome": b64(b"w"), "add_devices": [str(laptop.device.pk)]},
+    )
+    _send(aaron_phone, dm, 2, "m-2")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(laptop)
+    assert _delivered(aaron_phone, ["m-2"]) == [] and heard == []
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(laptop, ["m-2"]) == ["m-2"]  # either of Aaron's devices can ask
+    [(devices, name, _)] = heard
+    assert name == "delivered" and devices == sorted([str(aaron_phone.device.pk), str(laptop.device.pk)])
+
+
+def test_a_channel_needs_everyone_on_one_device(dm, aaron_phone, avery_phone, django_user_model, heard, django_capture_on_commit_callbacks):
+    dad = django_user_model.objects.create_user("Dad")
+    dad_phone, dad_tablet = Phone(dad, "Phone").ready(), Phone(dad, "Tablet").ready()
+    aaron_phone.post(
+        "/api/groups/commit",
+        {
+            "group_id": dm,
+            "epoch": 1,
+            "commit": b64(b"c"),
+            "welcome": b64(b"w"),
+            "add_devices": [str(dad_phone.device.pk), str(dad_tablet.device.pk)],
+        },
+    )
+    _send(aaron_phone, dm, 2, "m-3")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(dad_tablet)  # Dad has it on one device: that's him done
+    assert _delivered(aaron_phone, ["m-3"]) == []
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-3"]) == ["m-3"]
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(dad_phone)  # his other device later: nothing new
+    assert len(heard) == 1
+
+
+def test_old_clients_without_ids_are_unaffected(dm, aaron_phone, avery_phone, heard, django_capture_on_commit_callbacks):
+    from apps.mls.models import Delivery
+
+    assert _send(aaron_phone, dm, 1).json() == {"status": "sent"}
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert Delivery.objects.count() == 0 and heard == []
+    assert _send(aaron_phone, dm, 1, "bad id!").status_code == 400
+    assert _send(aaron_phone, dm, 1, "x" * 65).status_code == 400
+
+
+def test_nobody_else_in_it_stays_one_check(aaron_phone):
+    from apps.mls.models import Delivery
+
+    group = b64(b"just-me-0123456")
+    aaron_phone.post("/api/groups", {"group_id": group})
+    _send(aaron_phone, group, 0, "m-4")
+    assert Delivery.objects.count() == 0
+
+
+def test_a_resend_and_someone_elses_id(dm, aaron_phone, avery_phone, heard, django_capture_on_commit_callbacks):
+    _send(aaron_phone, dm, 1, "m-5")
+    _send(aaron_phone, dm, 1, "m-5")  # the same message again (a retry after a timeout)
+    _send(avery_phone, dm, 1, "m-5")  # Avery can't take over Aaron's record
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-5"]) == ["m-5"]
+    assert _delivered(avery_phone, ["m-5"]) == []
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(aaron_phone)
+    assert len(heard) == 1
+
+
+def test_delivered_asks_are_bounded(aaron_phone):
+    assert aaron_phone.post("/api/delivered", {"ids": ["x"] * 501}).status_code == 400
+    assert aaron_phone.post("/api/delivered", {"ids": "x"}).status_code == 400
+    assert aaron_phone.post("/api/delivered", {}).json() == {"delivered": []}
+
+
+def test_prune_drops_old_delivery_records(dm, aaron_phone, avery_phone):
+    from datetime import timedelta
+
+    from django.core.management import call_command
+    from django.utils import timezone
+
+    from apps.mls.models import Delivery
+
+    _send(aaron_phone, dm, 1, "m-6")
+    Delivery.objects.update(created_at=timezone.now() - timedelta(days=31))
+    call_command("prune_envelopes")
+    assert Delivery.objects.count() == 0
+
+
+# --- typing -------------------------------------------------------------------------------
+
+
+def test_typing_reaches_the_others_open_apps_only(dm, aaron, aaron_phone, avery_phone, heard, monkeypatch):
+    from apps.mls import views
+
+    monkeypatch.setattr(views, "_typing_at", {})
+    laptop = Phone(aaron, "Laptop").ready()
+    GroupMember.objects.create(group_id=dm, device=laptop.device)
+    assert avery_phone.post("/api/typing", {"group_id": dm}).json() == {"status": "ok"}
+    # To Aaron's devices (not Avery's own), with nothing but the group and who.
+    assert heard == [
+        (sorted([str(aaron_phone.device.pk), str(laptop.device.pk)]), "typing", {"group_id": dm, "handle": "AveryQuinn"})
+    ]
+    # Never stored.
+    assert Envelope.objects.filter(recipient=aaron_phone.device).count() == 0
+
+
+def test_typing_is_rate_limited(dm, aaron_phone, avery_phone, heard, monkeypatch):
+    from apps.mls import views
+
+    monkeypatch.setattr(views, "_typing_at", {})
+    clock = [1000.0]
+    monkeypatch.setattr(views.time, "monotonic", lambda: clock[0])
+    for _ in range(5):
+        avery_phone.post("/api/typing", {"group_id": dm})
+    assert len(heard) == 1
+    clock[0] += 3.1
+    avery_phone.post("/api/typing", {"group_id": dm})
+    assert len(heard) == 2
+
+
+def test_typing_needs_membership(dm, django_user_model, heard, monkeypatch):
+    from apps.mls import views
+
+    monkeypatch.setattr(views, "_typing_at", {})
+    stranger = Phone(django_user_model.objects.create_user("stranger"), "Phone").ready()
+    assert stranger.post("/api/typing", {"group_id": dm}).status_code == 404
+    assert stranger.post("/api/typing", {}).status_code == 400
+    assert heard == []
+    assert Client().post("/api/typing", {"group_id": dm}, content_type="application/json").status_code == 401
+
+
+def test_live_hub_queues_events_for_open_streams_only():
+    async def scenario():
+        entry = live.subscribe("device-1")
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, live.send, ["device-1", "device-2"], "typing", {"handle": "a"}) == 1
+        await asyncio.wait_for(entry.event.wait(), 1)
+        assert entry.take() == (False, [("typing", {"handle": "a"})])
+        await loop.run_in_executor(None, live.notify, ["device-1"])
+        assert entry.take() == (True, [])
+        assert live.listening(["device-1", "device-2"]) == ["device-1"]
+        live.unsubscribe("device-1", entry)
+
+    asyncio.run(scenario())

@@ -222,12 +222,30 @@ impl Api {
             .map(|_| ())
     }
 
-    pub fn send(&self, group_id: &[u8], epoch: u64, data: &[u8]) -> Result<()> {
-        self.post::<serde_json::Value>(
-            "/api/groups/messages",
-            &serde_json::json!({ "group_id": b64(group_id), "epoch": epoch, "data": b64(data) }),
-        )
-        .map(|_| ())
+    /// `message_id` (the AppMessage's id) asks the server to track when it
+    /// reaches the others' devices (✓✓): routing metadata, not content.
+    pub fn send(&self, group_id: &[u8], epoch: u64, data: &[u8], message_id: Option<&str>) -> Result<()> {
+        let mut body = serde_json::json!({ "group_id": b64(group_id), "epoch": epoch, "data": b64(data) });
+        if let Some(id) = message_id {
+            body["message_id"] = id.into();
+        }
+        self.post::<serde_json::Value>("/api/groups/messages", &body).map(|_| ())
+    }
+
+    /// Which of these messages (sent by this person) have reached everyone.
+    pub fn delivered(&self, ids: &[String]) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Delivered {
+            delivered: Vec<String>,
+        }
+        Ok(self.post::<Delivered>("/api/delivered", &serde_json::json!({ "ids": ids }))?.delivered)
+    }
+
+    /// "I'm typing" to the others in a group whose apps are open. Nothing
+    /// but the group: the server never stores it.
+    pub fn typing(&self, group_id: &[u8]) -> Result<()> {
+        self.post::<serde_json::Value>("/api/typing", &serde_json::json!({ "group_id": b64(group_id) }))
+            .map(|_| ())
     }
 
     /// Room in the bucket for an encrypted photo: its id and a URL to PUT

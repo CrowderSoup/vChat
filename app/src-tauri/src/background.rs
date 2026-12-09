@@ -340,6 +340,7 @@ mod tests {
             sent_at: id.len() as i64,
             outgoing,
             state: "sent".into(),
+            delivered: false,
             mentions: vec![],
             photo: None,
             photos: vec![],

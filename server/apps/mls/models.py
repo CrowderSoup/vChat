@@ -58,11 +58,35 @@ class Envelope(models.Model):
     epoch = models.BigIntegerField()
     sender = models.ForeignKey("devices.Device", null=True, on_delete=models.SET_NULL, related_name="+")
     data = models.BinaryField()
+    # The message this carries, when its sender asked to know it arrived.
+    delivery = models.ForeignKey("Delivery", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["id"]
         indexes = [models.Index(fields=["recipient", "id"])]
+
+
+class Delivery(models.Model):
+    """Whether a message reached everyone it was for: the ✓✓. Outlives its
+    envelopes (they go on ack), so the sender's devices can ask later.
+
+    `message_id` is the id the sender's device gave the message (a random
+    UUID; routing metadata like the group id, never the content). `waiting`
+    is the other people (user ids) none of whose devices has acknowledged it
+    yet; when it's empty, `delivered_at` is set. No read receipts, ever: this
+    only says a device picked it up."""
+
+    group = models.ForeignKey(Group, on_delete=models.CASCADE, related_name="+")
+    message_id = models.CharField(max_length=64)
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    waiting = models.JSONField(default=list)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["group", "message_id"], name="unique_delivery")]
+        indexes = [models.Index(fields=["sender", "message_id"])]
 
 
 class Waiting(models.Model):

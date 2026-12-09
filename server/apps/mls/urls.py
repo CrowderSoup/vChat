@@ -16,5 +16,7 @@ urlpatterns = [
     path("api/groups/messages", views.message, name="mls-message"),
     path("api/sync", views.sync, name="mls-sync"),
     path("api/ack", views.ack, name="mls-ack"),
+    path("api/delivered", views.delivered, name="mls-delivered"),
+    path("api/typing", views.typing, name="mls-typing"),
     path("api/events", views.events, name="mls-events"),
 ]

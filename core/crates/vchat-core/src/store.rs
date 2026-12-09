@@ -177,6 +177,19 @@ impl Store {
                  ALTER TABLE vchat_messages ADD COLUMN reply_to TEXT;
                  ALTER TABLE vchat_messages ADD COLUMN reply_preview TEXT;",
         )?;
+        // ✓✓: an outgoing message reached everyone's devices (the server
+        // says so). 0: not yet (asked about on sync), 1: delivered, NULL:
+        // unknown. Messages from before this version are unknown: the server
+        // never tracked them, so they show one check and are never asked
+        // about; ones still in the outbox will be tracked.
+        migrate(
+            &mut db,
+            8,
+            "ALTER TABLE vchat_messages ADD COLUMN delivered INTEGER;
+                 UPDATE vchat_messages SET delivered = 0 WHERE state IN ('pending', 'failed');
+                 CREATE INDEX IF NOT EXISTS vchat_messages_undelivered
+                     ON vchat_messages(received_at) WHERE outgoing = 1 AND delivered = 0;",
+        )?;
         Ok(Self {
             db,
             provider: Provider {
@@ -219,16 +232,16 @@ mod tests {
     fn migrations_run_once_and_a_failed_step_leaves_no_trace() {
         let dir = std::env::temp_dir().join(format!("vchat-store-{}", uuid::Uuid::new_v4()));
         let path = dir.join("vchat.db");
-        assert_eq!(version(&Store::open(&path).unwrap().db), 7);
+        assert_eq!(version(&Store::open(&path).unwrap().db), 8);
         // Again: nothing to do (no "duplicate column").
-        assert_eq!(version(&Store::open(&path).unwrap().db), 7);
+        assert_eq!(version(&Store::open(&path).unwrap().db), 8);
         // A step failing part way: neither its first statement nor its version stick.
         let mut db = open(&path).unwrap();
-        assert!(migrate(&mut db, 8, "CREATE TABLE half_done (x); SELECT * FROM no_such_table;").is_err());
+        assert!(migrate(&mut db, 9, "CREATE TABLE half_done (x); SELECT * FROM no_such_table;").is_err());
         let half: i64 = db
             .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'half_done'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((half, version(&db)), (0, 7));
+        assert_eq!((half, version(&db)), (0, 8));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
