@@ -18,7 +18,7 @@ mod live;
 mod session;
 
 use api::{Api, Authed, LoginPoll};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use session::{Session, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -394,22 +394,26 @@ fn notify_desktop(app: &AppHandle, notices: Vec<background::Notice>) {
     let _ = (app, notices);
 }
 
-/// New photos in chats set to "save photos to phone" go to the gallery.
+/// New photos in chats set to "save photos to phone" go to the gallery
+/// (every one of a message's photos).
 async fn auto_save(app: &AppHandle, dir: PathBuf, events: &[Event]) {
-    let ids: Vec<String> = events
+    let photos: Vec<(String, usize)> = events
         .iter()
         .filter_map(|e| match e {
-            Event::Message { message } if message.photo.is_some() && !message.outgoing => Some(message.id.clone()),
+            Event::Message { message } if !message.outgoing => {
+                Some((0..message.photos.len()).map(|i| (message.id.clone(), i)).collect::<Vec<_>>())
+            }
             _ => None,
         })
+        .flatten()
         .collect();
-    for id in ids {
+    for (id, index) in photos {
         let saved = blocking(dir.clone(), move |client| {
             let message = client.message(&id)?.ok_or(vchat_core::Error::NoSuchChat)?;
             if !client.chat_info(&message.chat)?.save_photos {
                 return Ok(None);
             }
-            client.photo_file(&id).map(Some)
+            client.photo_file_at(&id, index).map(Some)
         })
         .await;
         if let Ok(Some(path)) = saved {
@@ -479,14 +483,17 @@ async fn send(
     chat: String,
     text: String,
     link: Option<vchat_core::LinkPreview>,
+    reply_to: Option<String>,
 ) -> Result<Message, Failure> {
     main_window(&window)?;
     let text = text.trim().to_string();
     if text.is_empty() || text.len() > 20_000 {
         return Err(failure("Messages can be up to 20,000 characters"));
     }
-    let message =
-        blocking(state.data_dir.clone(), move |client| client.queue_text_with_link(&chat, &text, link)).await?;
+    let message = blocking(state.data_dir.clone(), move |client| {
+        client.queue_text_with_link(&chat, &text, link, reply_to.as_deref())
+    })
+    .await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
 }
@@ -585,37 +592,65 @@ fn unbase64(value: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|_| failure("That photo didn't come through"))
 }
 
-/// A photo the window resized and re-encoded (JPEG, no metadata): encrypt,
-/// upload, then send in the background.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn send_photo(
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-    chat: String,
+/// A photo the window resized and re-encoded (JPEG, no metadata, base64).
+#[derive(Deserialize)]
+pub struct NewPhoto {
     jpeg: String,
     width: u32,
     height: u32,
     preview: String,
+}
+
+/// Photos the window resized and re-encoded, as one message (with the
+/// caption, maybe quoting another message): encrypt and upload each, then
+/// send in the background.
+#[tauri::command]
+async fn send_photos(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    chat: String,
+    photos: Vec<NewPhoto>,
     caption: String,
+    reply_to: Option<String>,
 ) -> Result<Message, Failure> {
     main_window(&window)?;
-    let (jpeg, preview) = (unbase64(&jpeg)?, unbase64(&preview)?);
+    if photos.is_empty() || photos.len() > vchat_core::envelope::MAX_PHOTOS {
+        return Err(failure("Send up to 10 photos at a time"));
+    }
+    let mut uploaded = Vec::new();
+    for photo in photos {
+        let (jpeg, preview) = (unbase64(&photo.jpeg)?, unbase64(&photo.preview)?);
+        // One upload per call: the core's lock is let go in between, so a
+        // sync isn't stuck behind all of them.
+        let done = blocking(state.data_dir.clone(), move |client| {
+            let reference = client.upload_photo(&jpeg, photo.width, photo.height, &preview)?;
+            Ok((reference, jpeg))
+        })
+        .await
+        .map_err(|e| failure(format!("Couldn't upload the photo. {}", e.message)))?;
+        uploaded.push(done);
+    }
     let message = blocking(state.data_dir.clone(), move |client| {
-        client.queue_photo(&chat, &jpeg, width, height, &preview, caption.trim())
+        let photos: Vec<_> = uploaded.iter().map(|(r, j)| (r.clone(), j.as_slice())).collect();
+        client.queue_photos(&chat, &photos, caption.trim(), reply_to.as_deref())
     })
-    .await
-    .map_err(|e| failure(format!("Couldn't upload the photo. {}", e.message)))?;
+    .await?;
     flush_and_emit(window.app_handle(), state.data_dir.clone());
     Ok(message)
 }
 
-/// A photo, as a data: URL for an <img>.
+/// A photo (`index` of a message's several), as a data: URL for an <img>.
 #[tauri::command]
-async fn photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<String, Failure> {
+async fn photo(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    message: String,
+    index: Option<usize>,
+) -> Result<String, Failure> {
     use base64::Engine;
     main_window(&window)?;
-    let jpeg = blocking(state.data_dir.clone(), move |client| client.photo(&message)).await?;
+    let index = index.unwrap_or(0);
+    let jpeg = blocking(state.data_dir.clone(), move |client| client.photo_at(&message, index)).await?;
     Ok(format!(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(jpeg)
@@ -624,9 +659,15 @@ async fn photo(window: WebviewWindow, state: State<'_, AppState>, message: Strin
 
 /// "Save to phone": into the gallery (Pictures/vChat).
 #[tauri::command]
-async fn save_photo(window: WebviewWindow, state: State<'_, AppState>, message: String) -> Result<(), Failure> {
+async fn save_photo(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    message: String,
+    index: Option<usize>,
+) -> Result<(), Failure> {
     main_window(&window)?;
-    let path = blocking(state.data_dir.clone(), move |client| client.photo_file(&message)).await?;
+    let index = index.unwrap_or(0);
+    let path = blocking(state.data_dir.clone(), move |client| client.photo_file_at(&message, index)).await?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || app.push().save_image(&path))
         .await
@@ -949,7 +990,7 @@ pub fn run() {
             rename,
             set_notify,
             set_save_photos,
-            send_photo,
+            send_photos,
             photo,
             save_photo,
             react,

@@ -31,7 +31,9 @@
 
   function preview(s: ChatSummary): string {
     if (!s.last) return s.chat.kind === 'channel' ? 'No messages yet' : 'Say hi';
-    const body = s.last.kind === 'photo' ? `📷 ${s.last.body || 'Photo'}` : s.last.body;
+    const count = s.last.photos?.length ?? 1;
+    const body =
+      s.last.kind === 'photo' ? `📷 ${s.last.body || (count > 1 ? `${count} photos` : 'Photo')}` : s.last.body;
     if (s.last.outgoing) return `You: ${body}`;
     return s.chat.kind === 'channel' ? `${s.last.sender_handle}: ${body}` : body;
   }

@@ -22,7 +22,9 @@
 //!     rename <chat> <title>      rename a channel or space
 //!     notify <chat> <all|mentions|none>
 //!     photo <chat> <file.jpg> [caption]   send a photo (any bytes; the phone sends JPEG)
-//!     getphoto <message> <out>   download and decrypt a photo
+//!     photos <chat> <file>… [-- caption]  several photos in one message
+//!     getphoto <message> <out> [index]  download and decrypt a photo
+//!     reply <chat> <message> <text>  a text quoting another message
 //!     react <message> <emoji>    react to a message (again: take it back)
 //!     preview <url>              a link's card (no account needed)
 //!     send-card <chat> <text> <json>  a text with a link card
@@ -130,7 +132,7 @@ fn main() -> ExitCode {
         match (args[0].as_str(), &args[1..]) {
             ("send-card", [chat, text, card]) => {
                 let card = serde_json::from_str(card).map_err(|e| Error::Mls(e.to_string()))?;
-                let queued = client.queue_text_with_link(chat, text, Some(card))?;
+                let queued = client.queue_text_with_link(chat, text, Some(card), None)?;
                 client.flush_outbox()?;
                 print(client.message(&queued.id)?)
             }
@@ -180,8 +182,31 @@ fn main() -> ExitCode {
                 let caption = rest.first().map(String::as_str).unwrap_or("");
                 print(client.send_photo(&chat, &bytes, 1, 1, caption)?)
             }
-            ("getphoto", [message, out]) => {
-                let bytes = client.photo(message)?;
+            ("photos", [chat, rest @ ..]) => {
+                let chat = chat_id(&mut client, chat)?;
+                let (files, caption) = match rest.iter().position(|a| a == "--") {
+                    Some(at) => (&rest[..at], rest[at + 1..].join(" ")),
+                    None => (rest, String::new()),
+                };
+                let mut uploaded = Vec::new();
+                for file in files {
+                    let bytes = std::fs::read(file).map_err(|e| Error::Storage(e.to_string()))?;
+                    uploaded.push((client.upload_photo(&bytes, 1, 1, &[])?, bytes));
+                }
+                let photos: Vec<_> = uploaded.iter().map(|(r, b)| (r.clone(), b.as_slice())).collect();
+                let queued = client.queue_photos(&chat, &photos, &caption, None)?;
+                client.flush_outbox()?;
+                print(client.message(&queued.id)?)
+            }
+            ("reply", [chat, message, text]) => {
+                let chat = chat_id(&mut client, chat)?;
+                let queued = client.queue_text_with_link(&chat, text, None, Some(message))?;
+                client.flush_outbox()?;
+                print(client.message(&queued.id)?)
+            }
+            ("getphoto", [message, out, rest @ ..]) => {
+                let index = rest.first().and_then(|i| i.parse().ok()).unwrap_or(0);
+                let bytes = client.photo_at(message, index)?;
                 std::fs::write(out, &bytes).map_err(|e| Error::Storage(e.to_string()))?;
                 print(serde_json::json!({ "bytes": bytes.len() }))
             }

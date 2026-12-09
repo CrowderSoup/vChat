@@ -22,7 +22,7 @@ pub mod signer;
 pub mod store;
 
 pub use client::{link_code, Chat, ChatSummary, Client, Event, Message, PendingDevice};
-pub use envelope::PhotoRef;
+pub use envelope::{PhotoRef, ReplyPreview};
 pub use link::LinkPreview;
 pub use error::{Error, Result};
 pub use signer::{DeviceSigner, SoftwareP256};

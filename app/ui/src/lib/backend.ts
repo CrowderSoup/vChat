@@ -48,10 +48,26 @@ export type Message = {
   outgoing: boolean;
   state: "pending" | "sent" | "failed";
   mentions: string[];
+  /** The first photo; `photos` has them all (one for a single photo). */
   photo: PhotoRef | null;
+  photos?: PhotoRef[];
   link?: LinkPreview | null;
   reactions: { emoji: string; handles: string[] }[];
+  /** The message this one quotes, and what it said. */
+  reply_to?: string | null;
+  reply_preview?: ReplyPreview | null;
 };
+/** A quoted message: who sent it (handle) and the start of its text. */
+export type ReplyPreview = { sender: string; text: string };
+/** A photo ready to send (base64 JPEG, see preparePhoto). */
+export type NewPhoto = {
+  jpeg: string;
+  width: number;
+  height: number;
+  preview: string;
+};
+/** The most photos in one message (the core's MAX_PHOTOS). */
+export const MAX_PHOTOS = 10;
 /** A link's card inside a message, made by the sender's device. */
 export type LinkPreview = {
   url: string;
@@ -110,7 +126,15 @@ type Commands = {
   chats: [Record<string, never>, ChatSummary[]];
   messages: [{ chat: string }, Message[]];
   start_dm: [{ handle: string }, Chat];
-  send: [{ chat: string; text: string; link?: LinkPreview | null }, Message];
+  send: [
+    {
+      chat: string;
+      text: string;
+      link?: LinkPreview | null;
+      reply_to?: string | null;
+    },
+    Message,
+  ];
   link_preview: [{ url: string }, LinkPage | null];
   open_web: [{ url: string }, null];
   retry: [{ message: string }, null];
@@ -133,19 +157,17 @@ type Commands = {
   rename: [{ chat: string; title: string }, Chat];
   set_notify: [{ chat: string; mode: string }, null];
   set_save_photos: [{ chat: string; on: boolean }, null];
-  send_photo: [
+  send_photos: [
     {
       chat: string;
-      jpeg: string;
-      width: number;
-      height: number;
-      preview: string;
+      photos: NewPhoto[];
       caption: string;
+      reply_to?: string | null;
     },
     Message,
   ];
-  photo: [{ message: string }, string];
-  save_photo: [{ message: string }, null];
+  photo: [{ message: string; index?: number }, string];
+  save_photo: [{ message: string; index?: number }, null];
   react: [{ message: string; emoji: string }, Message];
   platform: [Record<string, never>, "android" | "linux" | "macos" | "ios"];
   link_status: [Record<string, never>, LinkStatus];
@@ -182,6 +204,31 @@ export async function onChanged(callback: () => void): Promise<() => void> {
 export function chatName(chat: Chat): string {
   if (chat.kind === "channel") return `#${chat.title ?? "channel"}`;
   return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : "Chat");
+}
+
+/** A message's photos: `photos`, or the one `photo` (older cores). */
+export function photosOf(m: Message): PhotoRef[] {
+  if (m.photos?.length) return m.photos;
+  return m.photo ? [m.photo] : [];
+}
+
+/** The quote for replying to a message, as the core makes it: the text cut
+ * to 80 characters, or "Photo" for a photo without a caption. */
+export function quoteOf(m: Message): ReplyPreview {
+  const body = m.body.split(/\s+/).filter(Boolean).join(" ");
+  let text = body;
+  if (!body && photosOf(m).length) text = "Photo";
+  else if ([...body].length > 80)
+    text = [...body].slice(0, 79).join("").trimEnd() + "…";
+  return { sender: m.sender_handle, text };
+}
+
+/** Who a handle is in a chat: "You", the DM's display name, or the handle. */
+export function personName(handle: string, me: string, chat: Chat): string {
+  if (handle.toLowerCase() === me.toLowerCase()) return "You";
+  if (chat.kind === "dm" && chat.peer_handle?.toLowerCase() === handle.toLowerCase())
+    return chat.title || handle;
+  return handle;
 }
 
 /** The reactions everyone gets one tap away; anything else via the keyboard. */
@@ -419,6 +466,18 @@ export async function sharedPhoto(path: string): Promise<SharedImage> {
   };
 }
 
+/** A picked photo for the composer's tray: the File for preparePhoto, and
+ * a small JPEG to show (a data: URL: the CSP allows no blob: URLs). */
+export async function thumbnail(file: File): Promise<SharedImage> {
+  const image = await decode(file);
+  try {
+    const small = await encode(image, 240, 0.7);
+    return { id: ++sharedIds, file, url: `data:image/jpeg;base64,${small.data}` };
+  } finally {
+    image.close?.();
+  }
+}
+
 /** "4:52 PM" today, "Mon" this week, "Nov 30" before that. */
 export function when(ms: number, now: Date = new Date()): string {
   const date = new Date(ms);
@@ -495,6 +554,59 @@ const fakeMessages: Message[] = [
   photo: null,
   reactions: i === 0 ? [{ emoji: "❤️", handles: ["aaron"] }] : [],
 }));
+// Six photos from the zoo, and a reply quoting the first message.
+const fakeRef = (n: number): PhotoRef => ({
+  blob: `blob-${n}`,
+  width: 4,
+  height: 3,
+  preview: "",
+  size: 1,
+});
+const zoo = [0, 1, 2, 3, 4, 5].map(fakeRef);
+fakeMessages.push(
+  {
+    ...fakeMessages[2],
+    id: "m-zoo",
+    body: "Zoo day!!",
+    kind: "photo",
+    sent_at: Date.now() - 2 * minute,
+    photo: zoo[0],
+    photos: zoo,
+    reactions: [],
+  },
+  {
+    ...fakeMessages[1],
+    id: "m-reply",
+    body: "Thai! I've been craving it",
+    sent_at: Date.now() - minute,
+    reply_to: "m0",
+    reply_preview: quoteOf(fakeMessages[0]),
+    reactions: [],
+  },
+);
+/** Photos sent in the browser: shown as picked. */
+const fakePhotos = new Map<string, string>();
+function fakePicture(message: string, index: number): string {
+  const sent = fakePhotos.get(`${message}/${index}`);
+  if (sent) return sent;
+  const hue = (index * 57 + 150) % 360;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="hsl(${hue} 45% 55%)"/><text x="200" y="165" font-size="64" text-anchor="middle" fill="white" font-family="sans-serif">${index + 1}</text></svg>`;
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
+}
+function fakeQuote(replyTo: string | null | undefined) {
+  const quoted = replyTo && fakeMessages.find((m) => m.id === replyTo);
+  return quoted
+    ? { reply_to: quoted.id, reply_preview: quoteOf(quoted) }
+    : { reply_to: null, reply_preview: null };
+}
+function fakeSending(message: Message): Message {
+  fakeMessages.push(message);
+  setTimeout(() => {
+    message.state = "sent";
+    fakeListeners.forEach((l) => l());
+  }, 1200);
+  return message;
+}
 let fakeUnread = 1;
 
 async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
@@ -598,8 +710,36 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       m.reactions = m.reactions.filter((r) => r.handles.length);
       return m;
     }
+    case "photo":
+      return fakePicture(a.message, Number(a.index ?? 0));
+    case "save_photo":
+      return null;
+    case "send_photos": {
+      const { photos, caption, reply_to } = args as Commands["send_photos"][0];
+      await sleep(400 * photos.length);
+      const id = `m${fakeMessages.length}`;
+      const refs = photos.map((p, i) => {
+        fakePhotos.set(`${id}/${i}`, `data:image/jpeg;base64,${p.jpeg}`);
+        return { ...fakeRef(i), width: p.width, height: p.height, preview: p.preview };
+      });
+      return fakeSending({
+        id,
+        chat: a.chat,
+        sender_handle: "aaron",
+        body: caption,
+        kind: "photo",
+        sent_at: Date.now(),
+        outgoing: true,
+        state: "pending",
+        mentions: [],
+        photo: refs[0],
+        photos: refs,
+        reactions: [],
+        ...fakeQuote(reply_to),
+      });
+    }
     case "send": {
-      const message: Message = {
+      return fakeSending({
         id: `m${fakeMessages.length}`,
         chat: a.chat,
         sender_handle: "aaron",
@@ -612,13 +752,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         photo: null,
         link: (args as { link?: LinkPreview | null }).link ?? null,
         reactions: [],
-      };
-      fakeMessages.push(message);
-      setTimeout(() => {
-        message.state = "sent";
-        fakeListeners.forEach((l) => l());
-      }, 1200);
-      return message;
+        ...fakeQuote((args as { reply_to?: string | null }).reply_to),
+      });
     }
     default:
       return null;

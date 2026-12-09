@@ -1,14 +1,16 @@
 <script lang="ts">
   // Long-press a message: six quick reactions, or + for any emoji from the
-  // phone's own emoji keyboard (skin tones and families included).
+  // phone's own emoji keyboard (skin tones and families included). Reply
+  // sits above them (the same as swiping the bubble).
   import Icon from './Icon.svelte';
   import { firstEmoji, QUICK_REACTIONS } from './backend.ts';
 
   let {
     mine,
     onpick,
+    onreply,
     onclose,
-  }: { mine: string[]; onpick: (emoji: string) => void; onclose: () => void } = $props();
+  }: { mine: string[]; onpick: (emoji: string) => void; onreply?: () => void; onclose: () => void } = $props();
 
   let typing = $state(false);
   let typed = $state('');
@@ -27,6 +29,10 @@
 </script>
 
 <div class="scrim" onclick={onclose} role="presentation"></div>
+<div class="float">
+{#if onreply && !typing}
+  <button class="action" onclick={onreply}><Icon name="reply" size={20} /><span>Reply</span></button>
+{/if}
 <div class="bar" role="dialog" aria-label="React">
   {#if typing}
     <input
@@ -48,6 +54,7 @@
     <button class="more" onclick={more} aria-label="Any emoji"><Icon name="plus" size={20} /></button>
   {/if}
 </div>
+</div>
 
 <style>
   .scrim {
@@ -56,12 +63,31 @@
     z-index: 40;
     background: rgba(0, 0, 0, 0.12);
   }
-  .bar {
+  .float {
     position: fixed;
     left: 50%;
     bottom: calc(max(calc(96px + env(safe-area-inset-bottom, 0px)), 108px) + var(--kb, 0px));
     transform: translateX(-50%);
     z-index: 45;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .action {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 18px 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    box-shadow: var(--shadow-lg);
+    color: var(--ink);
+    font: 700 1rem/1 var(--font-ui);
+  }
+  .bar {
     display: flex;
     align-items: center;
     gap: 2px;

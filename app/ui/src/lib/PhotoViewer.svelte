@@ -1,21 +1,71 @@
 <script lang="ts">
   // Design screen 8: full screen. "Save to phone" copies it into the
-  // gallery; until then it lives only inside vChat.
+  // gallery; until then it lives only inside vChat. A message with several
+  // photos: swipe left and right (or the arrow keys) through them.
   import Icon from './Icon.svelte';
-  import { call, type Message } from './backend.ts';
+  import { call, photosOf, type Message } from './backend.ts';
 
-  let { message, onclose }: { message: Message; onclose: () => void } = $props();
-  let src = $state('');
+  let { message, start = 0, onclose }: { message: Message; start?: number; onclose: () => void } = $props();
+  const count = $derived(Math.max(1, photosOf(message).length));
+  // svelte-ignore state_referenced_locally
+  let index = $state(start);
+  let srcs = $state<Record<number, string>>({});
   let note = $state('');
+  const src = $derived(srcs[index] ?? '');
 
+  // Decrypted when shown; kept, so swiping back is instant.
   $effect(() => {
-    call('photo', { message: message.id }).then((url) => (src = url));
+    const at = index;
+    if (srcs[at]) return;
+    call('photo', { message: message.id, index: at }).then((url) => (srcs[at] = url));
   });
+
+  function go(step: number) {
+    const next = index + step;
+    if (next < 0 || next >= count) return;
+    index = next;
+    note = '';
+  }
+
+  // Swipe: the picture follows the finger; far enough → the next one.
+  let startX = 0;
+  let startY = 0;
+  let dragging = false;
+  let dx = $state(0);
+  function down(e: PointerEvent) {
+    if (count < 2 || !e.isPrimary || (e.target as Element).closest('button')) return;
+    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    startX = e.clientX;
+    startY = e.clientY;
+    dragging = true;
+    dx = 0;
+  }
+  function move(e: PointerEvent) {
+    if (!dragging) return;
+    const x = e.clientX - startX;
+    if (Math.abs(e.clientY - startY) > Math.abs(x) && Math.abs(x) < 10) return;
+    // Resist past the ends.
+    const edge = (x > 0 && index === 0) || (x < 0 && index === count - 1);
+    dx = edge ? x / 3 : x;
+  }
+  function up() {
+    if (!dragging) return;
+    dragging = false;
+    if (dx < -60) go(1);
+    else if (dx > 60) go(-1);
+    dx = 0;
+  }
+
+  function key(e: KeyboardEvent) {
+    if (e.key === 'ArrowRight') go(1);
+    else if (e.key === 'ArrowLeft') go(-1);
+    else if (e.key === 'Escape') onclose();
+  }
 
   async function save() {
     note = '';
     try {
-      await call('save_photo', { message: message.id });
+      await call('save_photo', { message: message.id, index });
       note = 'Saved to Pictures/vChat. Your gallery may back it up unencrypted.';
     } catch (e) {
       note = (e as { message?: string })?.message ?? "Couldn't save it.";
@@ -23,16 +73,32 @@
   }
 </script>
 
+<svelte:window onkeydown={key} />
+
 <div class="viewer" role="dialog" aria-label="Photo">
   <div class="top">
     <button class="iconbtn" onclick={onclose} aria-label="Close"><Icon name="back" /></button>
-    <div>
+    <div class="who">
       <b>{message.outgoing ? 'You' : message.sender_handle}</b>
       <span>{new Date(message.sent_at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span>
     </div>
+    {#if count > 1}<span class="count">{index + 1} / {count}</span>{/if}
   </div>
-  <div class="pic">
-    {#if src}<img {src} alt={message.body || 'Photo'} />{:else}<p>Decrypting…</p>{/if}
+  <div
+    class="pic"
+    onpointerdown={down}
+    onpointermove={move}
+    onpointerup={up}
+    onpointercancel={up}
+    role="presentation"
+  >
+    <div class="slide" class:moving={dx !== 0} style:transform="translateX({dx}px)">
+      {#if src}<img {src} alt={message.body || 'Photo'} draggable="false" />{:else}<p>Decrypting…</p>{/if}
+    </div>
+    {#if count > 1}
+      <button class="nav prev" onclick={() => go(-1)} disabled={index === 0} aria-label="Previous photo"><Icon name="back" /></button>
+      <button class="nav next" onclick={() => go(1)} disabled={index === count - 1} aria-label="Next photo"><Icon name="chevron" /></button>
+    {/if}
   </div>
   {#if message.body}<p class="caption">{message.body}</p>{/if}
   {#if note}<p class="caption small">{note}</p>{/if}
@@ -58,13 +124,19 @@
     gap: 10px;
     padding: 8px 12px;
   }
-  .top div {
+  .who {
+    flex: 1;
     display: flex;
     flex-direction: column;
   }
   .top span {
     font-size: 0.76rem;
     opacity: 0.7;
+  }
+  .top .count {
+    font: 700 0.875rem/1 var(--font-ui);
+    opacity: 0.85;
+    padding-right: 6px;
   }
   .iconbtn {
     width: 40px;
@@ -77,16 +149,57 @@
     place-items: center;
   }
   .pic {
+    position: relative;
     flex: 1;
     min-height: 0;
+    overflow: hidden;
+    /* Horizontal drags are ours (swiping between photos); pinch still zooms. */
+    touch-action: pinch-zoom;
+  }
+  .slide {
+    position: absolute;
+    inset: 0;
     display: grid;
     place-items: center;
+    transition: transform 0.18s ease-out;
+  }
+  .slide.moving {
+    transition: none;
   }
   img {
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
     touch-action: pinch-zoom;
+    -webkit-user-drag: none;
+  }
+  .nav {
+    position: absolute;
+    top: 50%;
+    margin-top: -22px;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 0;
+    background: rgb(0 0 0 / 0.35);
+    color: #fff;
+    display: none;
+    place-items: center;
+  }
+  .nav:disabled {
+    visibility: hidden;
+  }
+  .prev {
+    left: 10px;
+  }
+  .next {
+    right: 10px;
+  }
+  /* Arrows for a mouse; fingers swipe. */
+  @media (pointer: fine) {
+    .nav {
+      display: grid;
+    }
   }
   .caption {
     margin: 8px 16px 0;

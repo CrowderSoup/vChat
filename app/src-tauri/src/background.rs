@@ -49,7 +49,11 @@ const STACK: usize = 5;
 /// A message as one line of notification text.
 fn line_text(message: &vchat_core::Message) -> String {
     if message.kind == "photo" {
-        if message.body.is_empty() { "📷 Photo".to_string() } else { format!("📷 {}", message.body) }
+        let what = match message.photos.len() {
+            0 | 1 => "Photo".to_string(),
+            n => format!("{n} photos"),
+        };
+        if message.body.is_empty() { format!("📷 {what}") } else { format!("📷 {}", message.body) }
     } else {
         message.body.clone()
     }
@@ -253,9 +257,11 @@ pub fn on_wake(data_dir: &Path, since: &str) -> String {
         for event in &events {
             let Event::Message { message } = event else { continue };
             let Ok(chat) = client.chat_info(&message.chat) else { continue };
-            if message.photo.is_some() && chat.save_photos && !message.outgoing {
-                if let Ok(path) = client.photo_file(&message.id) {
-                    found.saves.push(path.to_string_lossy().into_owned());
+            if chat.save_photos && !message.outgoing {
+                for index in 0..message.photos.len() {
+                    if let Ok(path) = client.photo_file_at(&message.id, index) {
+                        found.saves.push(path.to_string_lossy().into_owned());
+                    }
                 }
             }
         }
@@ -313,6 +319,9 @@ mod tests {
             state: "sent".into(),
             mentions: vec![],
             photo: None,
+            photos: vec![],
+            reply_to: None,
+            reply_preview: None,
             link: None,
             reactions: vec![],
         }

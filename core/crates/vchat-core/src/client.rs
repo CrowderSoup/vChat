@@ -13,7 +13,7 @@
 //! A device never applies its own commit until the server accepted it.
 
 use crate::api::{b64, unb64, Api, CommitRequest, Envelope};
-use crate::envelope::{now_ms, AppMessage, ChatInfo, PhotoRef};
+use crate::envelope::{now_ms, AppMessage, ChatInfo, PhotoRef, ReplyPreview, MAX_PHOTOS};
 use crate::error::{mls, Error, Result};
 use crate::photo;
 use crate::signer::DeviceSigner;
@@ -37,7 +37,8 @@ const KEY_PACKAGE_BATCH: usize = 20;
 const ATTEMPTS: usize = 4;
 
 const CHAT_COLS: &str = "group_id, kind, peer_handle, title, space, notify, save_photos";
-const MESSAGE_COLS: &str = "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo, link";
+const MESSAGE_COLS: &str =
+    "id, sender_handle, body, kind, sent_at, outgoing, state, mentions, photo, link, photos, reply_to, reply_preview";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Chat {
@@ -68,7 +69,14 @@ pub struct Message {
     /// Outgoing: "pending" (in the outbox), "sent", or "failed". Incoming: "sent".
     pub state: String,
     pub mentions: Vec<String>,
+    /// The first photo (as before several photos).
     pub photo: Option<PhotoRef>,
+    /// Every photo, in order (one for a single photo or an older message).
+    pub photos: Vec<PhotoRef>,
+    /// The message this one quotes, and what it said (from this device's
+    /// copy when it has one, else the sender's preview).
+    pub reply_to: Option<String>,
+    pub reply_preview: Option<ReplyPreview>,
     /// A link's card, from the sender.
     pub link: Option<crate::link::LinkPreview>,
     /// Who reacted with what, oldest emoji first.
@@ -812,7 +820,9 @@ impl<S: DeviceSigner> Client<S> {
             rows.collect::<std::result::Result<_, _>>()?
         };
         for id in photos {
-            let _ = std::fs::remove_file(self.photo_path(&id));
+            for index in 0..MAX_PHOTOS {
+                let _ = std::fs::remove_file(self.photo_path(&id, index));
+            }
         }
         self.store.db.execute(
             "DELETE FROM vchat_reactions WHERE message_id IN (SELECT id FROM vchat_messages WHERE group_id = ?1)",
@@ -1106,10 +1116,32 @@ impl<S: DeviceSigner> Client<S> {
             .map(|l| serde_json::to_string(&l))
             .transpose()
             .map_err(|e| Error::Mls(e.to_string()))?;
+        // Several photos: the whole list (the first is in `photo` too).
+        let all = message.all_photos();
+        let photos = (all.len() > 1)
+            .then(|| serde_json::to_string(&all))
+            .transpose()
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let (reply_to, reply_preview) = match &message.reply_to {
+            Some(id) => {
+                // This device's copy of the quoted message says what it was;
+                // the sender's preview is only for one this device never had.
+                let preview = self
+                    .reply_preview(group_id, id)?
+                    .or_else(|| message.reply_preview.clone().map(ReplyPreview::checked));
+                let preview = preview
+                    .map(|p| serde_json::to_string(&p))
+                    .transpose()
+                    .map_err(|e| Error::Mls(e.to_string()))?;
+                (Some(id.chars().take(64).collect::<String>()), preview)
+            }
+            None => (None, None),
+        };
         let inserted = self.store.db.execute(
             "INSERT OR IGNORE INTO vchat_messages
-               (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo, link)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+               (id, group_id, sender_handle, body, kind, sent_at, received_at, outgoing, state, read, payload, mentions, photo, link,
+                photos, reply_to, reply_preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 message.id,
                 group_id,
@@ -1125,9 +1157,38 @@ impl<S: DeviceSigner> Client<S> {
                 serde_json::to_string(&message.mentions).unwrap_or_else(|_| "[]".into()),
                 photo,
                 link,
+                photos,
+                reply_to,
+                reply_preview,
             ],
         )?;
         Ok(inserted == 1)
+    }
+
+    /// A message in this chat, as a reply's quote. `None` if this device
+    /// doesn't have it.
+    fn reply_preview(&self, group_id: &[u8], id: &str) -> Result<Option<ReplyPreview>> {
+        Ok(self
+            .store
+            .db
+            .query_row(
+                "SELECT sender_handle, body, photo IS NOT NULL FROM vchat_messages
+                 WHERE id = ?1 AND group_id = ?2 AND kind != 'reaction'",
+                params![id, group_id],
+                |r| Ok(ReplyPreview::of(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The quote for a reply this device sends: from its copy of the
+    /// message (a message it doesn't have, or in another chat, isn't quoted).
+    fn quote(&self, message: &mut AppMessage, chat: &str, reply_to: Option<&str>) -> Result<()> {
+        let Some(id) = reply_to else { return Ok(()) };
+        if let Some(preview) = self.reply_preview(&unb64(chat)?, id)? {
+            message.reply_to = Some(id.to_string());
+            message.reply_preview = Some(preview);
+        }
+        Ok(())
     }
 
     // --- sending --------------------------------------------------------------
@@ -1145,11 +1206,19 @@ impl<S: DeviceSigner> Client<S> {
         self.queue(chat, AppMessage::text(text))
     }
 
-    /// A text with a link card the sender's app made (see [`crate::link`]).
-    /// A card whose link isn't in the text is dropped.
-    pub fn queue_text_with_link(&mut self, chat: &str, text: &str, link: Option<crate::link::LinkPreview>) -> Result<Message> {
+    /// A text with a link card the sender's app made (see [`crate::link`]),
+    /// maybe quoting another message (`reply_to`). A card whose link isn't
+    /// in the text is dropped.
+    pub fn queue_text_with_link(
+        &mut self,
+        chat: &str,
+        text: &str,
+        link: Option<crate::link::LinkPreview>,
+        reply_to: Option<&str>,
+    ) -> Result<Message> {
         let mut message = AppMessage::text(text);
         message.link = link.and_then(crate::link::LinkPreview::checked).filter(|l| text.contains(&l.url));
+        self.quote(&mut message, chat, reply_to)?;
         self.queue(chat, message)
     }
 
@@ -1165,44 +1234,82 @@ impl<S: DeviceSigner> Client<S> {
         preview: &[u8],
         caption: &str,
     ) -> Result<Message> {
+        let reference = self.upload_photo(jpeg, width, height, preview)?;
+        self.queue_photos(chat, &[(reference, jpeg)], caption, None)
+    }
+
+    /// Encrypt a photo and upload the ciphertext: the first half of sending
+    /// one. Each photo of several is its own call, so a caller holding a lock
+    /// around the client can let go between them.
+    pub fn upload_photo(&self, jpeg: &[u8], width: u32, height: u32, preview: &[u8]) -> Result<PhotoRef> {
         let sealed = photo::seal(jpeg)?;
         let (blob, put_url) = self.api.create_blob(sealed.ciphertext.len() as u64)?;
         self.api.put_bytes(&put_url, sealed.ciphertext.clone())?;
-        let reference = photo::reference(&sealed, blob, width, height, preview);
-        let message = AppMessage::photo(caption, reference);
-        self.cache_photo(&message.id, jpeg)?;
+        Ok(photo::reference(&sealed, blob, width, height, preview))
+    }
+
+    /// One message with photos already uploaded ([`Self::upload_photo`]),
+    /// each with its JPEG for this phone's cache, maybe quoting another message.
+    pub fn queue_photos(
+        &mut self,
+        chat: &str,
+        photos: &[(PhotoRef, &[u8])],
+        caption: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Message> {
+        if photos.is_empty() || photos.len() > MAX_PHOTOS {
+            return Err(Error::Mls(format!("send 1–{MAX_PHOTOS} photos at a time")));
+        }
+        let mut message = AppMessage::photos(caption, photos.iter().map(|(r, _)| r.clone()).collect());
+        self.quote(&mut message, chat, reply_to)?;
+        for (index, (_, jpeg)) in photos.iter().enumerate() {
+            self.cache_photo(&message.id, index, jpeg)?;
+        }
         self.queue(chat, message)
     }
 
-    /// A photo message's picture (JPEG): from this phone's cache, or
-    /// downloaded, checked and decrypted, then cached.
+    /// A photo message's (first) picture (JPEG); see [`Self::photo_at`].
     pub fn photo(&self, message_id: &str) -> Result<Vec<u8>> {
-        if let Ok(bytes) = std::fs::read(self.photo_path(message_id)) {
+        self.photo_at(message_id, 0)
+    }
+
+    /// One of a message's pictures (JPEG): from this phone's cache, or
+    /// downloaded, checked and decrypted, then cached.
+    pub fn photo_at(&self, message_id: &str, index: usize) -> Result<Vec<u8>> {
+        if let Ok(bytes) = std::fs::read(self.photo_path(message_id, index)) {
             return Ok(bytes);
         }
         let message = self.message(message_id)?.ok_or(Error::NoSuchChat)?;
-        let reference = message.photo.ok_or(Error::NoSuchChat)?;
+        let reference = message.photos.get(index).cloned().ok_or(Error::NoSuchChat)?;
         let url = self.api.blob_url(&reference.blob)?;
         let ciphertext = self.api.get_bytes(&url, photo::MAX_BYTES)?;
         let jpeg = photo::open(&ciphertext, &reference)?;
-        self.cache_photo(message_id, &jpeg)?;
+        self.cache_photo(message_id, index, &jpeg)?;
         Ok(jpeg)
     }
 
-    /// The decrypted photo as a file on this phone (for saving to the gallery).
+    /// The decrypted (first) photo as a file on this phone (for saving to the gallery).
     pub fn photo_file(&self, message_id: &str) -> Result<PathBuf> {
-        self.photo(message_id)?;
-        Ok(self.photo_path(message_id))
+        self.photo_file_at(message_id, 0)
     }
 
-    fn photo_path(&self, message_id: &str) -> PathBuf {
+    pub fn photo_file_at(&self, message_id: &str, index: usize) -> Result<PathBuf> {
+        self.photo_at(message_id, index)?;
+        Ok(self.photo_path(message_id, index))
+    }
+
+    /// The first photo keeps the name it had before several photos.
+    fn photo_path(&self, message_id: &str, index: usize) -> PathBuf {
         let safe: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        self.photos.join(format!("{safe}.jpg"))
+        match index {
+            0 => self.photos.join(format!("{safe}.jpg")),
+            n => self.photos.join(format!("{safe}-{n}.jpg")),
+        }
     }
 
-    fn cache_photo(&self, message_id: &str, jpeg: &[u8]) -> Result<()> {
+    fn cache_photo(&self, message_id: &str, index: usize, jpeg: &[u8]) -> Result<()> {
         std::fs::create_dir_all(&self.photos).map_err(|e| Error::Storage(e.to_string()))?;
-        std::fs::write(self.photo_path(message_id), jpeg).map_err(|e| Error::Storage(e.to_string()))
+        std::fs::write(self.photo_path(message_id, index), jpeg).map_err(|e| Error::Storage(e.to_string()))
     }
 
     /// Send everything in the outbox, oldest first. Stops at the first
@@ -1252,7 +1359,7 @@ impl<S: DeviceSigner> Client<S> {
                 &format!("SELECT {MESSAGE_COLS}, group_id FROM vchat_messages WHERE id = ?1"),
                 [id],
                 |r| {
-                    let chat = b64(&r.get::<_, Vec<u8>>(10)?);
+                    let chat = b64(&r.get::<_, Vec<u8>>(13)?);
                     row_message(r, &chat)
                 },
             )
@@ -1565,6 +1672,12 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
     let mentions: String = r.get(7)?;
     let photo: Option<String> = r.get(8)?;
     let link: Option<String> = r.get(9)?;
+    let photo: Option<PhotoRef> = photo.and_then(|p| serde_json::from_str(&p).ok());
+    let photos: Vec<PhotoRef> = r
+        .get::<_, Option<String>>(10)?
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_else(|| photo.iter().cloned().collect());
+    let reply_preview: Option<String> = r.get(12)?;
     Ok(Message {
         id: r.get(0)?,
         chat: chat.to_string(),
@@ -1575,7 +1688,10 @@ fn row_message(r: &rusqlite::Row, chat: &str) -> rusqlite::Result<Message> {
         outgoing: r.get::<_, i64>(5)? != 0,
         state: r.get(6)?,
         mentions: serde_json::from_str(&mentions).unwrap_or_default(),
-        photo: photo.and_then(|p| serde_json::from_str(&p).ok()),
+        photo,
+        photos,
+        reply_to: r.get(11)?,
+        reply_preview: reply_preview.and_then(|p| serde_json::from_str(&p).ok()),
         link: link.and_then(|l| serde_json::from_str(&l).ok()),
         reactions: Vec::new(),
     })

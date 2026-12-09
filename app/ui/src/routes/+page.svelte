@@ -34,7 +34,7 @@
   let summaries = $state<ChatSummary[]>([]);
   let spaces = $state<Chat[]>([]);
   let settingsOpen = $state(false);
-  let viewing = $state<Message | null>(null);
+  let viewing = $state<{ message: Message; index: number } | null>(null);
   let platform = $state<string>('android');
   let link = $state<LinkStatus | null>(null);
   let linkBusy = $state('');
@@ -351,7 +351,7 @@
     onback={() => (wide ? (openChat = null) : history.back())}
     onsent={sent}
     oninfo={() => ((settingsOpen = true), pushLayer('settings'))}
-    onphoto={(m) => ((viewing = m), pushLayer('photo'))}
+    onphoto={(m, index) => ((viewing = { message: m, index }), pushLayer('photo'))}
     {draft}
     ondraft={() => (draft = null)}
   />
@@ -370,7 +370,7 @@
     />
   {/if}
   {#if viewing}
-    <PhotoViewer message={viewing} onclose={() => history.back()} />
+    <PhotoViewer message={viewing.message} start={viewing.index} onclose={() => history.back()} />
   {/if}
 {/snippet}
 

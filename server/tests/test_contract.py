@@ -401,3 +401,42 @@ def test_a_link_card_travels_in_the_message(pair):
     bad = {"url": "javascript:alert(1)", "title": "x"}
     [sent] = a.run("send-card", dm["id"], "javascript:alert(1)", json.dumps(bad))
     assert sent["link"] is None
+
+
+def test_several_photos_in_one_message(pair, tmp_path, settings):
+    a, z = pair
+    settings.PUBLIC_URL = a.server
+    [chat] = a.run("dm", "AveryQuinn")
+    files = []
+    for n in range(3):
+        picture = tmp_path / f"zoo{n}.jpg"
+        picture.write_bytes(f"JPEG ZOO-{n} ".encode() * 100)
+        files.append(picture)
+    [sent] = a.run("photos", chat["id"], *map(str, files), "--", "Zoo day")
+    assert sent["body"] == "Zoo day" and len(sent["photos"]) == 3
+    # The first is also the single photo older versions read.
+    assert sent["photo"] == sent["photos"][0]
+    [event] = [e for e in z.sync() if e["event"] == "message"]
+    got = event["message"]
+    assert [p["sha256"] for p in got["photos"]] == [p["sha256"] for p in sent["photos"]]
+    for n, picture in enumerate(files):
+        out = tmp_path / f"got{n}.jpg"
+        z.run("getphoto", got["id"], str(out), str(n))
+        assert out.read_bytes() == picture.read_bytes()
+
+
+def test_a_reply_quotes_the_message(pair):
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    [question] = a.run("send", chat["id"], "Pizza Friday or the new Thai place? " + "x" * 100)
+    z.sync()
+    [reply] = z.run("reply", chat["id"], question["id"], "Thai!")
+    assert reply["reply_to"] == question["id"]
+    assert reply["reply_preview"]["sender"] == "aaron"
+    assert reply["reply_preview"]["text"].startswith("Pizza Friday") and len(reply["reply_preview"]["text"]) == 80
+    [event] = [e for e in a.sync() if e["event"] == "message"]
+    assert event["message"]["reply_to"] == question["id"]
+    assert event["message"]["reply_preview"] == reply["reply_preview"]
+    # A message this device doesn't have isn't quoted.
+    [plain] = z.run("reply", chat["id"], "no-such-message", "hm")
+    assert plain["reply_to"] is None and plain["reply_preview"] is None

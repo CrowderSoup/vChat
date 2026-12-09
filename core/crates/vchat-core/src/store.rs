@@ -161,6 +161,15 @@ impl Store {
                  PRAGMA user_version = 6;",
             )?;
         }
+        if version < 7 {
+            // Several photos in one message (JSON list), and quote replies.
+            db.execute_batch(
+                "ALTER TABLE vchat_messages ADD COLUMN photos TEXT;
+                 ALTER TABLE vchat_messages ADD COLUMN reply_to TEXT;
+                 ALTER TABLE vchat_messages ADD COLUMN reply_preview TEXT;
+                 PRAGMA user_version = 7;",
+            )?;
+        }
         Ok(Self {
             db,
             provider: Provider {
