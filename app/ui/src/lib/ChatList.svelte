@@ -146,19 +146,18 @@
     flex-direction: column;
     align-items: flex-end;
     gap: 5px;
-    font-size: 0.74rem;
+    font-size: 0.8125rem;
     color: var(--ink-subtle);
     font-weight: 600;
     flex: none;
   }
   .count {
-    min-width: 20px;
-    height: 20px;
-    padding: 0 6px;
+    min-width: 1.375rem;
+    padding: 0.2rem 0.4rem;
     border-radius: 999px;
     background: var(--teal);
     color: var(--on-teal);
-    font: 800 0.72rem/20px var(--font-ui);
+    font: 800 0.75rem/1 var(--font-ui);
     text-align: center;
   }
   .av {

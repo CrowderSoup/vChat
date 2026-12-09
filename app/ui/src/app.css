@@ -5,7 +5,29 @@
 * {
   box-sizing: border-box;
 }
+/* Derived from the tokens (not part of them): her bubbles' edge, and your
+   bubbles a shade deeper in light mode so white text is 8.4:1. */
+:root {
+  --edge: #c3bdb5; /* ink 16% over line */
+  --me-bg: var(--teal-strong);
+  --me-ink: #fff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --edge: #555e6a; /* ink 22% over line */
+    --me-bg: var(--teal);
+    --me-ink: var(--on-teal);
+  }
+}
+:root[data-theme="dark"] {
+  --edge: #555e6a; /* ink 22% over line */
+  --me-bg: var(--teal);
+  --me-ink: var(--on-teal);
+}
 html {
+  /* All text is in rem: the phone's font size (--font-scale, from Android)
+     times vChat's own Text size (--text-size, set in You). */
+  font-size: calc(16px * var(--font-scale, 1) * var(--text-size, 1));
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
 }
@@ -13,7 +35,7 @@ body {
   margin: 0;
   min-height: 100vh;
   min-height: 100dvh;
-  font: 500 16px/1.5 var(--font-ui);
+  font: 500 1rem/1.5 var(--font-ui);
   color: var(--ink);
   background: var(--paper);
   -webkit-font-smoothing: antialiased;
@@ -51,7 +73,7 @@ svg.i {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  height: 52px;
+  min-height: 52px;
   border-radius: 16px;
   border: 0;
   font: 700 1rem/1 var(--font-ui);
@@ -120,7 +142,7 @@ svg.i {
   font-weight: 650;
 }
 .row .meta {
-  font-size: 0.82rem;
+  font-size: 0.875rem;
   color: var(--ink-subtle);
 }
 .av {

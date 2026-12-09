@@ -108,6 +108,7 @@ type Commands = {
   sync_now: [Record<string, never>, null];
   set_live: [{ on: boolean }, null];
   take_open_chat: [Record<string, never>, string | null];
+  font_scale: [Record<string, never>, number];
   spaces: [Record<string, never>, Chat[]];
   create_space: [{ name: string }, Chat];
   create_channel: [{ space: string; name: string }, Chat];
@@ -403,7 +404,9 @@ export function deviceName(ua: string = navigator.userAgent): string {
 
 // --- the browser stand-in -------------------------------------------------
 
-let fakeSignedIn = false;
+// ?signed in the browser starts signed in (screenshots).
+let fakeSignedIn =
+  typeof location !== "undefined" && new URLSearchParams(location.search).has("signed");
 let fakeGranted = false;
 let fakeCancelled = false;
 const fakeListeners = new Set<() => void>();
@@ -517,6 +520,9 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return fakeChat;
     case "platform":
       return "linux";
+    case "font_scale":
+      // ?scale=1.3 in the browser stands in for Android's font size.
+      return Number(new URLSearchParams(location.search).get("scale")) || 1;
     case "link_preview":
       return a.url.includes("nothing")
         ? null

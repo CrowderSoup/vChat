@@ -32,6 +32,12 @@ struct OpenChatResponse {
 
 #[cfg(target_os = "android")]
 #[derive(Debug, Deserialize)]
+struct FontScaleResponse {
+    scale: f64,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
 struct PermissionResponse {
     granted: bool,
 }
@@ -83,6 +89,16 @@ impl<R: Runtime> Push<R> {
             .filter(|c| !c.is_empty())
     }
 
+    /// Android's font size setting as a multiplier (1.0 if unknown).
+    pub fn font_scale(&self) -> f64 {
+        self.handle
+            .run_mobile_plugin::<FontScaleResponse>("fontScale", ())
+            .map(|r| r.scale)
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    }
+
     /// Ask for the notification permission (Android 13+). Returns at once;
     /// check `permission` again when the app comes back to the front.
     pub fn request_permission(&self) -> Result<(), String> {
@@ -106,6 +122,9 @@ impl<R: Runtime> Push<R> {
     }
     pub fn take_open_chat(&self) -> Option<String> {
         None
+    }
+    pub fn font_scale(&self) -> f64 {
+        1.0
     }
     pub fn save_image(&self, _path: &std::path::Path) -> Result<(), String> {
         Err("saving to the gallery is Android-only for now".into())

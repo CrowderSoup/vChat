@@ -683,6 +683,16 @@ async fn sync_now(window: WebviewWindow, state: State<'_, AppState>) -> Result<(
     Ok(())
 }
 
+/// Android's font size setting (1.0 elsewhere): the page scales its text by it.
+#[tauri::command]
+async fn font_scale(window: WebviewWindow) -> Result<f64, Failure> {
+    main_window(&window)?;
+    let app = window.app_handle().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || app.push().font_scale())
+        .await
+        .unwrap_or(1.0))
+}
+
 /// The chat a tapped notification asked to open, if any (once).
 #[tauri::command]
 async fn take_open_chat(window: WebviewWindow) -> Result<Option<String>, Failure> {
@@ -795,6 +805,7 @@ pub fn run() {
             sync_now,
             set_live,
             take_open_chat,
+            font_scale,
             spaces,
             create_space,
             create_channel,

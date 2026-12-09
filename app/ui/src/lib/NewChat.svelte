@@ -183,7 +183,7 @@
     place-items: center;
   }
   .input {
-    height: 52px;
+    min-height: 52px;
     border-radius: 14px;
     border: 1.5px solid var(--teal);
     background: var(--card);
@@ -210,7 +210,7 @@
     min-width: 0;
   }
   select {
-    height: 46px;
+    min-height: 46px;
     border-radius: 14px;
     border: 1px solid var(--line);
     background: var(--card);
