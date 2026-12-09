@@ -99,6 +99,9 @@ pub struct CommitRequest<'a> {
     pub remove_devices: &'a [String],
 }
 
+/// Cheap to clone (the HTTP client is shared), so work that only needs the
+/// server can happen without the rest of the client.
+#[derive(Clone)]
 pub struct Api {
     base: String,
     token: String,

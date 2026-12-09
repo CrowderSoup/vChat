@@ -21,10 +21,20 @@ class VchatMessagingService : FirebaseMessagingService() {
             Log.e(TAG, "wake failed", e)
             JSONObject()
         }
-        waiting.optJSONArray("saves")?.let { saves ->
-            for (i in 0 until saves.length()) PhotoSaver.save(this, saves.getString(i))
-        }
         Notifications.show(this, waiting.optJSONArray("notices")?.toString() ?: "[]")
+        // After the notifications are up: saving can mean downloading.
+        waiting.optJSONArray("saves")?.let { saves ->
+            for (i in 0 until saves.length()) {
+                val save = saves.optJSONObject(i) ?: continue
+                val path = try {
+                    PushBridge.photoFile(applicationInfo.dataDir, save.optString("message"), save.optInt("index"))
+                } catch (e: Throwable) {
+                    Log.e(TAG, "photo for saving failed", e)
+                    ""
+                }
+                if (path.isNotEmpty()) PhotoSaver.save(this, path)
+            }
+        }
     }
 
     override fun onNewToken(token: String) {

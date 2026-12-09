@@ -437,6 +437,10 @@ def test_a_reply_quotes_the_message(pair):
     [event] = [e for e in a.sync() if e["event"] == "message"]
     assert event["message"]["reply_to"] == question["id"]
     assert event["message"]["reply_preview"] == reply["reply_preview"]
+    # The original is on this device: the quote is from it, not the sender's word.
+    assert event["message"]["reply_found"] is True
+    [msgs] = a.run("messages", chat["id"])
+    assert [m["reply_found"] for m in msgs] == [False, True]
     # A message this device doesn't have isn't quoted.
     [plain] = z.run("reply", chat["id"], "no-such-message", "hm")
-    assert plain["reply_to"] is None and plain["reply_preview"] is None
+    assert plain["reply_to"] is None and plain["reply_preview"] is None and plain["reply_found"] is False

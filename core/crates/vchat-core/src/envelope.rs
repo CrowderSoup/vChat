@@ -59,14 +59,33 @@ pub struct ReplyPreview {
 
 /// How much of the quoted text a reply carries.
 pub const REPLY_PREVIEW_CHARS: usize = 80;
+/// A message id a reply may point at (ours are 36-character UUIDs).
+pub const MESSAGE_ID_CHARS: usize = 64;
 /// The most photos in one message.
 pub const MAX_PHOTOS: usize = 10;
+/// The longest blurred preview kept from a sender (base64; ours are ~1 KB).
+pub const PHOTO_PREVIEW_CHARS: usize = 8192;
+
+/// A reply's target id, cut to [`MESSAGE_ID_CHARS`] before it's looked up or kept.
+pub fn reply_id(id: &str) -> String {
+    id.chars().take(MESSAGE_ID_CHARS).collect()
+}
+
+/// One line of plain text: control and direction-override characters become
+/// spaces, runs of whitespace one space.
+fn one_line(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 impl ReplyPreview {
     /// The preview of a message: its text cut to [`REPLY_PREVIEW_CHARS`], or
     /// "Photo" for a photo without a caption.
     pub fn of(sender: &str, body: &str, photo: bool) -> Self {
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = one_line(body);
         let text = if body.is_empty() && photo {
             "Photo".to_string()
         } else if body.chars().count() > REPLY_PREVIEW_CHARS {
@@ -76,14 +95,25 @@ impl ReplyPreview {
             body
         };
         Self {
-            sender: sender.chars().take(64).collect(),
+            sender: one_line(sender).chars().take(64).collect(),
             text,
         }
     }
 
-    /// A sender's preview, kept within the limits.
-    pub fn checked(self) -> Self {
-        Self::of(&self.sender, &self.text, false)
+    /// A sender's preview, kept within the limits; `None` if nothing's left.
+    pub fn checked(self) -> Option<Self> {
+        let preview = Self::of(&self.sender, &self.text, false);
+        (!preview.sender.is_empty() && !preview.text.is_empty()).then_some(preview)
+    }
+}
+
+impl PhotoRef {
+    /// A sender's photo, kept within the limits: an oversized preview is dropped.
+    pub fn checked(mut self) -> Self {
+        if self.preview.len() > PHOTO_PREVIEW_CHARS {
+            self.preview.clear();
+        }
+        self
     }
 }
 
@@ -166,14 +196,15 @@ impl AppMessage {
         message
     }
 
-    /// All of a message's photos: `photos`, or the one `photo` (an older
-    /// sender's, or a single one).
+    /// All of a message's photos, checked: `photos` (at most [`MAX_PHOTOS`]),
+    /// or else the one `photo` (an older sender's, or a single one).
     pub fn all_photos(&self) -> Vec<PhotoRef> {
-        if self.photos.is_empty() {
+        let all: Vec<PhotoRef> = if self.photos.is_empty() {
             self.photo.iter().cloned().collect()
         } else {
             self.photos.iter().take(MAX_PHOTOS).cloned().collect()
-        }
+        };
+        all.into_iter().map(PhotoRef::checked).collect()
     }
 
     pub fn leave() -> Self {
@@ -271,6 +302,27 @@ mod tests {
         assert!(preview.text.ends_with('…'));
         assert_eq!(ReplyPreview::of("a", "", true).text, "Photo");
         assert_eq!(ReplyPreview::of("a", "two\nlines", false).text, "two lines");
+        // A sender's preview: control and direction-override characters go;
+        // nothing left, no preview.
+        let sent = ReplyPreview { sender: "Az\u{202E}ure\u{0}".into(), text: "hi\u{7}\tthere".into() };
+        assert_eq!(sent.checked(), Some(ReplyPreview { sender: "Az ure".into(), text: "hi there".into() }));
+        assert_eq!(ReplyPreview { sender: "a".into(), text: " \n ".into() }.checked(), None);
+        assert_eq!(ReplyPreview { sender: "\u{0}".into(), text: "x".into() }.checked(), None);
+        assert_eq!(reply_id(&"x".repeat(500)).len(), MESSAGE_ID_CHARS);
+    }
+
+    #[test]
+    fn photos_from_a_sender_are_checked() {
+        let mut big = photo_ref("a");
+        big.preview = "A".repeat(PHOTO_PREVIEW_CHARS + 1);
+        let mut message = AppMessage::photos("", vec![big, photo_ref("b")]);
+        // photos without photo (a sender that left it out) still count.
+        message.photo = None;
+        let all = message.all_photos();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].preview.is_empty());
+        message.photos = (0..15).map(|n| photo_ref(&n.to_string())).collect();
+        assert_eq!(message.all_photos().len(), MAX_PHOTOS);
     }
 
     #[test]

@@ -188,13 +188,13 @@ fn main() -> ExitCode {
                     Some(at) => (&rest[..at], rest[at + 1..].join(" ")),
                     None => (rest, String::new()),
                 };
-                let mut uploaded = Vec::new();
+                let uploader = client.photo_uploader();
+                let mut staged = Vec::new();
                 for file in files {
                     let bytes = std::fs::read(file).map_err(|e| Error::Storage(e.to_string()))?;
-                    uploaded.push((client.upload_photo(&bytes, 1, 1, &[])?, bytes));
+                    staged.push(uploader.upload(&bytes, 1, 1, &[])?);
                 }
-                let photos: Vec<_> = uploaded.iter().map(|(r, b)| (r.clone(), b.as_slice())).collect();
-                let queued = client.queue_photos(&chat, &photos, &caption, None)?;
+                let queued = client.queue_staged_photos(&chat, &staged, &caption, None)?;
                 client.flush_outbox()?;
                 print(client.message(&queued.id)?)
             }
