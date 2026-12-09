@@ -122,13 +122,13 @@
         <button type="button" class="row" onclick={() => switchTo('channel')}>
           <span class="badge"><Icon name="hash" /></span>
           <span class="text"><span class="title">New channel</span><span class="meta">In {spaces[0].title}{spaces.length > 1 ? ' or another space' : ''}</span></span>
-          <Icon name="chevron" size={16} />
+          <Icon name="chevron" />
         </button>
       {/if}
       <button type="button" class="row" onclick={() => switchTo('space')}>
         <span class="badge copper"><Icon name="people" /></span>
         <span class="text"><span class="title">New space</span><span class="meta">A group with its own channels</span></span>
-        <Icon name="chevron" size={16} />
+        <Icon name="chevron" />
       </button>
     </div>
   {:else}

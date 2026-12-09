@@ -155,12 +155,12 @@
           </form>
         {:else}
           <button class="row" onclick={() => ((title = chat.title ?? ''), (renaming = true))}>
-            <span class="text"><span class="title">Rename</span></span><Icon name="edit" size={18} />
+            <span class="text"><span class="title">Rename</span></span><Icon name="edit" />
           </button>
         {/if}
         <div class="row">
           <span class="text"><span class="title">End-to-end encrypted</span><span class="meta">{members.length} people. Only they can read it.</span></span>
-          <Icon name="lock" size={18} />
+          <Icon name="lock" />
         </div>
       </div>
     {/if}

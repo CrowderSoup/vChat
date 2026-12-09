@@ -489,14 +489,14 @@
   <button class="iconbtn" onclick={onback} aria-label="Back to chats"><Icon name="back" /></button>
   <button class="who" onclick={oninfo} aria-label="Chat settings">
     {#if channel}
-      <span class="badge"><Icon name="hash" size={18} /></span>
+      <span class="badge"><Icon name="hash" /></span>
     {:else}
       <span class="av small">{chatName(chat).replace('@', '').slice(0, 1).toUpperCase()}</span>
     {/if}
     <span class="names">
       <h1>{channel ? `# ${chat.title}` : chatName(chat)}</h1>
       <span class="sub">
-        <Icon name="lock" size={12} />
+        <Icon name="lock" />
         {#if channel}{spaceTitle ?? 'Space'}{:else}Encrypted{chat.peer_handle ? ` · @${chat.peer_handle}` : ''}{/if}
       </span>
     </span>
@@ -602,14 +602,14 @@
         {/if}
         <span class="t">
           {#if m.outgoing && m.state === 'pending'}
-            Sending <Icon name="clock" size={12} />
+            Sending <Icon name="clock" />
           {:else if m.outgoing && m.state === 'failed'}
-            Didn't send · Tap to retry <Icon name="refresh" size={12} />
+            Didn't send · Tap to retry <Icon name="refresh" />
           {:else}
             {time(m.sent_at)}
             {#if m.outgoing}
               <span class="mark" role="img" aria-label={m.delivered ? 'Delivered' : 'Sent'}>
-                <Icon name={m.delivered ? 'check2' : 'check'} size={m.delivered ? 14 : 12} />
+                <Icon name={m.delivered ? 'check2' : 'check'} />
               </span>
             {/if}
           {/if}
@@ -714,7 +714,7 @@
           <span class="site">Loading preview…</span>
         {/if}
       </span>
-      <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" size={16} /></button>
+      <button type="button" class="drop" onclick={dropCard} aria-label="Send without the preview"><Icon name="close" /></button>
     </div>
   {/if}
   <div class="fields">

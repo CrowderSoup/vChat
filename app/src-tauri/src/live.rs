@@ -35,6 +35,12 @@ struct TypingEvent {
     handle: String,
 }
 
+/// Take one whole event (up to its blank line) off the front of the buffer.
+fn next_frame(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = pending.windows(2).position(|w| w == b"\n\n")?;
+    Some(pending.drain(..end + 2).collect())
+}
+
 /// One server-sent event: its name and its data (lines joined).
 fn parse(event: &str) -> Option<(&str, String)> {
     let mut name = None;
@@ -93,7 +99,8 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
         match connected {
             Ok(mut response) if response.status().is_success() => {
                 backoff = 1;
-                let mut pending = String::new();
+                // Bytes, not text: a chunk can end halfway through a character.
+                let mut pending: Vec<u8> = Vec::new();
                 loop {
                     let chunk = tokio::select! {
                         _ = stop.changed() => return, // dropping the response closes the connection
@@ -101,9 +108,9 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
                     };
                     match chunk {
                         Ok(Some(bytes)) => {
-                            pending.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(end) = pending.find("\n\n") {
-                                let event: String = pending.drain(..end + 2).collect();
+                            pending.extend_from_slice(&bytes);
+                            while let Some(frame) = next_frame(&mut pending) {
+                                let event = String::from_utf8_lossy(&frame);
                                 match parse(&event) {
                                     Some(("wake", _)) => crate::sync_and_emit(&app, data_dir.clone()),
                                     Some(("delivered", data)) => {
@@ -141,7 +148,7 @@ async fn run(app: AppHandle, data_dir: PathBuf, mut stop: watch::Receiver<bool>)
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{next_frame, parse};
 
     #[test]
     fn events_parse() {
@@ -151,5 +158,19 @@ mod tests {
             Some(("typing", r#"{"group_id":"g","handle":"AveryQuinn"}"#.to_string()))
         );
         assert_eq!(parse(": ping\n\n"), None);
+    }
+
+    #[test]
+    fn a_character_split_across_chunks_survives() {
+        let whole = "event: typing\ndata: {\"group_id\":\"g\",\"handle\":\"Zoë\"}\n\nevent: wake";
+        let bytes = whole.as_bytes();
+        let split = whole.find('ë').unwrap() + 1; // between ë's two bytes
+        let mut pending = bytes[..split].to_vec();
+        assert_eq!(next_frame(&mut pending), None);
+        pending.extend_from_slice(&bytes[split..]);
+        let frame = next_frame(&mut pending).unwrap();
+        let (_, data) = parse(std::str::from_utf8(&frame).unwrap()).unwrap();
+        assert!(data.contains("Zoë"));
+        assert_eq!(pending, b"event: wake"); // the next one waits for the rest
     }
 }

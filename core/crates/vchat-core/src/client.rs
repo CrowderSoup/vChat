@@ -69,7 +69,8 @@ pub struct Message {
     /// Outgoing: "pending" (in the outbox), "sent", or "failed". Incoming: "sent".
     pub state: String,
     /// Outgoing and sent: it's on a device of everyone else in the chat (✓✓).
-    /// Never "read": vChat has no read receipts.
+    /// Never "read": vChat has no read receipts. False also when unknown
+    /// (sent before this version): one check, honestly.
     pub delivered: bool,
     pub mentions: Vec<String>,
     /// The first photo (as before several photos).

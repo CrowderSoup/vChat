@@ -54,7 +54,7 @@
       <span class="text">
         <span class="title">
           {s.chat.kind === 'channel' ? s.chat.title : chatName(s.chat)}
-          {#if s.chat.notify !== 'all'}<Icon name="bell-off" size={13} />{/if}
+          {#if s.chat.notify !== 'all'}<Icon name="bell-off" />{/if}
         </span>
         {#if typing[s.chat.id]}
           <span class="meta typing-meta" aria-label="{typing[s.chat.id]} is typing">typing…</span>
@@ -75,11 +75,11 @@
     <div class="logo"><Logo size={54} /></div>
     <h2>No chats yet</h2>
     <p>Message someone by their handle, or make a space for the family, like “Household”.</p>
-    <button class="btn" onclick={onnew}><Icon name="plus" size={18} />New</button>
+    <button class="btn" onclick={onnew}><Icon name="plus" />New</button>
   </div>
 {:else}
   {#each groups as group (group.space.id)}
-    <div class="section"><Icon name="people" size={13} /> {group.space.title}</div>
+    <div class="section"><Icon name="people" /> {group.space.title}</div>
     <ul class="card">
       {#each group.channels as s (s.chat.id)}
         {@render row(s)}
@@ -95,7 +95,7 @@
     </ul>
   {/if}
 {/if}
-<p class="fine lockline"><Icon name="lock" size={14} /> Everything here is end-to-end encrypted</p>
+<p class="fine lockline"><Icon name="lock" /> Everything here is end-to-end encrypted</p>
 
 <style>
   ul.card {

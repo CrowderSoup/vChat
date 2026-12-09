@@ -51,7 +51,7 @@
     {#each QUICK_REACTIONS as emoji (emoji)}
       <button class="emoji" class:mine={mine.includes(emoji)} onclick={() => onpick(emoji)} aria-label="React {emoji}">{emoji}</button>
     {/each}
-    <button class="more" onclick={more} aria-label="Any emoji"><Icon name="plus" size={20} /></button>
+    <button class="more" onclick={more} aria-label="Any emoji"><Icon name="plus" /></button>
   {/if}
 </div>
 </div>

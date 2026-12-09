@@ -78,9 +78,18 @@
       typing = rest;
     }
   }
+  function clearAllTyping() {
+    Object.values(typingTimers).forEach(clearTimeout);
+    for (const chat of Object.keys(typingTimers)) delete typingTimers[chat];
+    for (const chat of Object.keys(typingSince)) delete typingSince[chat];
+    typing = {};
+  }
   function heardTyping(t: Typing) {
     if (status?.state !== 'signed_in' || t.handle.toLowerCase() === status.user.handle.toLowerCase()) return;
-    if (!(t.chat in typing)) typingSince[t.chat] = summaries.find((s) => s.chat.id === t.chat)?.last?.id ?? null;
+    // Someone new typing here: their message is the one to wait for, from now.
+    if (typing[t.chat]?.toLowerCase() !== t.handle.toLowerCase()) {
+      typingSince[t.chat] = summaries.find((s) => s.chat.id === t.chat)?.last?.id ?? null;
+    }
     typing = { ...typing, [t.chat]: t.handle };
     clearTimeout(typingTimers[t.chat]);
     typingTimers[t.chat] = setTimeout(() => stopTyping(t.chat), 6000);
@@ -219,14 +228,18 @@
   });
 
   onMount(() => {
-    let stop: (() => void) | undefined;
-    let stopTypingEvents: (() => void) | undefined;
+    // Listeners are set up after awaits: if the page went away meanwhile,
+    // drop them as soon as they exist instead of leaking them.
+    let cancelled = false;
+    const unlisten: (() => void)[] = [];
+    const keep = (off: () => void) => (cancelled ? off() : unlisten.push(off));
     (async () => {
       platform = await call('platform');
       status = await call('status');
       if (status.state === 'signed_in') status = await call('refresh');
-      stop = await onChanged(reload);
-      stopTypingEvents = await onTyping(heardTyping);
+      keep(await onChanged(reload));
+      keep(await onTyping(heardTyping));
+      if (cancelled) return;
       await reload();
       await refreshPush();
       setLive(document.visibilityState === 'visible');
@@ -245,9 +258,10 @@
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      cancelled = true;
       document.removeEventListener('visibilitychange', onVisible);
-      stop?.();
-      stopTypingEvents?.();
+      unlisten.forEach((off) => off());
+      clearAllTyping();
     };
   });
 
@@ -288,6 +302,7 @@
     busy = false;
     confirmSignOut = false;
     openChat = null;
+    clearAllTyping();
     summaries = [];
     spaces = [];
     messages = [];
@@ -428,7 +443,7 @@
     <aside class="side">
       <header class="appbar">
         <h1>Chats</h1>
-        <button class="btn small" onclick={() => (newChat = true)}><Icon name="plus" size={16} />New</button>
+        <button class="btn small" onclick={() => (newChat = true)}><Icon name="plus" />New</button>
         <button class="iconbtn" onclick={() => (tab = 'you')} aria-label="You"><Icon name="user" /></button>
       </header>
       <div class="body">
@@ -441,7 +456,7 @@
       {#if openChat}
         {@render conversationPane(openChat)}
       {:else}
-        <div class="placeholder"><Icon name="chat" size={40} /><p>Pick a chat on the left.</p></div>
+        <div class="placeholder"><Icon name="chat" /><p>Pick a chat on the left.</p></div>
       {/if}
     </section>
   </main>
@@ -467,7 +482,7 @@
         <button class="btn ghost" onclick={cancel}>Cancel</button>
       {:else}
         <button class="btn" onclick={signIn} disabled={busy}>
-          <Icon name="key" size={18} />{busy ? 'Starting…' : 'Sign in with vSuite'}
+          <Icon name="key" />{busy ? 'Starting…' : 'Sign in with vSuite'}
         </button>
         <p class="fine">Uses your vSuite passkey, same as vJournal</p>
       {/if}

@@ -243,7 +243,15 @@ def test_prune_drops_month_old_envelopes(dm, avery_phone):
 def test_mls_endpoints_need_a_device(client):
     for path in ("/api/keypackages", "/api/sync", "/api/users/aaron", "/api/events"):
         assert client.get(path).status_code == 401
-    for path in ("/api/groups", "/api/groups/commit", "/api/groups/messages", "/api/ack", "/api/keypackages/claim"):
+    for path in (
+        "/api/groups",
+        "/api/groups/commit",
+        "/api/groups/messages",
+        "/api/ack",
+        "/api/keypackages/claim",
+        "/api/delivered",
+        "/api/typing",
+    ):
         assert client.post(path, {}, content_type="application/json").status_code == 401
 
 
@@ -438,6 +446,7 @@ def test_old_clients_without_ids_are_unaffected(dm, aaron_phone, avery_phone, he
     assert Delivery.objects.count() == 0 and heard == []
     assert _send(aaron_phone, dm, 1, "bad id!").status_code == 400
     assert _send(aaron_phone, dm, 1, "x" * 65).status_code == 400
+    assert _send(aaron_phone, dm, 1, "x" * 64 + "\n").status_code == 400  # `$` would let this through
 
 
 def test_nobody_else_in_it_stays_one_check(aaron_phone):
@@ -465,6 +474,8 @@ def test_a_resend_and_someone_elses_id(dm, aaron_phone, avery_phone, heard, djan
 def test_delivered_asks_are_bounded(aaron_phone):
     assert aaron_phone.post("/api/delivered", {"ids": ["x"] * 501}).status_code == 400
     assert aaron_phone.post("/api/delivered", {"ids": "x"}).status_code == 400
+    assert aaron_phone.post("/api/delivered", {"ids": ["ok", "not ok"]}).status_code == 400
+    assert aaron_phone.post("/api/delivered", {"ids": ["m\n"]}).status_code == 400
     assert aaron_phone.post("/api/delivered", {}).json() == {"delivered": []}
 
 
@@ -538,3 +549,168 @@ def test_live_hub_queues_events_for_open_streams_only():
         live.unsubscribe("device-1", entry)
 
     asyncio.run(scenario())
+
+
+def test_delivered_only_about_groups_the_device_is_in(dm, aaron, aaron_phone, avery_phone, django_capture_on_commit_callbacks):
+    laptop = Phone(aaron, "Laptop").ready()  # Aaron's, but not in this chat (not approved yet)
+    _send(aaron_phone, dm, 1, "m-7")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-7"]) == ["m-7"]
+    assert _delivered(laptop, ["m-7"]) == []
+
+
+def test_typing_is_rate_limited_per_group(dm, aaron_phone, avery_phone, heard, monkeypatch):
+    from apps.mls import views
+
+    monkeypatch.setattr(views, "_typing_at", {})
+    other = b64(b"group-other-0123")
+    aaron_phone.post("/api/groups", {"group_id": other})
+    aaron_phone.post(
+        "/api/groups/commit",
+        {"group_id": other, "epoch": 0, "commit": b64(b"c"), "welcome": b64(b"w"), "add_devices": [str(avery_phone.device.pk)]},
+    )
+    avery_phone.post("/api/typing", {"group_id": dm})
+    avery_phone.post("/api/typing", {"group_id": other})  # another chat: not held back
+    assert [data["group_id"] for _, _, data in heard] == [dm, other]
+
+
+# --- the live hub for real: open apps only, never a push ---------------------------------
+
+
+@pytest.fixture
+def open_app():
+    """Open an app's live stream for a device (a real hub listener)."""
+    loop = asyncio.new_event_loop()
+    opened = []
+
+    def open_(phone):
+        async def subscribe():
+            return live.subscribe(phone.device.pk)
+
+        entry = loop.run_until_complete(subscribe())
+        opened.append((phone.device.pk, entry))
+        return entry
+
+    yield open_
+    for device_id, entry in opened:
+        live.unsubscribe(device_id, entry)
+    loop.close()
+
+
+def test_typing_and_delivered_reach_open_apps_only_and_never_push(
+    dm, aaron, aaron_phone, avery_phone, open_app, monkeypatch, django_capture_on_commit_callbacks
+):
+    from apps.mls import views
+    from apps.push import fcm
+
+    monkeypatch.setattr(views, "_typing_at", {})
+    _send(aaron_phone, dm, 1, "m-8")  # (its own wake-up isn't run here: no on_commit)
+    laptop = Phone(aaron, "Laptop").ready()  # in the chat, app closed, could be pushed
+    GroupMember.objects.create(group_id=dm, device=laptop.device)
+    Device.objects.filter(pk=laptop.device.pk).update(fcm_token="fcm-laptop")
+    pushed = []
+    monkeypatch.setattr(fcm, "wake", lambda device: pushed.append(device.pk))
+    phone = open_app(aaron_phone)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        avery_phone.post("/api/typing", {"group_id": dm})
+        _ack_all(avery_phone)
+    assert phone.take() == (
+        False,
+        [("typing", {"group_id": dm, "handle": "AveryQuinn"}), ("delivered", {"group_id": dm, "ids": ["m-8"]})],
+    )
+    assert not live.is_listening(laptop.device.pk) and pushed == []
+
+
+def test_sse_frames():
+    from apps.mls import views
+
+    async def scenario():
+        frames = []
+        stream = views._stream("device-sse", seconds=1, heartbeat=0.05)
+        frames.append(await stream.__anext__())  # the opening wake
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, live.send, ["device-sse"], "delivered", {"group_id": "g/+=", "ids": ["a", "b"]})
+        await loop.run_in_executor(None, live.send, ["device-sse"], "typing", {"group_id": "g", "handle": "Zoë"})
+        while len(frames) < 3:
+            frame = await stream.__anext__()
+            if not frame.startswith(b":"):
+                frames.append(frame)
+        await stream.aclose()
+        assert not live.is_listening("device-sse")
+        return frames
+
+    assert asyncio.run(scenario()) == [
+        b"event: wake\ndata: {}\n\n",
+        b'event: delivered\ndata: {"group_id":"g/+=","ids":["a","b"]}\n\n',
+        'event: typing\ndata: {"group_id":"g","handle":"Zo\\u00eb"}\n\n'.encode(),
+    ]
+
+
+# --- people who go before a message reaches them -----------------------------------------
+
+
+@pytest.fixture
+def channel(dm, aaron_phone, django_user_model):
+    """The dm group with Dad (one phone) in it too: a three-person chat at epoch 2."""
+    dad = django_user_model.objects.create_user("Dad")
+    dad_phone = Phone(dad, "Phone").ready()
+    aaron_phone.post(
+        "/api/groups/commit",
+        {"group_id": dm, "epoch": 1, "commit": b64(b"c"), "welcome": b64(b"w"), "add_devices": [str(dad_phone.device.pk)]},
+    )
+    return dad_phone
+
+
+def test_someone_leaving_doesnt_hold_a_channel_at_one_check(dm, channel, aaron_phone, avery_phone, heard, django_capture_on_commit_callbacks):
+    _send(aaron_phone, dm, 2, "m-9")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-9"]) == []
+    with django_capture_on_commit_callbacks(execute=True):
+        channel.post("/api/groups/leave", {"group_id": dm})  # Dad leaves without it
+    assert _delivered(aaron_phone, ["m-9"]) == ["m-9"]
+    assert heard == [([str(aaron_phone.device.pk)], "delivered", {"group_id": dm, "ids": ["m-9"]})]
+
+
+def test_signing_out_someones_only_device_counts_as_leaving(dm, channel, aaron_phone, avery_phone, django_capture_on_commit_callbacks):
+    _send(aaron_phone, dm, 2, "m-10")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+        channel.post("/api/devices/current/sign-out")
+    assert _delivered(aaron_phone, ["m-10"]) == ["m-10"]
+
+
+def test_being_removed_counts_as_leaving(dm, channel, aaron_phone, avery_phone, django_capture_on_commit_callbacks):
+    _send(aaron_phone, dm, 2, "m-11")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+        aaron_phone.post(
+            "/api/groups/commit",
+            {"group_id": dm, "epoch": 2, "commit": b64(b"c"), "remove_devices": [str(channel.device.pk)]},
+        )
+    assert _delivered(aaron_phone, ["m-11"]) == ["m-11"]
+
+
+def test_a_dm_whose_other_person_left_without_it_stays_one_check(dm, aaron_phone, avery_phone, django_capture_on_commit_callbacks):
+    from apps.mls.models import Delivery
+
+    _send(aaron_phone, dm, 1, "m-12")
+    with django_capture_on_commit_callbacks(execute=True):
+        avery_phone.post("/api/groups/leave", {"group_id": dm})
+    assert _delivered(aaron_phone, ["m-12"]) == []
+    assert Delivery.objects.get(message_id="m-12").waiting == []
+
+
+def test_one_of_several_devices_going_isnt_leaving(dm, channel, aaron_phone, avery, avery_phone, django_capture_on_commit_callbacks):
+    tablet = Phone(avery, "Tablet").ready()
+    GroupMember.objects.create(group_id=dm, device=tablet.device)
+    _send(aaron_phone, dm, 2, "m-13")
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(channel)
+        tablet.post("/api/devices/current/sign-out")  # Avery still has her phone in it
+    assert _delivered(aaron_phone, ["m-13"]) == []
+    with django_capture_on_commit_callbacks(execute=True):
+        _ack_all(avery_phone)
+    assert _delivered(aaron_phone, ["m-13"]) == ["m-13"]

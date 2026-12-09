@@ -68,10 +68,17 @@ def _set(entries) -> int:
     return woken
 
 
+def _ids(device_ids) -> list[str]:
+    # Materialised before taking the lock: a QuerySet would run its query
+    # under it, holding up every other stream.
+    return [str(d) for d in device_ids]
+
+
 def notify(device_ids) -> int:
     """Wake every open stream of these devices. Returns how many were open."""
+    ids = _ids(device_ids)
     with _lock:
-        entries = [entry for d in device_ids for entry in _listeners.get(str(d), ())]
+        entries = [entry for d in ids for entry in _listeners.get(d, ())]
         for entry in entries:
             entry.wake = True
     return _set(entries)
@@ -80,8 +87,9 @@ def notify(device_ids) -> int:
 def send(device_ids, name: str, data: dict) -> int:
     """An event with data for every open stream of these devices (and none
     for the rest). Returns how many were open."""
+    ids = _ids(device_ids)
     with _lock:
-        entries = [entry for d in device_ids for entry in _listeners.get(str(d), ())]
+        entries = [entry for d in ids for entry in _listeners.get(d, ())]
         for entry in entries:
             if len(entry.queue) < MAX_QUEUED:
                 entry.queue.append((name, data))
@@ -95,5 +103,6 @@ def is_listening(device_id) -> bool:
 
 def listening(device_ids) -> list[str]:
     """Which of these devices have a stream open."""
+    ids = _ids(device_ids)
     with _lock:
-        return [str(d) for d in device_ids if _listeners.get(str(d))]
+        return [d for d in ids if _listeners.get(d)]
