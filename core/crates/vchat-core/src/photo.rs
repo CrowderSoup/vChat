@@ -55,6 +55,22 @@ pub fn open(ciphertext: &[u8], photo: &PhotoRef) -> Result<Vec<u8>> {
         .map_err(|_| Error::BadKey("couldn't decrypt the photo".into()))
 }
 
+/// The picture type of these bytes, if they're one a photo may be sent as
+/// ([`crate::envelope::PHOTO_MIMES`]).
+pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 pub fn reference(sealed: &Sealed, blob: String, width: u32, height: u32, preview: &[u8]) -> PhotoRef {
     PhotoRef {
         blob,
@@ -65,6 +81,7 @@ pub fn reference(sealed: &Sealed, blob: String, width: u32, height: u32, preview
         width,
         height,
         preview: b64(preview),
+        mime: None,
     }
 }
 
@@ -83,5 +100,14 @@ mod tests {
         let mut wrong_key = photo.clone();
         wrong_key.key = b64(&[7u8; 32]);
         assert!(open(&sealed.ciphertext, &wrong_key).is_err());
+    }
+
+    #[test]
+    fn sniffs_pictures() {
+        assert_eq!(sniff(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(sniff(b"GIF87a"), Some("image/gif"));
+        assert_eq!(sniff(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8X"), Some("image/webp"));
+        assert_eq!(sniff(b"<html>"), None);
     }
 }

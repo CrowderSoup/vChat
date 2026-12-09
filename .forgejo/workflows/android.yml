@@ -75,6 +75,14 @@ jobs:
         run: |
           cargo tauri android build --apk --target aarch64 --ci \
             --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"android\":{\"versionCode\":${{ github.run_number }}}}}"
+      - name: Check keyboard GIFs are wired in
+        working-directory: app/src-tauri
+        # wry generates RustWebView.kt; .cargo/config.toml adds the input
+        # connection that takes Gboard's GIFs (RichContent.kt). If cargo
+        # didn't see it, keyboard GIFs silently don't work: fail instead.
+        run: |
+          file=$(find gen/android/app/src/main -name RustWebView.kt | head -1)
+          grep -q "RichContent.connect" "$file" || { echo "RustWebView.kt ($file) lacks the RichContent override"; exit 1; }
       - name: Sign
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}

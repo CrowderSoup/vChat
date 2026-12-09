@@ -122,6 +122,14 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         }.start()
     }
 
+    /** Pictures a keyboard inserted (RichContent), once: {files}. */
+    @Command
+    fun takeReceived(invoke: Invoke) {
+        val result = JSObject()
+        result.put("files", JSONArray(RichContent.take()))
+        invoke.resolve(result)
+    }
+
     /** A chat was opened (read): clear its notification, refresh its shortcut. */
     @Command
     fun openedChat(invoke: Invoke) {

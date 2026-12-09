@@ -37,6 +37,8 @@ export type PhotoRef = {
   height: number;
   preview: string;
   size: number;
+  /** "image/gif" for a GIF sent as itself (it plays); absent: a JPEG. */
+  mime?: string | null;
 };
 export type Message = {
   id: string;
@@ -64,12 +66,14 @@ export type Message = {
 };
 /** A quoted message: who sent it (handle) and the start of its text. */
 export type ReplyPreview = { sender: string; text: string };
-/** A photo ready to send (base64 JPEG, see preparePhoto). */
+/** A photo ready to send (base64 JPEG, see preparePhoto), or a GIF as it
+ * came (`mime` "image/gif", the bytes in `jpeg`). */
 export type NewPhoto = {
   jpeg: string;
   width: number;
   height: number;
   preview: string;
+  mime?: string;
 };
 /** The most photos in one message (the core's MAX_PHOTOS). */
 export const MAX_PHOTOS = 10;
@@ -159,6 +163,9 @@ type Commands = {
   take_open_chat: [Record<string, never>, string | null];
   take_share: [Record<string, never>, Shared | null];
   shared_photo: [{ path: string }, { mime: string; data: string }];
+  /** Pictures a keyboard inserted (Gboard's GIFs), once: paths for
+   * shared_photo. Ask on 'vchat-received-content'. */
+  take_received: [Record<string, never>, string[]];
   drop_share: [Record<string, never>, null];
   opened_chat: [{ chat: string }, null];
   font_scale: [Record<string, never>, number];
@@ -282,6 +289,35 @@ export function typingName(chat: Chat, handle: string): string {
 export function chatName(chat: Chat): string {
   if (chat.kind === "channel") return `#${chat.title ?? "channel"}`;
   return chat.title || (chat.peer_handle ? `@${chat.peer_handle}` : "Chat");
+}
+
+/** The biggest GIF sent as itself; a bigger one goes as a still photo
+ * (Rust's GIF_MAX). */
+export const MAX_GIF_BYTES = 8 * 1024 * 1024;
+
+/** A GIF sent as itself (it plays), not a JPEG. */
+export function isGif(photo: PhotoRef | null | undefined): boolean {
+  return photo?.mime === "image/gif";
+}
+
+/** What a photo message is in a line of text: "Photo", "GIF", "3 photos". */
+export function photoLabel(m: Message): string {
+  const photos = photosOf(m);
+  const gifs = photos.length > 0 && photos.every(isGif);
+  if (photos.length <= 1) return gifs ? "GIF" : "Photo";
+  return gifs ? `${photos.length} GIFs` : `${photos.length} photos`;
+}
+
+/** Whether a picked or shared file is a GIF (by its first bytes, since
+ * shared files and keyboard GIFs don't always say). */
+export async function isGifFile(file: File): Promise<boolean> {
+  if (file.type === "image/gif") return true;
+  try {
+    const head = new Uint8Array(await file.slice(0, 6).arrayBuffer());
+    return String.fromCharCode(...head).startsWith("GIF8");
+  } catch {
+    return false;
+  }
 }
 
 /** A message's photos: `photos`, or the one `photo` (older cores). */
@@ -496,12 +532,24 @@ async function decode(file: File): Promise<Drawable> {
 }
 
 /** A picked photo, ready to send: at most 2048 px, re-encoded as JPEG (which
- * drops EXIF, location included), plus a tiny preview. */
-export async function preparePhoto(file: File) {
+ * drops EXIF, location included), plus a tiny preview. A GIF (`gif`) goes
+ * as it is, so it still plays (GIFs carry no EXIF); its preview is its
+ * first frame. */
+export async function preparePhoto(file: File, gif = false): Promise<NewPhoto> {
   if (!file.size)
     throw new Error("That photo came through empty. Try picking it again.");
   const image = await decode(file);
   try {
+    if (gif && file.size <= MAX_GIF_BYTES) {
+      const preview = await encode(image, 24, 0.5);
+      return {
+        jpeg: toBase64(await file.arrayBuffer()),
+        width: image.width,
+        height: image.height,
+        preview: preview.data,
+        mime: "image/gif",
+      };
+    }
     const full = await encode(image, 2048, 0.85);
     const preview = await encode(image, 24, 0.5);
     return {
@@ -516,8 +564,21 @@ export async function preparePhoto(file: File) {
 }
 
 /** A shared photo, ready for the composer's tray: the File for
- * preparePhoto, and a data: URL to show it (the CSP allows no blob: URLs). */
-export type SharedImage = { id: number; file: File; url: string };
+ * preparePhoto, and a data: URL to show it (the CSP allows no blob: URLs).
+ * `gif`: a GIF to send as itself (one over MAX_GIF_BYTES isn't: it goes as
+ * a still photo, and `big` says so). */
+export type SharedImage = {
+  id: number;
+  file: File;
+  url: string;
+  gif?: boolean;
+  big?: boolean;
+};
+
+async function gifness(file: File) {
+  if (!(await isGifFile(file))) return {};
+  return file.size <= MAX_GIF_BYTES ? { gif: true } : { big: true };
+}
 
 /** What to put in a chat's composer once it opens: shared text, and the
  * shared photos' paths (loaded one at a time, by the composer). */
@@ -537,10 +598,12 @@ export async function sharedPhoto(path: string): Promise<SharedImage> {
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const file = new File([bytes], "shared", { type: mime });
   return {
     id: ++sharedIds,
-    file: new File([bytes], "shared", { type: mime }),
+    file,
     url: `data:${mime};base64,${data}`,
+    ...(await gifness(file)),
   };
 }
 
@@ -550,7 +613,13 @@ export async function thumbnail(file: File): Promise<SharedImage> {
   const image = await decode(file);
   try {
     const small = await encode(image, 240, 0.7);
-    return { id: ++sharedIds, file, url: `data:image/jpeg;base64,${small.data}` };
+    const kind = await gifness(file);
+    // A GIF plays in the tray too (as itself, if it's not huge).
+    const url =
+      kind.gif && file.size <= 2 * 1024 * 1024
+        ? `data:image/gif;base64,${toBase64(await file.arrayBuffer())}`
+        : `data:image/jpeg;base64,${small.data}`;
+    return { id: ++sharedIds, file, url, ...kind };
   } finally {
     image.close?.();
   }
@@ -647,6 +716,9 @@ const fakeRef = (n: number): PhotoRef => ({
   size: 1,
 });
 const zoo = [0, 1, 2, 3, 4, 5].map(fakeRef);
+// A GIF from Avery (it plays: a ball going back and forth).
+const fakeGif = "data:image/gif;base64,R0lGODlhoAB4APIAAHSffp+gdPOiYSqdj0yehwAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAGQAAACwAAAAAoAB4AAAD/zi63P4wykmrvTjrzbv/YCiOZGmeaKqubOu+cCzPdG3feK7vfO//wKBwSCwaj8ikcslsOp/QqHRKrVqv2Kx2y+16v+CweEwum8/otHrNbrvf8Lh8Tq/b7/g0ARAQ+P0BAAR5KQR9f4iJAYOEIoaJkJCLjR+HkZeIAZQbBJiekIybFZ2fpX+hohGkpqyoqQ2rrK2vD7K2frQNlremmrkDsbymrqK7wqW+r8HHpcSNxsyfyaLRt8rVts54ANiyAKnQ3ZfTjeKyqeas6Oml6+ye7u+X4PLjqdz1kN+iy/naePkg0Qr3jhylfu/+5SFozuAmhOYUEmKIzWE8dr8YQIwm8VIhu478ImaEsFEWyFwUpY0clVLSyZXAWgqYBFPDHmOBXtbcybOnz59AgwodSrSo0aNIkypdyrSp06dQo0qdSrWq1atYs2rdyrWr169gw4odiycBACH5BAAZAAAALAAAAACgAHgAAAP/OLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyWw6n9CodEqtWq/YrHbL7Xq/4LB4TC6bz+i0es1uu9/wuHxOr9vv+LyKAAgI/n8BAAR6KAR+gImKAYSFIYeKkZGMjh6IkpiJAZUaBJmfkY2cFJ6gpoCioxClp62pqgysra6wDrO3f7UMl7inm7qyvaevnLzCpr+qwcemxIXGzKDJnNG4ytW3zngA2LMAo9DdmNOF4rOj5q3o6abr7J/u75jg8uOj3PWR35zL+dp4+SLBCveOnKN+7/7lIWjOYCWE5hTqYYjNYTx2umLJk/iQUB1HfhEzrur2sRZFaSIrQLpFKaWFldJKumzAx5ggmTNz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izat3KtavXr2DDGkkAACH5BAAZAAAALAAAAACgAHgAAAP/OLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyWw6n9CodEqtWq/YrHbL7Xq/4LB4TC6bz+i0es1uu9/wuHxOr9vv+DyXAAgI/n8BAAR6KAR+gImKAYSFIYeKkZGMjh6IkpiJAZUaBJmfkY2cFJ6gpoCioxClp62pqgysra6wDrO3f7UMl7inm7qyvaevnLzCpr+qwcemxIXGzKDJnNG4ytW3zngA2LMAo9DdmNOF4rOj5q3o6abr7J/u75jg8uOj3PWR35zL+dp4+SLBCveOnKN+7/7lIWjOYCWE5hTqYYjNYTx2umLJk/iQUB1HfhEzrur2sRZFaSIrQLpFKaWFldJKumzAx5ggmTNz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izat3KtavXr2DDUkgAACH5BAAZAAAALAAAAACgAHgAAAP/OLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyWw6n9CodEqtWq/YrHbL7Xq/4LB4TC6bz+i0es1uu9/wuHxOr9vv+LyKAAgI/n8BAAR6KAR+gImKAYSFIYeKkZGMjh6IkpiJAZUaBJmfkY2cFJ6gpoCioxClp62pqgysra6wDrO3f7UMl7inm7qyvaevnLzCpr+qwcemxIXGzKDJnNG4ytW3zngA2LMAo9DdmNOF4rOj5q3o6abr7J/u75jg8uOj3PWR35zL+dp4+SLBCveOnKN+7/7lIWjOYCWE5hTqYYjNYTx2umLJk/iQUB1HfhEzrur2sRZFaSIrQLpFKaWFldJKumzAx5ggmTNz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izat3KtavXr2DDGkkAADs=";
+const gifRef: PhotoRef = { ...fakeRef(0), width: 160, height: 120, mime: "image/gif" };
 fakeMessages.push(
   {
     ...fakeMessages[2],
@@ -656,6 +728,16 @@ fakeMessages.push(
     sent_at: Date.now() - 2 * minute,
     photo: zoo[0],
     photos: zoo,
+    reactions: [],
+  },
+  {
+    ...fakeMessages[2],
+    id: "m-gif",
+    body: "",
+    kind: "photo",
+    sent_at: Date.now() - 1.5 * minute,
+    photo: gifRef,
+    photos: [gifRef],
     reactions: [],
   },
   {
@@ -687,6 +769,7 @@ const fakePhotos = new Map<string, string>();
 function fakePicture(message: string, index: number): string {
   const sent = fakePhotos.get(`${message}/${index}`);
   if (sent) return sent;
+  if (message === "m-gif") return fakeGif;
   const hue = (index * 57 + 150) % 360;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="hsl(${hue} 45% 55%)"/><text x="200" y="165" font-size="64" text-anchor="middle" fill="white" font-family="sans-serif">${index + 1}</text></svg>`;
   return `data:image/svg+xml;base64,${btoa(svg)}`;
@@ -847,6 +930,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
     case "open_map":
     case "open_calendar":
       return null;
+    case "take_received":
+      return [];
     case "take_share":
       // Nothing is ever shared into the browser stand-in.
       return null;
@@ -926,8 +1011,8 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
         const p = fakeStaged.get(sid);
         if (!p) throw { message: "Those photos need uploading again" };
         fakeStaged.delete(sid);
-        fakePhotos.set(`${id}/${i}`, `data:image/jpeg;base64,${p.jpeg}`);
-        return { ...fakeRef(i), width: p.width, height: p.height, preview: p.preview };
+        fakePhotos.set(`${id}/${i}`, `data:${p.mime ?? "image/jpeg"};base64,${p.jpeg}`);
+        return { ...fakeRef(i), width: p.width, height: p.height, preview: p.preview, mime: p.mime ?? null };
       });
       return fakeSending({
         id,

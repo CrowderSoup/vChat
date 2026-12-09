@@ -49,9 +49,12 @@ const STACK: usize = 5;
 /// A message as one line of notification text.
 fn line_text(message: &vchat_core::Message) -> String {
     if message.kind == "photo" {
-        let what = match message.photos.len() {
-            0 | 1 => "Photo".to_string(),
-            n => format!("{n} photos"),
+        let gifs = !message.photos.is_empty() && message.photos.iter().all(|p| p.is_gif());
+        let what = match (message.photos.len(), gifs) {
+            (0 | 1, false) => "Photo".to_string(),
+            (0 | 1, true) => "GIF".to_string(),
+            (n, false) => format!("{n} photos"),
+            (n, true) => format!("{n} GIFs"),
         };
         if message.body.is_empty() { format!("📷 {what}") } else { format!("📷 {}", message.body) }
     } else {
@@ -384,6 +387,31 @@ mod tests {
         let (_, lines) = super::stack_of(&many, "", "x0", all, "A", false);
         assert_eq!(lines.first().unwrap().text, "4");
         assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn gifs_say_gif() {
+        let photo = |mime: Option<&str>| vchat_core::PhotoRef {
+            blob: "b".into(),
+            key: "k".into(),
+            nonce: "n".into(),
+            sha256: "s".into(),
+            size: 1,
+            width: 1,
+            height: 1,
+            preview: String::new(),
+            mime: mime.map(String::from),
+        };
+        let mut m = message("g", "avery", "", false);
+        m.kind = "photo".into();
+        m.photos = vec![photo(Some("image/gif"))];
+        assert_eq!(super::line_text(&m), "📷 GIF");
+        m.photos.push(photo(Some("image/gif")));
+        assert_eq!(super::line_text(&m), "📷 2 GIFs");
+        m.photos.push(photo(None));
+        assert_eq!(super::line_text(&m), "📷 3 photos");
+        m.photos = vec![photo(None)];
+        assert_eq!(super::line_text(&m), "📷 Photo");
     }
 
     #[test]

@@ -3,7 +3,7 @@
   // grid of up to four, the fourth saying "+N" when there are more. Each tile
   // carries data-index, so the bubble's tap knows which one to open.
   import PhotoTile from './PhotoTile.svelte';
-  import { photosOf, type Message } from './backend.ts';
+  import { photoLabel, photosOf, type Message } from './backend.ts';
 
   let { message }: { message: Message } = $props();
   const photos = $derived(photosOf(message));
@@ -11,7 +11,7 @@
   const more = $derived(photos.length - shown.length);
   const first = $derived(photos[0]);
   const ratio = $derived(first?.width && first?.height ? `${first.width} / ${first.height}` : '4 / 3');
-  const alt = $derived(message.body || 'Photo');
+  const alt = $derived(message.body || photoLabel(message));
 </script>
 
 {#if photos.length === 1}

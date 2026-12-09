@@ -29,6 +29,7 @@
     type PushStatus,
     type SignInStarted,
     type Status,
+    sharedPhoto,
   } from '#lib/backend.ts';
 
   // Sign in (design screen 1), then Chats (3), New (4), a DM (5) and You (14).
@@ -183,6 +184,17 @@
     }
   }
 
+  /** A keyboard inserted a picture (Gboard's GIF button; Kotlin's
+   * RichContent): into the open chat's tray, like a share. With no chat
+   * open there's nowhere for it, so it's read (and so deleted) and dropped. */
+  async function takeReceived() {
+    if (status?.state !== 'signed_in') return;
+    const photos = await call('take_received').catch(() => [] as string[]);
+    if (!photos.length) return;
+    if (openChat) draft = { chat: openChat.id, text: '', photos, note: '' };
+    else for (const path of photos) sharedPhoto(path).catch(() => {});
+  }
+
   async function shareTo(chatId: string, content: Sharing) {
     sharing = null;
     draft = { chat: chatId, ...content };
@@ -260,9 +272,12 @@
       }
     };
     document.addEventListener('visibilitychange', onVisible);
+    const onReceived = () => void takeReceived();
+    window.addEventListener('vchat-received-content', onReceived);
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('vchat-received-content', onReceived);
       unlisten.forEach((off) => off());
       clearAllTyping();
     };

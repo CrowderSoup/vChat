@@ -1782,9 +1782,30 @@ impl PhotoUploader {
     /// Encrypt a photo (JPEG, already resized and without metadata), upload
     /// the ciphertext, and keep the JPEG until it's sent or discarded.
     pub fn upload(&self, jpeg: &[u8], width: u32, height: u32, preview: &[u8]) -> Result<StagedPhoto> {
+        self.upload_as(jpeg, None, width, height, preview)
+    }
+
+    /// [`Self::upload`] for a picture sent as itself rather than as a JPEG:
+    /// `mime` "image/gif" (an animated GIF, or WebP) is checked against the
+    /// bytes and goes in the message, so it shows (and plays) as what it is.
+    pub fn upload_as(
+        &self,
+        bytes: &[u8],
+        mime: Option<&str>,
+        width: u32,
+        height: u32,
+        preview: &[u8],
+    ) -> Result<StagedPhoto> {
+        let mime = match mime {
+            None | Some("image/jpeg") => None,
+            Some(m) if photo::sniff(bytes) == Some(m) => Some(m.to_string()),
+            Some(_) => return Err(Error::Mls("that picture isn't what it says it is".into())),
+        };
+        let jpeg = bytes;
         let sealed = photo::seal(jpeg)?;
         let (blob, put_url) = self.api.create_blob(sealed.ciphertext.len() as u64)?;
-        let reference = photo::reference(&sealed, blob, width, height, preview);
+        let mut reference = photo::reference(&sealed, blob, width, height, preview);
+        reference.mime = mime;
         self.api.put_bytes(&put_url, sealed.ciphertext)?;
         std::fs::create_dir_all(&self.staged).map_err(|e| Error::Storage(e.to_string()))?;
         let id = uuid::Uuid::new_v4().to_string();

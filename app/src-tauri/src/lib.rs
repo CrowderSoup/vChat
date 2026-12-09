@@ -646,7 +646,7 @@ async fn photo_path(dir: PathBuf, message: String, index: usize) -> Result<PathB
 }
 
 /// One photo the window resized and re-encoded (JPEG, no metadata,
-/// base64), for a message in `chat`: encrypted and uploaded now, kept here
+/// base64), or a GIF as it came (`mime` "image/gif"), for a message in `chat`: encrypted and uploaded now, kept here
 /// until send_photos puts it in a message (or discard_photos drops it).
 /// Returns its staged id. One photo per call, so only one photo's bytes
 /// cross from the window at a time.
@@ -660,9 +660,13 @@ async fn upload_photo(
     width: u32,
     height: u32,
     preview: String,
+    mime: Option<String>,
 ) -> Result<String, Failure> {
     main_window(&window)?;
     let (jpeg, preview) = (unbase64(&jpeg)?, unbase64(&preview)?);
+    if mime.as_deref().is_some_and(|m| m != "image/jpeg") && jpeg.len() > GIF_MAX {
+        return Err(failure("That GIF is too big to send as a GIF (8 MB at most)."));
+    }
     // A chat we're in, before anything is encrypted or uploaded.
     let uploader = blocking(state.data_dir.clone(), {
         let chat = chat.clone();
@@ -673,7 +677,9 @@ async fn upload_photo(
     })
     .await?;
     // The upload needs no lock on the core.
-    let staged = tauri::async_runtime::spawn_blocking(move || uploader.upload(&jpeg, width, height, &preview))
+    let staged = tauri::async_runtime::spawn_blocking(move || {
+        uploader.upload_as(&jpeg, mime.as_deref(), width, height, &preview)
+    })
         .await
         .map_err(|_| failure("Something went wrong"))?
         .map_err(|e| failure(format!("Couldn't upload the photo. {e}")))?;
@@ -681,6 +687,9 @@ async fn upload_photo(
     lock(&state.staged).insert(id.clone(), (chat, staged));
     Ok(id)
 }
+
+/// The biggest GIF sent as itself (bigger ones go as a still photo).
+const GIF_MAX: usize = 8 * 1024 * 1024;
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -771,8 +780,11 @@ async fn photo(
         .await
         .map_err(|_| failure("Something went wrong"))?
         .map_err(|_| failure("Couldn't read the photo"))?;
+    // Labelled by its bytes, so a GIF is a GIF (and plays) whatever the
+    // message said; anything else as before.
+    let mime = vchat_core::photo::sniff(&jpeg).unwrap_or("image/jpeg");
     Ok(format!(
-        "data:image/jpeg;base64,{}",
+        "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(jpeg)
     ))
 }
@@ -922,6 +934,22 @@ async fn take_share(window: WebviewWindow, state: State<'_, AppState>) -> Result
         photos: shared.files,
         skipped: shared.skipped,
     }))
+}
+
+/// Pictures a keyboard inserted (Gboard's GIFs: Android's commitContent),
+/// copied into the cache by Kotlin; paths for shared_photo, like a share's.
+/// The window asks when Kotlin says there's something
+/// (`vchat-received-content`), and puts them in the open chat's tray.
+#[tauri::command]
+async fn take_received(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<String>, Failure> {
+    main_window(&window)?;
+    let app = window.app_handle().clone();
+    let files = tauri::async_runtime::spawn_blocking(move || app.push().take_received())
+        .await
+        .unwrap_or_default();
+    // Alongside a share's photos (if any are still waiting), not instead.
+    lock(&state.shared).extend(files.iter().map(PathBuf::from));
+    Ok(files)
 }
 
 /// The share was cancelled ("Send to…" closed): delete its photos.
@@ -1104,6 +1132,7 @@ pub fn run() {
             take_share,
             drop_share,
             shared_photo,
+            take_received,
             opened_chat,
             font_scale,
             spaces,

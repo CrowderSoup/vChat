@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deviceName } from './backend';
+import { deviceName, isGifFile, photoLabel, type PhotoRef } from './backend';
 
 describe('deviceName', () => {
   it('reads the model from an Android WebView', () => {
@@ -133,5 +133,23 @@ describe('typingName', () => {
     expect(typingName(dm, 'averyquinn')).toBe('Avery');
     expect(typingName({ ...dm, title: null }, 'AveryQuinn')).toBe('AveryQuinn');
     expect(typingName({ ...dm, kind: 'channel', title: 'general', peer_handle: null }, 'AveryQuinn')).toBe('AveryQuinn');
+  });
+});
+
+describe('GIFs', () => {
+  const ref = (mime?: string): PhotoRef => ({ blob: 'b', width: 1, height: 1, preview: '', size: 1, mime });
+  const msg = (photos: PhotoRef[]) => ({ photo: photos[0] ?? null, photos }) as unknown as Message;
+
+  it('says GIF for GIFs', () => {
+    expect(photoLabel(msg([ref('image/gif')]))).toBe('GIF');
+    expect(photoLabel(msg([ref('image/gif'), ref('image/gif')]))).toBe('2 GIFs');
+    expect(photoLabel(msg([ref('image/gif'), ref()]))).toBe('2 photos');
+    // An older sender's photo: no mime.
+    expect(photoLabel(msg([ref()]))).toBe('Photo');
+  });
+
+  it('knows a GIF by its bytes', async () => {
+    expect(await isGifFile(new File([new TextEncoder().encode('GIF89a....')], 'x'))).toBe(true);
+    expect(await isGifFile(new File([new Uint8Array([0xff, 0xd8, 0xff])], 'x', { type: 'image/jpeg' }))).toBe(false);
   });
 });
