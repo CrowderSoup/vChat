@@ -46,7 +46,7 @@
   const channel = $derived(chat.kind === 'channel');
 
   $effect(() => {
-    if (channel && chat.space) call('members', { space: chat.space }).then((m) => (members = m));
+    if (channel && chat.space) call('members', { space: chat.space }).then((m) => (members = m)).catch(() => {});
     const group = channel ? chat.space : chat.kind === 'dm' ? chat.id : null;
     if (group) call('waiting', { chat: group }).then((w) => (waitingFor = w)).catch(() => {});
   });

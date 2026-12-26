@@ -228,7 +228,7 @@
 
   function setLive(on: boolean) {
     // A computer has no push: it keeps listening while the app runs.
-    if (status?.state === 'signed_in') call('set_live', { on: on || desktop });
+    if (status?.state === 'signed_in') call('set_live', { on: on || desktop }).catch(() => {});
   }
 
   async function approve(id: string) {

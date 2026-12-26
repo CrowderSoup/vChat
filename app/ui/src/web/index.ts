@@ -67,9 +67,24 @@ function ask(name: string, args?: unknown): Promise<unknown> {
   });
 }
 
+// Only read, so safe to ask the new worker again after a restart. The page
+// learns from these that it's signed out, so they mustn't just fail.
+const READS = new Set(['status', 'refresh', 'chats', 'spaces', 'messages', 'link_status', 'own_devices', 'set_live']);
+
+async function askAgain(name: string, args?: unknown): Promise<unknown> {
+  for (let tries = 0; ; tries++) {
+    try {
+      await ready;
+      return await ask(name, args);
+    } catch (e) {
+      if (tries >= 2 || !READS.has(name) || !(e as { restarted?: boolean })?.restarted) throw e;
+    }
+  }
+}
+
 function start(how: 'ask' | 'take' | 'wait' = 'ask') {
   worker?.terminate();
-  for (const { reject } of waiting.values()) reject({ message: 'vChat restarted. Try that again.' });
+  for (const { reject } of waiting.values()) reject({ message: 'vChat restarted. Try that again.', restarted: true });
   waiting.clear();
   taken = false;
   const mine = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'vchat' });
@@ -192,8 +207,7 @@ export const web: WebBackend = {
       if (name === 'status' || name === 'refresh') return { state: 'elsewhere' };
       throw { message: 'vChat is open in another tab.' };
     }
-    await ready;
-    const result = await ask(name, args);
+    const result = await askAgain(name, args);
     // So the browser doesn't clear it when space runs low.
     if (name === 'sign_in_wait') navigator.storage?.persist?.().catch(() => {});
     return result;
