@@ -16,14 +16,18 @@ pub mod api;
 pub mod client;
 pub mod envelope;
 pub mod error;
+mod files;
+mod http;
 pub mod link;
 pub mod photo;
 pub mod signer;
 pub mod store;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 pub use client::{
-    clear_staged_photos, link_code, Chat, ChatSummary, Client, Event, Message, PendingDevice, PhotoFetch, PhotoUploader,
-    StagedPhoto,
+    clear_staged_photos, link_code, Chat, ChatSummary, Client, Event, Message, OwnDevice, PendingDevice, PhotoFetch,
+    PhotoUploader, SealedPhoto, StagedPhoto,
 };
 pub use envelope::{PhotoRef, ReplyPreview};
 pub use link::LinkPreview;

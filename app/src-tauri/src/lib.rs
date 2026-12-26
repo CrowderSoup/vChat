@@ -851,6 +851,13 @@ async fn link_status(window: WebviewWindow, state: State<'_, AppState>) -> Resul
     .await
 }
 
+/// Your other devices, for You › Your other devices (reject_device removes one).
+#[tauri::command]
+async fn own_devices(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<vchat_core::OwnDevice>, Failure> {
+    main_window(&window)?;
+    blocking(state.data_dir.clone(), |client| client.own_devices()).await
+}
+
 #[tauri::command]
 async fn approve_device(window: WebviewWindow, state: State<'_, AppState>, device: String) -> Result<(), Failure> {
     main_window(&window)?;
@@ -1152,6 +1159,7 @@ pub fn run() {
             react,
             platform,
             link_status,
+            own_devices,
             approve_device,
             reject_device,
             waiting,

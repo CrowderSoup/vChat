@@ -14,7 +14,7 @@ import subprocess
 import pytest
 
 from apps.devices.models import Device, hash_secret, new_token
-from apps.mls.models import Envelope
+from apps.mls.models import Envelope, GroupMember
 
 CLI = os.environ.get("VCHAT_CLI", "")
 pytestmark = [
@@ -480,3 +480,31 @@ def test_typing_is_accepted_and_never_stored(pair):
     before = Envelope.objects.count()
     z.run("typing", chat["id"])
     assert Envelope.objects.count() == before
+
+
+def test_a_signed_out_device_is_taken_out_of_the_chats(pair, tmp_path, live_server, django_user_model):
+    """New messages mustn't be encrypted to a device that was signed out."""
+    a, z = pair
+    [chat] = a.run("dm", "AveryQuinn")
+    a.run("send", "@AveryQuinn", "hi")
+    z.sync()
+    laptop = Device_(django_user_model.objects.get(username="aaron"), tmp_path / "laptop", live_server)
+    laptop.run("whoami")
+    [[pending]] = a.run("devices")
+    a.run("approve", pending["id"])
+    laptop.sync()
+    z.sync()
+    [before] = a.run("epoch", chat["id"])
+    assert GroupMember.objects.filter(device_id=pending["id"]).exists()
+
+    a.run("reject", pending["id"])
+    a.sync()
+    assert not GroupMember.objects.filter(device_id=pending["id"]).exists()
+    assert a.run("epoch", chat["id"]) == [{"epoch": before["epoch"] + 1}]
+    # Once: nothing more to do next time.
+    a.sync()
+    assert a.run("epoch", chat["id"]) == [{"epoch": before["epoch"] + 1}]
+    # Everyone who's left carries on, and nothing waits for the one that's gone.
+    a.run("send", chat["id"], "still here")
+    assert z.bodies(z.sync()) == ["still here"]
+    assert not Envelope.objects.filter(recipient_id=pending["id"], kind="application", epoch__gt=before["epoch"]).exists()

@@ -1,0 +1,34 @@
+# Kamal deploy config for vChat in the browser (chat.crowdersoup.com): static
+# files on their own origin, apart from the API (server/config/deploy.yml).
+# Deployed by .forgejo/workflows/web.yml, which builds site/ first.
+service: vchat-web
+image: crowdersoup/vchat-web
+
+servers:
+  web:
+    hosts:
+      - 64.23.247.60
+
+proxy:
+  ssl: true
+  host: chat.crowdersoup.com
+  app_port: 8080
+  healthcheck:
+    path: /healthz
+
+builder:
+  arch: amd64
+  remote: ssh://deploy@64.23.247.60
+  # This directory as it is, not a git clone: site/ isn't in git.
+  context: .
+
+registry:
+  server: git.crowdersoup.com
+  username: crowdersoup
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+ssh:
+  user: deploy
+  keys:
+    - ~/.ssh/crowder-cloud

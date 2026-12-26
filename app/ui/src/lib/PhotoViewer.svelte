@@ -3,7 +3,7 @@
   // gallery; until then it lives only inside vChat. A message with several
   // photos: swipe left and right (or the arrow keys) through them.
   import Icon from './Icon.svelte';
-  import { call, photosOf, type Message } from './backend.ts';
+  import { call, inBrowser, photosOf, type Message } from './backend.ts';
 
   let { message, start = 0, onclose }: { message: Message; start?: number; onclose: () => void } = $props();
   const count = $derived(Math.max(1, photosOf(message).length));
@@ -80,7 +80,7 @@
     note = '';
     try {
       await call('save_photo', { message: message.id, index });
-      note = 'Saved to Pictures/vChat. Your gallery may back it up unencrypted.';
+      note = inBrowser ? 'Saved to your downloads, unencrypted.' : 'Saved to Pictures/vChat. Your gallery may back it up unencrypted.';
     } catch (e) {
       note = (e as { message?: string })?.message ?? "Couldn't save it.";
     }
@@ -123,7 +123,7 @@
   {#if message.body}<p class="caption">{message.body}</p>{/if}
   {#if note}<p class="caption small">{note}</p>{/if}
   <div class="acts">
-    <button onclick={save} disabled={!src}><Icon name="download" /><span>Save to phone</span></button>
+    <button onclick={save} disabled={!src}><Icon name="download" /><span>{inBrowser ? 'Download' : 'Save to phone'}</span></button>
   </div>
 </div>
 

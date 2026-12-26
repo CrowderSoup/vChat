@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}Sign in a phone · vChat{% endblock %}
+{% block title %}Sign in a device · vChat{% endblock %}
 {% block card %}
   {% if login %}
-    <h1>Sign in this phone?</h1>
+    <h1>Sign in this {{ login.noun }}?</h1>
     <div class="code">{{ login.user_code }}</div>
-    <p class="muted">Check that your phone shows the same code. Only approve a phone you're holding.</p>
+    <p class="muted">Check that your {{ login.noun }} shows the same code. Only approve one that's in front of you.</p>
     <div class="who"><div><b>{{ login.name }}</b><span class="small">{{ login.get_platform_display }} · will sign in as @{{ request.user.handle }}</span></div></div>
     <form method="post">{% csrf_token %}
       <input type="hidden" name="code" value="{{ login.user_code }}">
@@ -14,9 +14,9 @@
       </div>
     </form>
   {% else %}
-    <h1>Sign in a phone</h1>
+    <h1>Sign in a device</h1>
     {% if error %}<p class="notice error">{{ error }}</p>{% endif %}
-    <p class="muted">Type the code vChat shows on your phone.</p>
+    <p class="muted">Type the code vChat shows on the phone or computer.</p>
     <form method="get">
       <input type="text" name="code" value="{{ code }}" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="9" autofocus aria-label="Code">
       <button class="button primary" type="submit">Continue</button>

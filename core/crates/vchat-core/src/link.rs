@@ -6,12 +6,17 @@
 //! Only `http(s)` links; pages up to 1 MB are read (the `<head>` is near
 //! the top), images up to 2 MB (the app shrinks them before sending).
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PAGE: u64 = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_IMAGE: u64 = 2 * 1024 * 1024;
 /// What a card in a message may hold (the sender's app keeps under these).
 pub const MAX_TITLE: usize = 300;
@@ -68,6 +73,8 @@ pub fn is_web_url(url: &str) -> bool {
 }
 
 /// Fetch a page and read its card. Errors when there's nothing to show.
+/// Not in a browser, which can't read other sites' pages.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch(url: &str) -> Result<Page> {
     if !is_web_url(url) {
         return Err(Error::Network("not a web link".into()));
@@ -120,6 +127,7 @@ pub fn fetch(url: &str) -> Result<Page> {
     Ok(page)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn header(response: &reqwest::blocking::Response, name: &str) -> String {
     response
         .headers()

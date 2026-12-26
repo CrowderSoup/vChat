@@ -1,8 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/vchat-core", "crates/vchat-cli"]
+members = ["crates/vchat-core", "crates/vchat-cli", "crates/vchat-web"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2021"
 rust-version = "1.90"
 publish = false
+
+# vchat-web, which people download: small over fast.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1

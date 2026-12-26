@@ -585,7 +585,7 @@
           {:else}
             <!-- Not on this phone: only the sender's word for what it said. -->
             <span class="quote unverified">
-              <b>{personName(m.reply_preview.sender, me, chat)} · not on this phone</b>
+              <b>{personName(m.reply_preview.sender, me, chat)} · not on this device</b>
               <span class="qt">{m.reply_preview.text}</span>
             </span>
           {/if}

@@ -1,0 +1,24 @@
+# openmls_sqlite_storage 0.3.0 from crates.io, unchanged but for this file:
+# rusqlite 0.37 -> 0.41 (the first line with wasm32 support that shares a
+# sqlite-wasm-rs with a published OPFS VFS) and refinery 0.9 -> 0.10 to match.
+# Upstream's own 0.4.0 has the same bump, but needs OpenMLS 0.10. Drop this
+# copy when vChat moves to that.
+[package]
+name = "openmls_sqlite_storage"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
+publish = false
+repository = "https://github.com/openmls/openmls/tree/main/sqlite_storage"
+
+[features]
+draft-ietf-mls-pq-ciphersuites = ["openmls_traits/draft-ietf-mls-pq-ciphersuites"]
+extensions-draft = ["openmls_traits/extensions-draft"]
+virtual-clients-draft = ["extensions-draft", "openmls_traits/virtual-clients-draft"]
+
+[dependencies]
+openmls_traits = "0.6.0"
+refinery = { version = "0.10", features = ["rusqlite", "enums"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }

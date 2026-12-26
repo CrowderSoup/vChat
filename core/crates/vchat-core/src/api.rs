@@ -2,9 +2,9 @@
 //! The server's side is `server/apps/mls`. Every MLS blob travels as base64.
 
 use crate::error::{Error, Result};
+use crate::http::{Http, Request, Response, LONG_TIMEOUT, TIMEOUT};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::time::Duration;
 
 pub fn b64(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -55,6 +55,9 @@ pub struct UserDevice {
     /// ISO 8601, UTC (own devices only).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// When the server last heard from it, ISO 8601 (own devices only).
+    #[serde(default)]
+    pub last_seen: Option<String>,
     /// Approved by another of your devices (own devices only).
     #[serde(default)]
     pub approved: Option<bool>,
@@ -105,43 +108,40 @@ pub struct CommitRequest<'a> {
 pub struct Api {
     base: String,
     token: String,
-    http: reqwest::blocking::Client,
+    http: Http,
 }
 
 impl Api {
     pub fn new(base: &str, token: &str) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!("vChat-core/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
-            http,
+            http: Http::new()?,
         })
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let response = self
-            .http
-            .get(format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
-            .send()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        read(response)
+        self.call("GET", path, None)
     }
 
     fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        let response = self
-            .http
-            .post(format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        read(response)
+        let body = serde_json::to_vec(body).map_err(|e| Error::Network(e.to_string()))?;
+        self.call("POST", path, Some(("application/json", body)))
+    }
+
+    fn call<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<T> {
+        read(self.http.send(Request {
+            method,
+            url: &format!("{}{}", self.base, path),
+            bearer: Some(&self.token),
+            body,
+            timeout: TIMEOUT,
+        })?)
     }
 
     pub fn me(&self) -> Result<Me> {
@@ -271,17 +271,16 @@ impl Api {
 
     /// PUT bytes to a presigned bucket URL (no bearer token: it's not ours).
     pub fn put_bytes(&self, url: &str, bytes: Vec<u8>) -> Result<()> {
-        let response = self
-            .http
-            .put(url)
-            .header("Content-Type", "application/octet-stream")
-            .body(bytes)
-            .timeout(Duration::from_secs(120))
-            .send()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !response.status().is_success() {
+        let response = self.http.send(Request {
+            method: "PUT",
+            url,
+            bearer: None,
+            body: Some(("application/octet-stream", bytes)),
+            timeout: LONG_TIMEOUT,
+        })?;
+        if !response.ok() {
             return Err(Error::Server {
-                status: response.status().as_u16(),
+                status: response.status,
                 body: "the upload was refused".into(),
             });
         }
@@ -289,23 +288,23 @@ impl Api {
     }
 
     pub fn get_bytes(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
-        let response = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(120))
-            .send()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !response.status().is_success() {
+        let response = self.http.send(Request {
+            method: "GET",
+            url,
+            bearer: None,
+            body: None,
+            timeout: LONG_TIMEOUT,
+        })?;
+        if !response.ok() {
             return Err(Error::Server {
-                status: response.status().as_u16(),
+                status: response.status,
                 body: "the photo is gone".into(),
             });
         }
-        let bytes = response.bytes().map_err(|e| Error::Network(e.to_string()))?;
-        if bytes.len() > limit {
+        if response.body.len() > limit {
             return Err(Error::BadKey("the photo is too big".into()));
         }
-        Ok(bytes.to_vec())
+        Ok(response.body)
     }
 
     /// Sign out another of your own devices.
@@ -324,22 +323,19 @@ impl Api {
     }
 }
 
-fn read<T: DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(Error::Unauthorized);
+fn read<T: DeserializeOwned>(response: Response) -> Result<T> {
+    match response.status {
+        401 => return Err(Error::Unauthorized),
+        409 => return Err(Error::Conflict),
+        _ => {}
     }
-    if status == reqwest::StatusCode::CONFLICT {
-        return Err(Error::Conflict);
-    }
-    if !status.is_success() {
-        let body = response.text().unwrap_or_default();
+    if !response.ok() {
         return Err(Error::Server {
-            status: status.as_u16(),
-            body: body.chars().take(300).collect(),
+            status: response.status,
+            body: String::from_utf8_lossy(&response.body).chars().take(300).collect(),
         });
     }
-    response.json().map_err(|e| Error::Network(e.to_string()))
+    serde_json::from_slice(&response.body).map_err(|e| Error::Network(e.to_string()))
 }
 
 /// Handles in a URL path.

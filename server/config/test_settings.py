@@ -21,6 +21,7 @@ SECURE_SSL_REDIRECT = False
 SECURE_HSTS_SECONDS = 0
 ALLOWED_HOSTS = ["testserver", "localhost"]
 PUBLIC_URL = "https://vchat.example"
+WEB_ORIGIN = "https://chat.example"
 FCM_SERVICE_ACCOUNT = ""
 BLOB_BUCKET = ""
 BLOB_ACCESS_KEY_ID = ""

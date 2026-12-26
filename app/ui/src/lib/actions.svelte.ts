@@ -2,7 +2,7 @@
 // (ReactionBar) and the sheets (ActionFlow): the "Suggest actions" switch,
 // what was found in each message (asked of the phone once, then kept), and
 // the Add task flow. All on this device; nothing happens until a tap.
-import { call, type Message } from './backend.ts';
+import { call, inBrowser, type Message } from './backend.ts';
 import { eventFrom, eventTitle, taskFrom, worthExtracting, type Entity, type Suggestion } from './suggest.ts';
 
 const PREF = 'vchat-suggest-actions';
@@ -12,6 +12,8 @@ const PLACE = 'vchat-vtodo-place';
 const KEEP = 500;
 
 function readPref(): boolean {
+  // The browser app has no calendar, maps or vTodo to hand things to.
+  if (inBrowser) return false;
   try {
     return localStorage.getItem(PREF) !== 'off';
   } catch {

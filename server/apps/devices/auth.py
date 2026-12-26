@@ -26,6 +26,9 @@ def device_from_request(request) -> Device | None:
     )
     if device is None:
         return None
+    if device.idle:
+        device.revoke()
+        return None
     now = timezone.now()
     if device.last_seen_at is None or now - device.last_seen_at > SEEN_EVERY:
         Device.objects.filter(pk=device.pk).update(last_seen_at=now)

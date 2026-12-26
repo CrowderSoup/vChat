@@ -1,12 +1,23 @@
-// The window's only way out: Tauri commands (src-tauri/src/lib.rs). Outside
+// The window's only way out: Tauri commands (src-tauri/src/lib.rs), or, in the
+// browser app, the same commands to a worker (src/web/). Outside
 // Tauri (`npm run dev` in a browser) a small fake backend stands in, so the
 // screens can be worked on without a phone or a server.
+import { web } from "#web";
 
 export type User = { handle: string; display_name: string };
 export type Device = { id: string; name: string; platform: string };
 export type Status =
   | { state: "signed_out" }
-  | { state: "signed_in"; user: User; device: Device; server: string };
+  /** Browser app: another tab has vChat open. */
+  | { state: "elsewhere" }
+  | {
+      state: "signed_in";
+      user: User;
+      device: Device;
+      server: string;
+      /** Browser app: kept across visits ("Remember this computer"). */
+      remembered?: boolean;
+    };
 export type SignInStarted = {
   user_code: string;
   link: string;
@@ -100,6 +111,13 @@ export type PendingDevice = {
   platform: string;
   code: string;
 };
+/** Another of your devices, in your chats. */
+export type OwnDevice = {
+  id: string;
+  name: string;
+  platform: string;
+  last_seen: string | null;
+};
 export type LinkStatus = {
   code: string;
   awaiting: boolean;
@@ -134,7 +152,8 @@ export type ChatSummary = {
 type Commands = {
   status: [Record<string, never>, Status];
   refresh: [Record<string, never>, Status];
-  sign_in_start: [{ name: string }, SignInStarted];
+  /** `remember`: browser app only. */
+  sign_in_start: [{ name: string; remember?: boolean }, SignInStarted];
   sign_in_wait: [Record<string, never>, SignInResult];
   sign_in_cancel: [Record<string, never>, null];
   open_link: [{ url: string }, null];
@@ -197,8 +216,12 @@ type Commands = {
   photo: [{ message: string; index?: number }, string];
   save_photo: [{ message: string; index?: number }, null];
   react: [{ message: string; emoji: string }, Message];
-  platform: [Record<string, never>, "android" | "linux" | "macos" | "ios"];
+  platform: [
+    Record<string, never>,
+    "android" | "linux" | "macos" | "ios" | "web",
+  ];
   link_status: [Record<string, never>, LinkStatus];
+  own_devices: [Record<string, never>, OwnDevice[]];
   approve_device: [{ device: string }, null];
   reject_device: [{ device: string }, null];
   // Suggested actions (lib/suggest.ts, ActionChips.svelte).
@@ -240,6 +263,7 @@ export async function call<K extends keyof Commands>(
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke(name, args);
   }
+  if (web) return web.call(name, args) as Promise<Commands[K][1]>;
   return fake(name, args) as Promise<Commands[K][1]>;
 }
 
@@ -249,6 +273,7 @@ export async function onChanged(callback: () => void): Promise<() => void> {
     const { listen } = await import("@tauri-apps/api/event");
     return listen("vchat-changed", () => callback());
   }
+  if (web) return web.onChanged(callback);
   fakeListeners.add(callback);
   return () => fakeListeners.delete(callback);
 }
@@ -264,8 +289,22 @@ export async function onTyping(
     const { listen } = await import("@tauri-apps/api/event");
     return listen<Typing>("vchat-typing", (e) => callback(e.payload));
   }
+  if (web) return web.onTyping(callback);
   fakeTyping.add(callback);
   return () => fakeTyping.delete(callback);
+}
+
+/** This is the browser app, not the phone's or desktop's. */
+export const inBrowser = web !== null;
+
+/** Browser app: called when another tab takes vChat over. */
+export function onTaken(callback: () => void): () => void {
+  return web?.onTaken(callback) ?? (() => {});
+}
+
+/** Browser app: take vChat over from the other tab. */
+export async function useHere(): Promise<void> {
+  await web?.useHere();
 }
 
 /** "Show when I'm typing" (on unless turned off), kept on this device. */
@@ -636,6 +675,33 @@ export function when(ms: number, now: Date = new Date()): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+/** "Chrome on Windows": what the browser app calls itself. */
+export function browserName(ua: string = navigator.userAgent): string {
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /Firefox\//.test(ua)
+      ? "Firefox"
+      : /Chrome\//.test(ua)
+        ? "Chrome"
+        : /Safari\//.test(ua)
+          ? "Safari"
+          : "Browser";
+  const system = /Windows/.test(ua)
+    ? "Windows"
+    : /Android/.test(ua)
+      ? "Android"
+      : /iPhone|iPad/.test(ua)
+        ? "iOS"
+        : /Mac OS X/.test(ua)
+          ? "Mac"
+          : /CrOS/.test(ua)
+            ? "ChromeOS"
+            : /Linux/.test(ua)
+              ? "Linux"
+              : "";
+  return system ? `${browser} on ${system}` : browser;
+}
+
 /** A name for this device the person will recognise on the approval page:
  * the phone's model from the WebView's user agent ("Pixel 8"). */
 export function deviceName(ua: string = navigator.userAgent): string {
@@ -974,6 +1040,15 @@ async function fake(name: keyof Commands, args: unknown): Promise<unknown> {
       return 42;
     case "waiting":
       return [];
+    case "own_devices":
+      return [
+        {
+          id: "d2",
+          name: "Chrome on Windows",
+          platform: "web",
+          last_seen: new Date(Date.now() - 26 * 60 * minute).toISOString(),
+        },
+      ];
     case "link_status":
       return { code: "482 913", awaiting: false, pending: [] };
     case "react": {

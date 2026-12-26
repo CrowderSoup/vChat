@@ -44,6 +44,8 @@ env:
     ALLOWED_HOSTS: vchat.crowdersoup.com,localhost,127.0.0.1
     CSRF_TRUSTED_ORIGINS: https://vchat.crowdersoup.com
     PUBLIC_URL: https://vchat.crowdersoup.com
+    # The browser app (web/), the only other origin allowed to call /api.
+    WEB_ORIGIN: https://chat.crowdersoup.com
     REQUIRE_SECRET_KEY: "true"
     # Through DigitalOcean's PgBouncer pool (crowder-cloud's
     # docs/database-users.md). Remove it to connect directly.
