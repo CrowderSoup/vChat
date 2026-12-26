@@ -13,6 +13,7 @@ device is one MLS member.
 import hashlib
 import secrets
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import models
@@ -52,6 +53,14 @@ class Platform(models.TextChoices):
     MACOS = "macos", "macOS"
     LINUX = "linux", "Linux"
     CLI = "cli", "Command line"
+    WEB = "web", "Browser"
+
+
+# A browser signs itself out after this long unused: it may be a computer
+# other people use. "Remember this computer" off: it keeps nothing once the
+# tab closes, so its device is only left over.
+WEB_IDLE_HOURS = 14 * 24
+WEB_FORGET_HOURS = 24
 
 
 class Device(models.Model):
@@ -72,6 +81,9 @@ class Device(models.Model):
     # it's in; your other devices still decide for themselves).
     approved_at = models.DateTimeField(null=True, blank=True)
 
+    # Signed out by the server after this long unused (browsers only).
+    idle_hours = models.PositiveIntegerField(null=True, blank=True)
+
     class Meta:
         ordering = ["-created_at"]
 
@@ -81,6 +93,13 @@ class Device(models.Model):
     @property
     def active(self) -> bool:
         return self.revoked_at is None
+
+    @property
+    def idle(self) -> bool:
+        """Unused for longer than it may be."""
+        if self.idle_hours is None:
+            return False
+        return timezone.now() - (self.last_seen_at or self.created_at) > timedelta(hours=self.idle_hours)
 
     def revoke(self):
         if self.revoked_at is None:
@@ -103,11 +122,16 @@ class DeviceLogin(models.Model):
     user_code = models.CharField(max_length=9, unique=True)
     name = models.CharField(max_length=80)
     platform = models.CharField(max_length=16, choices=Platform.choices)
+    idle_hours = models.PositiveIntegerField(null=True, blank=True)  # for its Device
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
     approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE)
     device = models.OneToOneField(Device, null=True, blank=True, on_delete=models.SET_NULL)
+
+    @property
+    def noun(self) -> str:
+        return {Platform.ANDROID: "phone", Platform.IOS: "phone", Platform.WEB: "browser"}.get(self.platform, "computer")
 
     @property
     def expired(self) -> bool:

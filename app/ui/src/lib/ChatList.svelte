@@ -11,6 +11,7 @@
     spaces,
     me,
     typing = {},
+    waiting = false,
     onopen,
     onnew,
   }: {
@@ -18,6 +19,8 @@
     spaces: Chat[];
     /** Chat id → who's typing there. */
     typing?: Record<string, string>;
+    /** This device still has to be let in from another one. */
+    waiting?: boolean;
     me: string;
     onopen: (chat: string) => void;
     onnew: () => void;
@@ -68,7 +71,13 @@
   </li>
 {/snippet}
 
-{#if summaries.length === 0 && spaces.length === 0}
+{#if summaries.length === 0 && spaces.length === 0 && waiting}
+  <div class="empty">
+    <div class="logo"><Logo size={54} /></div>
+    <h2>Almost there</h2>
+    <p>Your chats appear here once you approve this one. Earlier messages stay on your other device.</p>
+  </div>
+{:else if summaries.length === 0 && spaces.length === 0}
   <div class="empty">
     <div class="logo"><Logo size={54} /></div>
     <h2>No chats yet</h2>

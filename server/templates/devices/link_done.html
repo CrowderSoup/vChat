@@ -4,9 +4,9 @@
   {% if login.status == "approved" or login.status == "consumed" %}
     <p class="notice ok">{{ login.name }} is signed in.</p>
     <h1>Go back to vChat</h1>
-    <p class="muted">Switch back to the app on your phone. It finishes on its own.</p>
+    <p class="muted">{% if login.platform == "web" %}Your browser finishes on its own. Then open vChat on your phone: it asks about the new device, and adds it to your chats.{% else %}Switch back to the app on your {{ login.noun }}. It finishes on its own.{% endif %}</p>
   {% else %}
     <p class="notice error">You didn't approve {{ login.name }}.</p>
-    <p class="muted">It won't be signed in. If that was you, start again on the phone.</p>
+    <p class="muted">It won't be signed in. If that was you, start again on the {{ login.noun }}.</p>
   {% endif %}
 {% endblock %}

@@ -55,6 +55,9 @@ pub struct UserDevice {
     /// ISO 8601, UTC (own devices only).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// When the server last heard from it, ISO 8601 (own devices only).
+    #[serde(default)]
+    pub last_seen: Option<String>,
     /// Approved by another of your devices (own devices only).
     #[serde(default)]
     pub approved: Option<bool>,

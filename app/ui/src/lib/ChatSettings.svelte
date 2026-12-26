@@ -3,7 +3,7 @@
   // phone (off by default), its people, renaming a channel, adding someone
   // to the space. Settings stay on this phone; a rename reaches everyone.
   import Icon from './Icon.svelte';
-  import { call, chatName, type Chat } from './backend.ts';
+  import { call, inBrowser, chatName, type Chat } from './backend.ts';
 
   let {
     chat,
@@ -111,6 +111,7 @@
         <button role="radio" aria-checked={chat.notify === mode} class:on={chat.notify === mode} onclick={() => setNotify(mode)}>{label}</button>
       {/each}
     </div>
+    {#if !inBrowser}
     <div class="card">
       <label class="row">
         <span class="text">
@@ -120,6 +121,7 @@
         <input type="checkbox" class="toggle" checked={chat.save_photos} onchange={(e) => setSave(e.currentTarget.checked)} />
       </label>
     </div>
+    {/if}
 
     {#if !channel && waitingFor.length}
       <p class="note">@{waitingFor[0]} hasn't installed vChat yet. They join this chat when they do; messages from before then won't reach them.</p>

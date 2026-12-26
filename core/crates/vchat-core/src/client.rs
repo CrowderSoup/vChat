@@ -107,6 +107,16 @@ pub struct PendingDevice {
     pub code: String,
 }
 
+/// Another of your devices that's signed in and in your chats.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    /// ISO 8601, to within a few minutes.
+    pub last_seen: Option<String>,
+}
+
 /// A device's 6-digit link code, from its signature key: the new device shows
 /// it, your other device shows what the server says the key is. If a server
 /// swapped in its own key, the codes differ.
@@ -256,7 +266,45 @@ impl<S: DeviceSigner> Client<S> {
             }
         }
         self.heal_own_devices();
+        self.remove_signed_out(&listed);
         self.pending_devices()
+    }
+
+    /// Your other devices, for the list in You (ones still waiting for your
+    /// approval are in [`Self::pending_devices`] instead).
+    pub fn own_devices(&self) -> Result<Vec<OwnDevice>> {
+        let pending: BTreeSet<String> = self.pending_devices()?.into_iter().map(|d| d.id).collect();
+        Ok(self
+            .api
+            .user(&self.handle)?
+            .devices
+            .into_iter()
+            .filter(|d| d.id != self.device_id && !pending.contains(&d.id))
+            .map(|d| OwnDevice {
+                id: d.id,
+                name: d.name.unwrap_or_else(|| "Device".into()),
+                platform: d.platform.unwrap_or_default(),
+                last_seen: d.last_seen,
+            })
+            .collect())
+    }
+
+    /// Take your devices that were signed out (not `listed` by the server any
+    /// more) out of every chat, so new messages aren't encrypted to them.
+    /// Best effort: tried again next sync. If two of your devices do it at
+    /// once, the slower one syncs and finds it done.
+    fn remove_signed_out(&mut self, listed: &BTreeSet<String>) {
+        if !listed.contains(&self.device_id) {
+            return;
+        }
+        let Ok(chats) = self.all_chats() else { return };
+        for chat in chats {
+            let Ok(group_id) = unb64(&chat.id) else { continue };
+            let me = self.handle.clone();
+            if let Err(e) = self.remove_members(&group_id, |h, d| h == me && !listed.contains(d), false) {
+                log::warn!("couldn't take a signed-out device out of a chat: {e}");
+            }
+        }
     }
 
     /// Your devices this one lets into chats: ones it approved, and ones that
@@ -850,22 +898,28 @@ impl<S: DeviceSigner> Client<S> {
     /// Take someone who left out of a group. One device does it: the
     /// remaining member with the lowest leaf (so they don't all race).
     fn remove_departed(&mut self, group_id: &[u8], handle: &str) -> Result<()> {
+        self.remove_members(group_id, |h, _| h == handle, true)
+    }
+
+    /// Take the members `gone(handle, device)` picks out of a group. `elect`:
+    /// only if this device has the lowest leaf of those staying.
+    fn remove_members(&mut self, group_id: &[u8], gone: impl Fn(&str, &str) -> bool, elect: bool) -> Result<()> {
         for attempt in 0..ATTEMPTS {
             let Ok(mut group) = self.load(group_id) else { return Ok(()) };
             let of = |m: &Member| identity_of(&m.credential).and_then(|id| id.split_once('/').map(|(h, d)| (h.to_string(), d.to_string())));
             let leaving: Vec<(LeafNodeIndex, String)> = group
                 .members()
-                .filter_map(|m| of(&m).filter(|(h, _)| h == handle).map(|(_, d)| (m.index, d)))
+                .filter_map(|m| of(&m).filter(|(h, d)| gone(h, d)).map(|(_, d)| (m.index, d)))
                 .collect();
             if leaving.is_empty() {
                 return Ok(());
             }
             let first_remaining = group
                 .members()
-                .filter(|m| of(m).is_some_and(|(h, _)| h != handle))
+                .filter(|m| of(m).is_some_and(|(h, d)| !gone(&h, &d)))
                 .map(|m| m.index)
                 .min();
-            if first_remaining != Some(group.own_leaf_index()) {
+            if elect && first_remaining != Some(group.own_leaf_index()) {
                 return Ok(());
             }
             let leaves: Vec<LeafNodeIndex> = leaving.iter().map(|(i, _)| *i).collect();
@@ -1772,6 +1826,13 @@ impl StagedPhoto {
     }
 }
 
+/// A photo encrypted for upload ([`PhotoUploader::seal_as`]).
+pub struct SealedPhoto {
+    pub ciphertext: Vec<u8>,
+    pub put_url: String,
+    reference: PhotoRef,
+}
+
 /// Encrypts and uploads photos with its own handle to the server.
 #[derive(Clone)]
 pub struct PhotoUploader {
@@ -1797,21 +1858,48 @@ impl PhotoUploader {
         height: u32,
         preview: &[u8],
     ) -> Result<StagedPhoto> {
+        let sealed = self.seal_as(bytes, mime, width, height, preview)?;
+        self.api.put_bytes(&sealed.put_url, sealed.ciphertext.clone())?;
+        self.uploaded(sealed, bytes)
+    }
+
+    /// The first half of [`Self::upload_as`], for a caller that does the
+    /// upload itself: PUT `ciphertext` to `put_url` (Content-Type
+    /// application/octet-stream), then [`Self::uploaded`].
+    pub fn seal_as(
+        &self,
+        bytes: &[u8],
+        mime: Option<&str>,
+        width: u32,
+        height: u32,
+        preview: &[u8],
+    ) -> Result<SealedPhoto> {
         let mime = match mime {
             None | Some("image/jpeg") => None,
             Some(m) if photo::sniff(bytes) == Some(m) => Some(m.to_string()),
             Some(_) => return Err(Error::Mls("that picture isn't what it says it is".into())),
         };
-        let jpeg = bytes;
-        let sealed = photo::seal(jpeg)?;
+        let sealed = photo::seal(bytes)?;
         let (blob, put_url) = self.api.create_blob(sealed.ciphertext.len() as u64)?;
         let mut reference = photo::reference(&sealed, blob, width, height, preview);
         reference.mime = mime;
-        self.api.put_bytes(&put_url, sealed.ciphertext)?;
+        Ok(SealedPhoto {
+            ciphertext: sealed.ciphertext,
+            put_url,
+            reference,
+        })
+    }
+
+    /// The ciphertext is in the bucket: keep the picture until it's sent.
+    pub fn uploaded(&self, sealed: SealedPhoto, bytes: &[u8]) -> Result<StagedPhoto> {
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.staged.join(format!("{id}.jpg"));
-        files::write(&path, jpeg).map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(StagedPhoto { id, reference, path })
+        files::write(&path, bytes).map_err(|e| Error::Storage(e.to_string()))?;
+        Ok(StagedPhoto {
+            id,
+            reference: sealed.reference,
+            path,
+        })
     }
 }
 
@@ -1825,13 +1913,27 @@ impl PhotoFetch {
     /// The decrypted JPEG's file on this phone: downloaded, checked against
     /// its hash, decrypted and cached first if need be.
     pub fn run(self) -> Result<PathBuf> {
-        let Some((api, reference)) = self.download else { return Ok(self.path) };
-        if files::exists(&self.path) {
-            return Ok(self.path);
+        let Some(url) = self.url()? else { return Ok(self.path) };
+        let ciphertext = match &self.download {
+            Some((api, _)) => api.get_bytes(&url, photo::MAX_BYTES)?,
+            None => return Ok(self.path),
+        };
+        self.downloaded(&ciphertext)
+    }
+
+    /// Where to download the ciphertext, for a caller that does it itself
+    /// (then [`Self::downloaded`]). `None`: it's here already.
+    pub fn url(&self) -> Result<Option<String>> {
+        match &self.download {
+            Some((api, reference)) if !files::exists(&self.path) => api.blob_url(&reference.blob).map(Some),
+            _ => Ok(None),
         }
-        let url = api.blob_url(&reference.blob)?;
-        let ciphertext = api.get_bytes(&url, photo::MAX_BYTES)?;
-        let jpeg = photo::open(&ciphertext, &reference)?;
+    }
+
+    /// Check, decrypt and cache what was downloaded.
+    pub fn downloaded(self, ciphertext: &[u8]) -> Result<PathBuf> {
+        let Some((_, reference)) = &self.download else { return Ok(self.path) };
+        let jpeg = photo::open(ciphertext, reference)?;
         files::write(&self.path, &jpeg).map_err(|e| Error::Storage(e.to_string()))?;
         Ok(self.path)
     }

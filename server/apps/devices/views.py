@@ -12,7 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods, require_POST
 
 from .auth import device_required
-from .models import Device, DeviceLogin, Platform, hash_secret, new_token, new_user_code, normalize_user_code
+from .models import WEB_FORGET_HOURS, WEB_IDLE_HOURS, Device, DeviceLogin, Platform, hash_secret, new_token, new_user_code, normalize_user_code
 
 # More sign-ins waiting than this at once is someone hammering the endpoint.
 MAX_PENDING = 50
@@ -46,12 +46,18 @@ def _user_json(user) -> dict:
 @require_POST
 def login_start(request):
     """A device asks to sign in. It shows `user_code` and opens
-    `verification_uri_complete`, then polls `login_poll` with `device_code`."""
+    `verification_uri_complete`, then polls `login_poll` with `device_code`.
+    A browser also says whether to `remember` it (keep it signed in after
+    the tab closes)."""
     data = _json(request)
     name = str(data.get("name") or "").strip()[:80] or "Phone"
     platform = str(data.get("platform") or "")
     if platform not in Platform.values:
         return JsonResponse({"error": "invalid_platform"}, status=400)
+
+    idle_hours = None
+    if platform == Platform.WEB:
+        idle_hours = WEB_FORGET_HOURS if data.get("remember") is False else WEB_IDLE_HOURS
 
     now = timezone.now()
     DeviceLogin.objects.filter(expires_at__lt=now - timedelta(days=1)).delete()
@@ -69,6 +75,7 @@ def login_start(request):
         user_code=user_code,
         name=name,
         platform=platform,
+        idle_hours=idle_hours,
         expires_at=now + timedelta(seconds=ttl),
     )
     link = f"{settings.PUBLIC_URL}/link"
@@ -104,7 +111,11 @@ def login_poll(request):
             return JsonResponse({"status": "pending"})
         token = new_token()
         device = Device.objects.create(
-            user=login.approved_by, name=login.name, platform=login.platform, token_hash=hash_secret(token)
+            user=login.approved_by,
+            name=login.name,
+            platform=login.platform,
+            idle_hours=login.idle_hours,
+            token_hash=hash_secret(token),
         )
         login.device = device
         login.status = DeviceLogin.Status.CONSUMED
@@ -142,7 +153,7 @@ def link(request):
     if code:
         login = DeviceLogin.objects.filter(user_code=code).first()
         if login is None or login.expired or login.status != DeviceLogin.Status.PENDING:
-            login, error = None, "That code didn't work. It may have expired: start again on the phone."
+            login, error = None, "That code didn't work. It may have expired: start again on the device."
     elif request.method == "POST" or request.GET.get("code"):
         error = "Codes look like KXQF-7M2P."
 

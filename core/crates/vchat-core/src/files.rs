@@ -59,7 +59,7 @@ mod imp {
     fn with<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         FILES.with_borrow_mut(|slot| {
             if slot.is_none() {
-                let db = Connection::open(DB)?;
+                let db = crate::web::connect(DB)?;
                 db.execute_batch("CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, data BLOB NOT NULL)")?;
                 *slot = Some(db);
             }

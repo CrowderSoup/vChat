@@ -58,7 +58,10 @@ pub struct Store {
 }
 
 fn open(path: &Path) -> Result<Connection> {
+    #[cfg(not(target_arch = "wasm32"))]
     let db = Connection::open(path)?;
+    #[cfg(target_arch = "wasm32")]
+    let db = crate::web::connect(&path.to_string_lossy())?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     #[cfg(not(target_arch = "wasm32"))] // no shared memory in a browser
     db.pragma_update(None, "journal_mode", "WAL")?;

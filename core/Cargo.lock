@@ -2432,6 +2432,7 @@ dependencies = [
  "cc",
  "js-sys",
  "rsqlite-vfs",
+ "sqlite3mc-src",
  "wasm-bindgen",
 ]
 
@@ -2448,6 +2449,12 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
 ]
+
+[[package]]
+name = "sqlite3mc-src"
+version = "206.1.0+sqlite3mc-2.6.1-sqlite-3.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4b3912efb0d47fcf6e2c71eca58a9b1a4432c424ff9194a87140ec229ac87bf"
 
 [[package]]
 name = "stable_deref_trait"
@@ -2819,6 +2826,7 @@ dependencies = [
 name = "vchat-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "console_error_panic_hook",
  "serde",
  "serde_json",

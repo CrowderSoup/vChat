@@ -221,6 +221,14 @@ def user(request, handle):
         # "not installed": has an account, but no device yet (invite and wait).
         return JsonResponse({"error": "not installed" if found else "not found"}, status=404)
     own = found.pk == request.user.pk
+    if any(d.idle for d in devices):
+        # A browser unused too long: signed out now, though it never asked.
+        for d in devices:
+            if d.idle:
+                d.revoke()
+        devices = [d for d in devices if d.active]
+        if not devices:
+            return JsonResponse({"error": "not installed"}, status=404)
     return JsonResponse(
         {
             "handle": found.handle,
@@ -233,6 +241,7 @@ def user(request, handle):
                         "name": d.name,
                         "platform": d.platform,
                         "created_at": d.created_at.isoformat(),
+                        "last_seen": (d.last_seen_at or d.created_at).isoformat(),
                         "approved": d.approved_at is not None,
                     }
                     if own

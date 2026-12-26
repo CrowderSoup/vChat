@@ -7,19 +7,25 @@
   import Icon from '#lib/Icon.svelte';
   import Logo from '#lib/Logo.svelte';
   import NewChat from '#lib/NewChat.svelte';
+  import OwnDevices from '#lib/OwnDevices.svelte';
+  import QrCode from '#lib/QrCode.svelte';
   import ShareTo from '#lib/ShareTo.svelte';
   import SuggestSwitch from '#lib/SuggestSwitch.svelte';
   import VtodoRow from '#lib/VtodoRow.svelte';
   import { forgetSuggestions } from '#lib/actions.svelte.ts';
   import { TEXT_SIZES, phoneScale, setTextSize, textSize } from '#lib/textSize.ts';
   import {
+    browserName,
     call,
     deviceName,
+    inBrowser,
     onChanged,
+    onTaken,
     onTyping,
     setShowTyping,
     showTyping,
     typingName,
+    useHere,
     type Typing,
     type Chat,
     type Draft,
@@ -49,6 +55,10 @@
   let linkBusy = $state('');
   let wide = $state(false);
   const desktop = $derived(platform !== 'android' && platform !== 'ios');
+  /** What to call the thing this runs on. */
+  const thing = $derived(inBrowser ? 'browser' : desktop ? 'computer' : 'phone');
+  /** Browser app: stay signed in after the tab closes. */
+  let remember = $state(true);
   let messages = $state<Message[]>([]);
   let syncError = $state('');
   let confirmSignOut = $state(false);
@@ -127,7 +137,12 @@
         const fresh = summaries.find((s) => s.chat.id === openChat!.id);
         if (fresh) {
           openChat = fresh.chat;
-          messages = await call('messages', { chat: openChat.id });
+          // Loading them marks them read: not while nobody can see them (a
+          // computer keeps listening when hidden). Showing it again reloads.
+          if (!(desktop && document.hidden)) {
+            messages = await call('messages', { chat: fresh.chat.id });
+            summaries = summaries.map((s) => (s.chat.id === fresh.chat.id ? { ...s, unread: 0 } : s));
+          }
         } else {
           // Left (on another of your devices).
           openChat = null;
@@ -234,6 +249,30 @@
     }
   }
 
+  // Browser app: another tab took over; this one stops.
+  onMount(() => onTaken(() => (status = { state: 'elsewhere' })));
+  let taking = $state(false);
+  async function takeOver() {
+    taking = true;
+    try {
+      await useHere();
+      status = await call('refresh');
+      await reload();
+      await refreshPush();
+      setLive(true);
+    } catch (e) {
+      error = (e as { message?: string })?.message ?? "Couldn't open it here.";
+    } finally {
+      taking = false;
+    }
+  }
+
+  // Browser app: unread messages, in the tab's title.
+  const unread = $derived(status?.state === 'signed_in' ? summaries.reduce((n, s) => n + s.unread, 0) : 0);
+  $effect(() => {
+    if (inBrowser) document.title = unread ? `(${unread}) vChat` : 'vChat';
+  });
+
   onMount(() => {
     const media = window.matchMedia('(min-width: 900px)');
     const onWidth = () => (wide = media.matches);
@@ -287,14 +326,20 @@
     error = '';
     busy = true;
     try {
-      waiting = await call('sign_in_start', { name: deviceName() });
+      waiting = await call('sign_in_start', {
+        name: inBrowser ? browserName() : deviceName(),
+        remember,
+      });
     } catch (e) {
       error = (e as { message?: string })?.message ?? "Couldn't start signing in.";
       busy = false;
       return;
     }
     busy = false;
-    const result = await call('sign_in_wait');
+    const result = await call('sign_in_wait').catch((e: { message?: string }) => {
+      error = e?.message ?? "Couldn't sign in.";
+      return { result: 'cancelled' as const };
+    });
     waiting = null;
     if (result.result === 'signed_in') {
       status = await call('status');
@@ -398,8 +443,8 @@
   {#if link?.awaiting}
     <div class="note teal link">
       <div>
-        <b>Approve this {desktop ? 'computer' : 'phone'} on your other device</b>
-        <p>Open vChat where you're already signed in. It will ask about this {desktop ? 'computer' : 'phone'}: check it shows</p>
+        <b>Approve this {thing} on your other device</b>
+        <p>Open vChat where you're already signed in. It will ask about this {thing}: check it shows</p>
         <p class="code-inline">{link.code}</p>
       </div>
     </div>
@@ -408,7 +453,7 @@
     <div class="note copper link">
       <div>
         <b>New device signed in as you</b>
-        <p>{device.name}{device.platform ? ` (${device.platform})` : ''}. Approve it only if it shows</p>
+        <p>{device.name}{device.platform ? ` (${device.platform === 'web' ? 'browser' : device.platform})` : ''}. Approve it only if it shows</p>
         <p class="code-inline">{device.code}</p>
         <p class="small">It gets your chats from now on, not their history.</p>
         <div class="pair">
@@ -468,7 +513,7 @@
       <div class="body">
         {@render linking()}
         {#if syncError}<p class="note copper" role="status">{syncError}</p>{/if}
-        <ChatList {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+        <ChatList waiting={!!link?.awaiting} {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
       </div>
     </aside>
     <section class="pane">
@@ -479,14 +524,32 @@
       {/if}
     </section>
   </main>
+{:else if status.state === 'elsewhere'}
+  <main class="screen signin">
+    <div class="hero">
+      <div class="logo"><Logo size={68} /></div>
+      <h1>vChat</h1>
+      <p>vChat is open in another tab.</p>
+      <button class="btn narrow" onclick={takeOver} disabled={taking}>{taking ? 'Opening…' : 'Use here'}</button>
+      {#if error}<p class="note error" role="alert">{error}</p>{/if}
+    </div>
+  </main>
 {:else if status.state === 'signed_out'}
   <main class="screen signin">
     <div class="hero">
       <div class="logo"><Logo size={68} /></div>
       <h1>vChat</h1>
       {#if waiting}
-        <p>Approve this phone in the browser. Check it shows this code:</p>
+        {#if inBrowser}
+          <p>Scan this with your phone's camera, and check it shows this code:</p>
+          <QrCode text={waiting.link} label="Sign-in link for your phone" />
+        {:else}
+          <p>Approve this {thing} in the browser. Check it shows this code:</p>
+        {/if}
         <div class="code">{waiting.user_code}</div>
+        {#if inBrowser}
+          <p class="fine">No camera? On your phone, open vchat.crowdersoup.com/link and type the code.</p>
+        {/if}
         <p class="fine">Waiting for approval…</p>
       {:else}
         <p>Family chat that only family can read.</p>
@@ -495,15 +558,30 @@
     <div class="foot">
       {#if error}<p class="note error" role="alert">{error}</p>{/if}
       {#if waiting}
-        <button class="btn" onclick={() => waiting && call('open_link', { url: waiting.link })}>
-          Open the sign-in page again
-        </button>
+        {#if !inBrowser}
+          <button class="btn" onclick={() => waiting && call('open_link', { url: waiting.link })}>
+            Open the sign-in page again
+          </button>
+        {/if}
         <button class="btn ghost" onclick={cancel}>Cancel</button>
       {:else}
+        {#if inBrowser}
+          <label class="remember">
+            <input type="checkbox" class="toggle" bind:checked={remember} />
+            <span>
+              <b>Remember this computer</b>
+              <small>
+                {remember
+                  ? 'Your chats stay here, encrypted, until you sign out or for 14 days unused.'
+                  : 'Nothing is kept: closing the tab signs you out and deletes these chats.'}
+              </small>
+            </span>
+          </label>
+        {/if}
         <button class="btn" onclick={signIn} disabled={busy}>
-          <Icon name="key" size={18} />{busy ? 'Starting…' : 'Sign in with vSuite'}
+          <Icon name="key" size={18} />{busy ? 'Starting…' : inBrowser ? 'Sign in with your phone' : 'Sign in with vSuite'}
         </button>
-        <p class="fine">Uses your vSuite passkey, same as vJournal</p>
+        {#if !inBrowser}<p class="fine">Uses your vSuite passkey, same as vJournal</p>{/if}
       {/if}
     </div>
   </main>
@@ -525,12 +603,12 @@
           <div class="note copper allow">
             <div>
               <b>Allow notifications</b>
-              <p>So you hear about new messages when vChat is closed.</p>
+              <p>So you hear about new messages when vChat {inBrowser ? "isn't in front" : 'is closed'}.</p>
             </div>
             <button class="btn small" onclick={enablePush}>Allow</button>
           </div>
         {/if}
-        <ChatList {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
+        <ChatList waiting={!!link?.awaiting} {summaries} {spaces} {typing} me={status.user.handle} onopen={open} onnew={() => (newChat = true)} />
       {:else}
         <div class="card">
           <div class="row">
@@ -557,7 +635,7 @@
           </div>
           <div class="row">
             <div class="text">
-              <span class="meta wrap">On top of your phone's text size{phoneScale() !== 1 ? ` (${Math.round(phoneScale() * 100)}%)` : ''}.</span>
+              <span class="meta wrap">On top of your {thing}'s text size{phoneScale() !== 1 ? ` (${Math.round(phoneScale() * 100)}%)` : ''}.</span>
             </div>
           </div>
         </div>
@@ -570,22 +648,33 @@
             </span>
             <input type="checkbox" class="toggle" checked={shareTyping} onchange={(e) => pickShareTyping(e.currentTarget.checked)} />
           </label>
-          <SuggestSwitch />
+          {#if !inBrowser}<SuggestSwitch />{/if}
         </div>
-        <div class="section">Connected</div>
-        <div class="card">
-          <VtodoRow />
-        </div>
-        <div class="section">This phone</div>
+        {#if !inBrowser}
+          <div class="section">Connected</div>
+          <div class="card">
+            <VtodoRow />
+          </div>
+        {/if}
+        <div class="section">This {thing}</div>
         <div class="card">
           <div class="row">
             <div class="text">
               <span class="title">{status.device.name}</span>
-              <span class="meta">Its key never leaves this device. Chats live only here: a new device starts empty.</span>
+              <span class="meta wrap">
+                {#if inBrowser}
+                  {status.remembered
+                    ? 'Its chats are kept here, encrypted. Unused for 14 days, it signs itself out.'
+                    : 'Nothing is kept on this computer. Closing the tab signs you out.'}
+                {:else}
+                  Its key never leaves this device. Chats live only here: a new device starts empty.
+                {/if}
+              </span>
               {#if link}<span class="meta">This device's code: <b>{link.code}</b></span>{/if}
             </div>
           </div>
         </div>
+        <OwnDevices />
         <div class="section">Notifications</div>
         <div class="card">
           {#if !push?.supported}
@@ -599,26 +688,28 @@
             <div class="row">
               <div class="text">
                 <span class="title">On</span>
-                <span class="meta">{push.registered ? 'This phone can be woken for new messages' : 'Connecting to vChat…'}</span>
+                <span class="meta wrap">{inBrowser ? 'While vChat is open in a tab. They say who wrote, never what.' : push.registered ? 'This phone can be woken for new messages' : 'Connecting to vChat…'}</span>
               </div>
             </div>
-            <div class="row">
-              <div class="text"><span class="title">Test it</span><span class="meta">A notification in 15 seconds, with vChat closed</span></div>
-              <button class="btn small" onclick={testPush}>Send</button>
-            </div>
+            {#if !inBrowser}
+              <div class="row">
+                <div class="text"><span class="title">Test it</span><span class="meta">A notification in 15 seconds, with vChat closed</span></div>
+                <button class="btn small" onclick={testPush}>Send</button>
+              </div>
+            {/if}
           {/if}
         </div>
         {#if testNote}<p class="note copper" role="status">{testNote}</p>{/if}
         {#if confirmSignOut}
           <p class="note copper">
-            Sign out of this phone? Its chats and key are deleted, and can't be brought back.
+            Sign out of this {thing}? Its chats and key are deleted, and can't be brought back.
           </p>
           <div class="pair">
             <button class="btn ghost" onclick={() => (confirmSignOut = false)}>Keep signed in</button>
             <button class="btn danger" onclick={signOut} disabled={busy}>Sign out</button>
           </div>
         {:else}
-          <button class="btn danger" onclick={() => (confirmSignOut = true)}>Sign out of this phone</button>
+          <button class="btn danger" onclick={() => (confirmSignOut = true)}>Sign out of this {thing}</button>
         {/if}
         <p class="fine">vChat 0.1 · M4 · {status.server.replace('https://', '')}</p>
       {/if}
@@ -781,6 +872,29 @@
     border: 1px solid var(--line);
     color: var(--teal-strong);
   }
+  .narrow {
+    width: auto;
+    padding: 0 28px;
+  }
+  .remember {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: min(100%, 420px);
+    margin: 0 auto 4px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .remember span {
+    display: grid;
+  }
+  .remember small {
+    color: var(--ink-soft);
+  }
+  .foot > :global(.btn) {
+    max-width: 420px;
+    margin: 0 auto;
+  }
   .foot {
     padding: 18px 22px 34px;
     display: grid;
@@ -805,6 +919,7 @@
     padding: 0 16px;
     border-radius: 12px;
     font-size: 0.88rem;
+    color: var(--on-teal);
     flex: none;
   }
   .allow {

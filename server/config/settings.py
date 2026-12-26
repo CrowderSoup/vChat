@@ -65,6 +65,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "config.cors.WebOriginMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -178,6 +179,9 @@ STORAGES = {
 
 # The address the phones are told to open (device sign-in links).
 PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
+# The browser app's origin (web/), the only one whose pages may call /api.
+# Its own host, so whoever controls this server can't change that page's code.
+WEB_ORIGIN = env("WEB_ORIGIN", default="http://localhost:5175" if DEBUG else "").rstrip("/")
 # Device sign-in (apps/devices): how long a code shown on a phone lasts, and
 # how often the phone may ask whether it was approved.
 DEVICE_LOGIN_TTL_SECONDS = env.int("DEVICE_LOGIN_TTL_SECONDS", default=600)
