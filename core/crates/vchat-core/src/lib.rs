@@ -16,6 +16,8 @@ pub mod api;
 pub mod client;
 pub mod envelope;
 pub mod error;
+mod files;
+mod http;
 pub mod link;
 pub mod photo;
 pub mod signer;

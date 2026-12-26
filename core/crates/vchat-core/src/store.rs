@@ -3,6 +3,10 @@
 //! Two connections to the same file: one owned by OpenMLS's storage provider
 //! (its own tables, `openmls_sqlite_storage`), one for vChat's tables. M3
 //! encrypts the file (SQLCipher, key wrapped by Android Keystore).
+//!
+//! In a browser they're two files instead: the OPFS storage takes only one
+//! connection per file. Nothing relied on them sharing one (a transaction
+//! never spans both connections).
 
 use crate::error::{Error, Result};
 use openmls_rust_crypto::RustCrypto;
@@ -56,9 +60,20 @@ pub struct Store {
 fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
+    #[cfg(not(target_arch = "wasm32"))] // no shared memory in a browser
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(db)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mls_path(path: &Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn mls_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("mls.db")
 }
 
 /// Bring the database to `version` with `sql`, unless it's there already:
@@ -76,10 +91,11 @@ fn migrate(db: &mut Connection, version: i64, sql: &str) -> Result<()> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::Storage(e.to_string()))?;
         }
-        let mut storage = SqliteStorageProvider::<JsonCodec, Connection>::new(open(path)?);
+        let mut storage = SqliteStorageProvider::<JsonCodec, Connection>::new(open(&mls_path(path))?);
         storage
             .run_migrations()
             .map_err(|e| Error::Storage(e.to_string()))?;

@@ -12,7 +12,7 @@ and published privately at https://crowdersoup.vpages.site/vchat-first-pass/.
 | Folder | What |
 |---|---|
 | `server/` | Django 6 on uvicorn: device sign-in now; MLS delivery, push and photo blobs next. Deployed with Kamal on every push to main that touches it. |
-| `core/` | The client core in Rust: `vchat-core` (MLS with OpenMLS, P-256; the server API; local SQLite) and `vchat-cli` (a command-line device). The app will use `vchat-core` from M3. |
+| `core/` | The client core in Rust: `vchat-core` (MLS with OpenMLS, P-256; the server API; local SQLite), `vchat-cli` (a command-line device) and `vchat-web` (the same core as WebAssembly, for a browser tab as a device; no page yet). |
 | `app/` | The app: Tauri v2 (`app/src-tauri`, Rust) and Svelte 5 (`app/ui`). Built for Android in CI; also runs on Linux and macOS. |
 | `design/` | The mockups. |
 

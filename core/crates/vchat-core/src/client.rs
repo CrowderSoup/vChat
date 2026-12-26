@@ -15,6 +15,7 @@
 use crate::api::{b64, unb64, Api, CommitRequest, Envelope};
 use crate::envelope::{now_ms, reply_id, AppMessage, ChatInfo, PhotoRef, ReplyPreview, MAX_PHOTOS};
 use crate::error::{mls, Error, Result};
+use crate::files;
 use crate::photo;
 use crate::signer::DeviceSigner;
 use crate::store::Store;
@@ -830,7 +831,7 @@ impl<S: DeviceSigner> Client<S> {
         };
         for id in photos {
             for index in 0..MAX_PHOTOS {
-                let _ = std::fs::remove_file(self.photo_path(&id, index));
+                files::remove(&self.photo_path(&id, index));
             }
         }
         self.store.db.execute(
@@ -1285,8 +1286,8 @@ impl<S: DeviceSigner> Client<S> {
         let queued = self.queue(chat, message)?;
         for (index, photo) in staged.iter().enumerate() {
             // If the move fails, the photo is downloaded like anyone else's.
-            if std::fs::rename(&photo.path, self.photo_path(&queued.id, index)).is_err() {
-                let _ = std::fs::remove_file(&photo.path);
+            if files::rename(&photo.path, &self.photo_path(&queued.id, index)).is_err() {
+                files::remove(&photo.path);
             }
         }
         Ok(queued)
@@ -1301,7 +1302,7 @@ impl<S: DeviceSigner> Client<S> {
     /// downloaded, checked and decrypted, then cached.
     pub fn photo_at(&self, message_id: &str, index: usize) -> Result<Vec<u8>> {
         let path = self.photo_fetch(message_id, index)?.run()?;
-        std::fs::read(path).map_err(|e| Error::Storage(e.to_string()))
+        files::read(&path).map_err(|e| Error::Storage(e.to_string()))
     }
 
     /// Getting one of a message's photos: already on this phone, or a
@@ -1309,7 +1310,7 @@ impl<S: DeviceSigner> Client<S> {
     /// let go of it while the bytes travel.
     pub fn photo_fetch(&self, message_id: &str, index: usize) -> Result<PhotoFetch> {
         let path = self.photo_path(message_id, index);
-        if path.is_file() {
+        if files::exists(&path) {
             return Ok(PhotoFetch { path, download: None });
         }
         let message = self.message(message_id)?.ok_or(Error::NoSuchChat)?;
@@ -1750,7 +1751,7 @@ fn photos_dir(db: &Path) -> PathBuf {
 /// Delete photos uploaded but never sent, from before this run (call it at
 /// startup, before anything stages new ones). `db` as for [`Client::open`].
 pub fn clear_staged_photos(db: &Path) {
-    let _ = std::fs::remove_dir_all(photos_dir(db).join(STAGED));
+    files::remove_dir(&photos_dir(db).join(STAGED));
 }
 
 /// A photo encrypted and uploaded but not yet in a message: its reference
@@ -1767,7 +1768,7 @@ impl StagedPhoto {
     /// Never sent after all: delete its JPEG. (Its ciphertext stays in the
     /// bucket, unreadable without the key that's now gone.)
     pub fn discard(self) {
-        let _ = std::fs::remove_file(self.path);
+        files::remove(&self.path);
     }
 }
 
@@ -1807,10 +1808,9 @@ impl PhotoUploader {
         let mut reference = photo::reference(&sealed, blob, width, height, preview);
         reference.mime = mime;
         self.api.put_bytes(&put_url, sealed.ciphertext)?;
-        std::fs::create_dir_all(&self.staged).map_err(|e| Error::Storage(e.to_string()))?;
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.staged.join(format!("{id}.jpg"));
-        std::fs::write(&path, jpeg).map_err(|e| Error::Storage(e.to_string()))?;
+        files::write(&path, jpeg).map_err(|e| Error::Storage(e.to_string()))?;
         Ok(StagedPhoto { id, reference, path })
     }
 }
@@ -1826,22 +1826,13 @@ impl PhotoFetch {
     /// its hash, decrypted and cached first if need be.
     pub fn run(self) -> Result<PathBuf> {
         let Some((api, reference)) = self.download else { return Ok(self.path) };
-        if self.path.is_file() {
+        if files::exists(&self.path) {
             return Ok(self.path);
         }
         let url = api.blob_url(&reference.blob)?;
         let ciphertext = api.get_bytes(&url, photo::MAX_BYTES)?;
         let jpeg = photo::open(&ciphertext, &reference)?;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| Error::Storage(e.to_string()))?;
-        }
-        // Written aside, then moved: a half-written file is never taken for the photo.
-        let part = self.path.with_extension(format!("part-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&part, jpeg).map_err(|e| Error::Storage(e.to_string()))?;
-        std::fs::rename(&part, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            Error::Storage(e.to_string())
-        })?;
+        files::write(&self.path, &jpeg).map_err(|e| Error::Storage(e.to_string()))?;
         Ok(self.path)
     }
 }
