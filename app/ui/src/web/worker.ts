@@ -39,10 +39,14 @@ channel.onmessage = ({ data }) => {
 
 function acquire(wait: boolean): Promise<boolean> {
   return new Promise((resolve) => {
-    navigator.locks.request(LOCK, wait ? {} : { ifAvailable: true }, (lock) => {
-      resolve(!!lock);
-      if (lock) return new Promise<void>((r) => (release = r));
-    });
+    // Not at once: on a reload, the page before may still be letting go.
+    const signal = wait ? undefined : AbortSignal.timeout(2500);
+    navigator.locks
+      .request(LOCK, { signal }, () => {
+        resolve(true);
+        return new Promise<void>((r) => (release = r));
+      })
+      .catch(() => resolve(false));
   });
 }
 

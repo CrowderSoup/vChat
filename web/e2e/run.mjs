@@ -77,6 +77,7 @@ const until = async (what, check) => {
 const step = (text) => console.log(`ok  ${text}`);
 
 let browser;
+const problemsSoFar = [];
 try {
   await until('the server is up', () => fetch(`${API}/healthz`).then((r) => r.ok).catch(() => false));
   const aaron = phone('aaron');
@@ -89,11 +90,15 @@ try {
 
   browser = await playwright[process.env.E2E_BROWSER || 'chromium'].launch({ executablePath: process.env.CHROME || undefined });
   const context = await browser.newContext({ viewport: { width: 1200, height: 780 } });
-  const problems = [];
+  const problems = problemsSoFar;
   const open = async (ctx = context) => {
     const page = await ctx.newPage();
     page.on('console', (m) => m.type() === 'error' && problems.push(m.text()));
     page.on('pageerror', (e) => problems.push(String(e)));
+    // Ours are plain { message } objects, which 'pageerror' can't describe.
+    await page.addInitScript(() =>
+      addEventListener('unhandledrejection', (e) => console.error('unhandled', JSON.stringify(e.reason), e.reason?.stack ?? '')),
+    );
     await page.goto(WEB);
     return page;
   };
@@ -330,6 +335,7 @@ try {
   step('no console errors');
 } catch (e) {
   console.error(e);
+  console.error('console:', problemsSoFar);
   if (process.env.SHOTS)
     for (const [i, p] of (browser?.contexts() ?? []).flatMap((c) => c.pages()).entries())
       await p.screenshot({ path: join(process.env.SHOTS, `failed-${i}.png`) }).catch(() => {});
