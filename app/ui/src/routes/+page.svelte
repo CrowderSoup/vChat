@@ -138,8 +138,9 @@
         if (fresh) {
           openChat = fresh.chat;
           // Loading them marks them read: not while nobody can see them (a
-          // computer keeps listening when hidden). Showing it again reloads.
-          if (!(desktop && document.hidden)) {
+          // computer keeps listening when hidden, or You covers the chat).
+          // Showing it again reloads.
+          if (!(desktop && document.hidden) && !(wide && tab === 'you')) {
             messages = await call('messages', { chat: fresh.chat.id });
             summaries = summaries.map((s) => (s.chat.id === fresh.chat.id ? { ...s, unread: 0 } : s));
           }
@@ -585,14 +586,14 @@
       {/if}
     </div>
   </main>
-{:else if openChat}
+{:else if openChat && !(wide && tab === 'you')}
   <main class="screen convo-screen">
     {@render conversationPane(openChat)}
   </main>
 {:else}
   <main class="screen app">
     <header class="appbar">
-      {#if wide}<button class="iconbtn" onclick={() => (tab = 'chats')} aria-label="Back to chats"><Icon name="back" /></button>{/if}
+      {#if wide}<button class="iconbtn" onclick={() => ((tab = 'chats'), reload())} aria-label="Back to chats"><Icon name="back" /></button>{/if}
       <h1>{tab === 'chats' ? 'Chats' : 'You'}</h1>
     </header>
     <div class="body">
