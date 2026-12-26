@@ -25,10 +25,11 @@
     MAX_PHOTOS,
     personName,
     photosOf,
+    openPhoto,
     preparePhoto,
+    type NewPhoto,
     quoteOf,
     sharedPhoto,
-    thumbnail,
     showTyping,
     type Chat,
     type Draft,
@@ -81,7 +82,7 @@
   // one tray, kept per chat so they don't follow you elsewhere. They go as
   // one message, the text as their caption. Each is uploaded on its own
   // (Rust keeps it, `staged`), so a failed one is all that's tried again.
-  type TrayItem = SharedImage & { chat: string; staged?: string; failed?: boolean };
+  type TrayItem = SharedImage & { chat: string; failed?: boolean };
   let tray = $state<TrayItem[]>([]);
   let loadingTray = $state(0);
   let trayNote = $state('');
@@ -119,8 +120,12 @@
     loadingTray += kept.length;
     for (const file of kept) {
       try {
-        const item = { ...(await thumbnail(file)), chat: chatId };
-        if (alive) tray = [...tray, item];
+        const { image, photo } = await openPhoto(file);
+        const item = { ...image, chat: chatId };
+        if (alive) {
+          tray = [...tray, item];
+          early(item, photo);
+        }
         if (alive && item.big) trayNote = bigGifNote;
       } catch (e) {
         if (alive) error = (e as { message?: string })?.message ?? "Couldn't open that photo.";
@@ -130,25 +135,64 @@
     }
   }
   const bigGifNote = "That GIF is over 8 MB, so it'll go as a still photo. Remove it to not send it.";
-  /** Uploaded but not going to be sent: Rust drops them. */
+  // Photos are encrypted and uploaded as soon as they're in the tray, two at
+  // a time, so Send mostly has nothing left to wait for. By tray item id;
+  // each gives the staged id. One that fails is forgotten, so asking again
+  // tries again. (Removed again, the ciphertext is left in the bucket, with
+  // its key gone, until the bucket deletes it.)
+  const uploads = new Map<number, Promise<string>>();
+  let uploading = 0;
+  const queued: (() => void)[] = [];
+  function upload(item: TrayItem, photo?: NewPhoto): Promise<string> {
+    const { id, file, gif, chat: chatId } = item;
+    const under = uploads.get(id);
+    if (under) return under;
+    const mine = (async () => {
+      let removed = false;
+      if (uploading >= 2) {
+        await new Promise<void>((go) => queued.push(go));
+        removed = !uploads.has(id);
+      } else uploading += 1;
+      try {
+        if (removed) throw new Error('Removed');
+        const ready = photo ?? (await preparePhoto(file, gif));
+        photo = undefined;
+        return await call('upload_photo', { chat: chatId, ...ready });
+      } finally {
+        const next = queued.shift();
+        if (next) next();
+        else uploading -= 1;
+      }
+    })();
+    uploads.set(id, mine);
+    mine.catch(() => {
+      if (uploads.get(id) === mine) uploads.delete(id);
+    });
+    return mine;
+  }
+  /** Before Send: if it fails, Send tries again and says so. */
+  function early(item: TrayItem, photo?: NewPhoto) {
+    upload(item, photo).catch(() => {});
+  }
+  /** Uploaded, or being uploaded, but not going to be sent: Rust drops them. */
   function discard(items: TrayItem[]) {
-    const staged = items.flatMap((t) => (t.staged ? [t.staged] : []));
-    for (const t of items) t.staged = undefined;
-    if (staged.length) call('discard_photos', { staged }).catch(() => {});
+    for (const { id } of items) {
+      const staged = uploads.get(id);
+      uploads.delete(id);
+      staged?.then((s) => call('discard_photos', { staged: [s] })).catch(() => {});
+    }
   }
   function unpick(item: TrayItem) {
     discard([item]);
     tray = tray.filter((t) => t !== item);
     trayNote = '';
   }
-  // Another chat: the reply doesn't come along, and uploads for the other
-  // chats' trays are dropped (their photos are uploaded again when sent).
+  // Another chat: the reply doesn't come along.
   $effect(() => {
-    const id = chat.id;
+    void chat.id;
     untrack(() => {
       replying = null;
       trayNote = '';
-      discard(tray.filter((t) => t.chat !== id && !progress[t.chat]));
     });
   });
 
@@ -412,9 +456,9 @@
     }
   }
 
-  // The tray's photos as one message, the text as their caption. Each is
-  // prepared and uploaded in turn (only one photo's bytes in hand at a
-  // time); one that fails is marked, the rest stay uploaded, and sending
+  // The tray's photos as one message, the text as their caption. They've
+  // been uploading since they were picked (`upload`); this waits for the
+  // rest. One that fails is marked, the others stay uploaded, and sending
   // again tries only what's left. The chat and quote are fixed here: if
   // you go to another chat meanwhile, this still goes to this one, and
   // leaves the other's composer alone.
@@ -426,19 +470,27 @@
     const items = tray.filter((t) => t.chat === chatId);
     const here = () => alive && chat.id === chatId;
     error = '';
-    let done = items.filter((t) => t.staged).length;
-    progress[chatId] = { done, total: items.length };
-    let failed = 0;
-    for (const item of items.filter((t) => !t.staged)) {
-      item.failed = false;
-      try {
-        item.staged = await call('upload_photo', { chat: chatId, ...(await preparePhoto(item.file, item.gif)) });
-        progress[chatId] = { done: ++done, total: items.length };
-      } catch {
-        item.failed = true;
-        failed += 1;
-      }
-    }
+    progress[chatId] = { done: 0, total: items.length };
+    const uploadAll = async () => {
+      progress[chatId] = { done: 0, total: items.length };
+      let done = 0;
+      return Promise.all(
+        items.map(async (item) => {
+          item.failed = false;
+          try {
+            // One already under way may have been started with no signal.
+            const id = await (uploads.has(item.id) ? upload(item).catch(() => upload(item)) : upload(item));
+            progress[chatId] = { done: ++done, total: items.length };
+            return id;
+          } catch {
+            item.failed = true;
+            return null;
+          }
+        }),
+      );
+    };
+    let staged = await uploadAll();
+    const failed = staged.filter((id) => id === null).length;
     try {
       if (failed) {
         if (here()) {
@@ -451,12 +503,17 @@
         }
         return;
       }
-      const sent = await call('send_photos', {
-        chat: chatId,
-        staged: items.map((t) => t.staged!),
-        caption,
-        reply_to: replyId,
+      const post = () =>
+        call('send_photos', { chat: chatId, staged: staged as string[], caption, reply_to: replyId });
+      const sent = await post().catch(async (e) => {
+        // The browser app restarted since: it has let go of them.
+        if (!/need uploading again/.test((e as { message?: string })?.message ?? '')) throw e;
+        for (const { id } of items) uploads.delete(id);
+        staged = await uploadAll();
+        if (staged.includes(null)) throw e;
+        return post();
       });
+      for (const { id } of items) uploads.delete(id); // the message's now
       tray = tray.filter((t) => !items.includes(t));
       if (!here()) return;
       onsent(sent);
@@ -491,7 +548,10 @@
     for (const path of kept) {
       try {
         const item = { ...(await sharedPhoto(path)), chat: chatId };
-        if (alive) tray = [...tray, item];
+        if (alive) {
+          tray = [...tray, item];
+          early(item);
+        }
         if (alive && item.big) trayNote = bigGifNote;
       } catch (e) {
         if (alive) error = (e as { message?: string })?.message ?? "Couldn't open a shared photo.";
@@ -689,7 +749,7 @@
     {@const p = progress[chat.id]}
     <p class="fine" role="status">
       {#if p.done < p.total}
-        Encrypting and uploading {p.total === 1 ? 'the photo' : `${p.done + 1} of ${p.total}`}…
+        Uploading {p.total === 1 ? 'the photo' : `${p.done + 1} of ${p.total}`}…
       {:else}
         Sending…
       {/if}

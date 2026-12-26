@@ -24,7 +24,7 @@ use serde::Serialize;
 use session::{Session, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use vchat_core::{Chat, ChatSummary, Event, Message};
 use tauri_plugin_vchat_push::PushExt;
@@ -667,18 +667,12 @@ async fn upload_photo(
     if mime.as_deref().is_some_and(|m| m != "image/jpeg") && jpeg.len() > GIF_MAX {
         return Err(failure("That GIF is too big to send as a GIF (8 MB at most)."));
     }
-    // A chat we're in, before anything is encrypted or uploaded.
-    let uploader = blocking(state.data_dir.clone(), {
-        let chat = chat.clone();
-        move |client| {
-            client.chat_info(&chat)?;
-            Ok(client.photo_uploader())
-        }
-    })
-    .await?;
-    // The upload needs no lock on the core.
+    // Never waits for the core: a sync (there's one each time you come back
+    // from the camera) can hold it for seconds. send_photos checks the chat.
+    let session = state.store.load().ok_or_else(|| failure("not signed in"))?;
+    let db = state.data_dir.join(core::DB_FILE);
     let staged = tauri::async_runtime::spawn_blocking(move || {
-        uploader.upload_as(&jpeg, mime.as_deref(), width, height, &preview)
+        photo_uploader(&db, &session)?.upload_as(&jpeg, mime.as_deref(), width, height, &preview)
     })
         .await
         .map_err(|_| failure("Something went wrong"))?
@@ -686,6 +680,20 @@ async fn upload_photo(
     let id = staged.id.clone();
     lock(&state.staged).insert(id.clone(), (chat, staged));
     Ok(id)
+}
+
+/// This sign-in's uploader, kept so photos share its connections.
+fn photo_uploader(db: &Path, session: &Session) -> Result<vchat_core::PhotoUploader, vchat_core::Error> {
+    static KEPT: std::sync::Mutex<Option<(String, vchat_core::PhotoUploader)>> = std::sync::Mutex::new(None);
+    let mut kept = lock(&KEPT);
+    if let Some((token, uploader)) = kept.as_ref() {
+        if *token == session.token {
+            return Ok(uploader.clone());
+        }
+    }
+    let uploader = vchat_core::PhotoUploader::new(db, &session.server, &session.token)?;
+    *kept = Some((session.token.clone(), uploader.clone()));
+    Ok(uploader)
 }
 
 /// The biggest GIF sent as itself (bigger ones go as a still photo).

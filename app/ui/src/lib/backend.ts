@@ -525,7 +525,7 @@ type Drawable = {
   close?: () => void;
 };
 
-async function encode(image: Drawable, maxEdge: number, quality: number) {
+function draw(image: Drawable, maxEdge: number): HTMLCanvasElement {
   const scale = Math.min(1, maxEdge / Math.max(image.width, image.height));
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(image.width * scale));
@@ -533,12 +533,23 @@ async function encode(image: Drawable, maxEdge: number, quality: number) {
   canvas
     .getContext("2d")!
     .drawImage(image.source, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise<Blob | null>((r) =>
-    canvas.toBlob(r, "image/jpeg", quality),
-  );
-  if (!blob) throw new Error("Couldn't re-encode the photo");
+  return canvas;
+}
+
+/** A canvas as a base64 JPEG. Not toBlob: Chrome does that work only when
+ * the page is idle, so on a busy page each one can wait a second or more.
+ * This takes about a tenth of one, at once. */
+function jpegOf(canvas: HTMLCanvasElement, quality: number): string {
+  const [head, data] = canvas.toDataURL("image/jpeg", quality).split(",");
+  if (head !== "data:image/jpeg;base64" || !data)
+    throw new Error("Couldn't re-encode the photo");
+  return data;
+}
+
+async function encode(image: Drawable, maxEdge: number, quality: number) {
+  const canvas = draw(image, maxEdge);
   return {
-    data: toBase64(await blob.arrayBuffer()),
+    data: jpegOf(canvas, quality),
     width: canvas.width,
     height: canvas.height,
   };
@@ -590,28 +601,41 @@ async function decode(file: File): Promise<Drawable> {
  * as it is, so it still plays (GIFs carry no EXIF); its preview is its
  * first frame. */
 export async function preparePhoto(file: File, gif = false): Promise<NewPhoto> {
+  return (await prepare(file, gif)).photo;
+}
+
+/** The photo, and a small JPEG of it to show. The camera's full picture is
+ * decoded and scaled once (the slow part); the small ones come from that. */
+async function prepare(file: File, gif: boolean) {
   if (!file.size)
     throw new Error("That photo came through empty. Try picking it again.");
   const image = await decode(file);
   try {
-    if (gif && file.size <= MAX_GIF_BYTES) {
-      const preview = await encode(image, 24, 0.5);
-      return {
-        jpeg: toBase64(await file.arrayBuffer()),
-        width: image.width,
-        height: image.height,
-        preview: preview.data,
-        mime: "image/gif",
-      };
-    }
-    const full = await encode(image, 2048, 0.85);
-    const preview = await encode(image, 24, 0.5);
-    return {
-      jpeg: full.data,
-      width: full.width,
-      height: full.height,
-      preview: preview.data,
+    const { width, height } = image;
+    const canvas = draw(image, 2048);
+    const scaled = {
+      source: canvas,
+      width: canvas.width,
+      height: canvas.height,
     };
+    const preview = jpegOf(draw(scaled, 24), 0.5);
+    const small = jpegOf(draw(scaled, 240), 0.7);
+    const photo: NewPhoto =
+      gif && file.size <= MAX_GIF_BYTES
+        ? {
+            jpeg: toBase64(await file.arrayBuffer()),
+            width,
+            height,
+            preview,
+            mime: "image/gif",
+          }
+        : {
+            jpeg: jpegOf(canvas, 0.85),
+            width: canvas.width,
+            height: canvas.height,
+            preview,
+          };
+    return { photo, small };
   } finally {
     image.close?.();
   }
@@ -661,22 +685,19 @@ export async function sharedPhoto(path: string): Promise<SharedImage> {
   };
 }
 
-/** A picked photo for the composer's tray: the File for preparePhoto, and
- * a small JPEG to show (a data: URL: the CSP allows no blob: URLs). */
-export async function thumbnail(file: File): Promise<SharedImage> {
-  const image = await decode(file);
-  try {
-    const small = await encode(image, 240, 0.7);
-    const kind = await gifness(file);
-    // A GIF plays in the tray too (as itself, if it's not huge).
-    const url =
-      kind.gif && file.size <= 2 * 1024 * 1024
-        ? `data:image/gif;base64,${toBase64(await file.arrayBuffer())}`
-        : `data:image/jpeg;base64,${small.data}`;
-    return { id: ++sharedIds, file, url, ...kind };
-  } finally {
-    image.close?.();
-  }
+/** A picked photo for the composer's tray, with a small JPEG to show (a
+ * data: URL: the CSP allows no blob: URLs), and ready to upload. */
+export async function openPhoto(
+  file: File,
+): Promise<{ image: SharedImage; photo: NewPhoto }> {
+  const kind = await gifness(file);
+  const { photo, small } = await prepare(file, "gif" in kind);
+  // A GIF plays in the tray too (as itself, if it's not huge).
+  const url =
+    photo.mime === "image/gif" && file.size <= 2 * 1024 * 1024
+      ? `data:image/gif;base64,${photo.jpeg}`
+      : `data:image/jpeg;base64,${small}`;
+  return { image: { id: ++sharedIds, file, url, ...kind }, photo };
 }
 
 /** "4:52 PM" today, "Mon" this week, "Nov 30" before that. */
