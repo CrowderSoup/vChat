@@ -302,6 +302,21 @@ export function onTaken(callback: () => void): () => void {
   return web?.onTaken(callback) ?? (() => {});
 }
 
+/** Browser app: called with whether the browser offers to install it. */
+export function onInstallable(callback: (can: boolean) => void): () => void {
+  return web?.onInstallable(callback) ?? (() => {});
+}
+
+/** Browser app: install it, with its own window and icon. */
+export async function install(): Promise<void> {
+  await web?.install();
+}
+
+/** Browser app: the unread count on the installed app's icon. */
+export function badge(count: number): void {
+  web?.badge(count);
+}
+
 /** Browser app: take vChat over from the other tab. */
 export async function useHere(): Promise<void> {
   await web?.useHere();

@@ -15,11 +15,14 @@
   import { forgetSuggestions } from '#lib/actions.svelte.ts';
   import { TEXT_SIZES, phoneScale, setTextSize, textSize } from '#lib/textSize.ts';
   import {
+    badge,
     browserName,
     call,
     deviceName,
     inBrowser,
+    install,
     onChanged,
+    onInstallable,
     onTaken,
     onTyping,
     setShowTyping,
@@ -268,10 +271,16 @@
     }
   }
 
-  // Browser app: unread messages, in the tab's title.
+  // Browser app: the browser offers to install it as an app.
+  let canInstall = $state(false);
+  onMount(() => onInstallable((can) => (canInstall = can)));
+
+  // Browser app: unread messages, in the tab's title and on the installed
+  // app's icon.
   const unread = $derived(status?.state === 'signed_in' ? summaries.reduce((n, s) => n + s.unread, 0) : 0);
   $effect(() => {
     if (inBrowser) document.title = unread ? `(${unread}) vChat` : 'vChat';
+    badge(unread);
   });
 
   onMount(() => {
@@ -501,6 +510,13 @@
   {/if}
 {/snippet}
 
+<svelte:head>
+  {#if inBrowser}
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  {/if}
+</svelte:head>
+
 {#if status === null}
   <div class="screen"></div>
 {:else if status.state === 'signed_in' && wide && tab === 'chats'}
@@ -674,6 +690,15 @@
               {#if link}<span class="meta">This device's code: <b>{link.code}</b></span>{/if}
             </div>
           </div>
+          {#if canInstall}
+            <div class="row">
+              <div class="text">
+                <span class="title">Install vChat</span>
+                <span class="meta wrap">Its own window and icon, like any other app. Same chats, still signed in.</span>
+              </div>
+              <button class="btn small" onclick={() => install().catch(() => {})}>Install</button>
+            </div>
+          {/if}
         </div>
         <OwnDevices />
         <div class="section">Notifications</div>

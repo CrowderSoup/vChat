@@ -16,6 +16,13 @@ export type WebBackend = {
   onTyping(callback: (typing: Typing) => void): () => void;
   /** Another tab took over, or this one took it back. */
   onTaken(callback: () => void): () => void;
+  /** Called with whether the browser offers to install vChat as an app
+   * (Chrome and Edge do; Safari and Firefox have it in their own menus). */
+  onInstallable(callback: (can: boolean) => void): () => void;
+  /** Ask to install it. */
+  install(): Promise<void>;
+  /** The unread count on the installed app's icon. */
+  badge(count: number): void;
   /** Take vChat over from the other tab. */
   useHere(): Promise<void>;
 };
@@ -26,6 +33,22 @@ const takenAway = new Set<() => void>();
 function subscribe<T>(set: Set<T>, callback: T) {
   set.add(callback);
   return () => void set.delete(callback);
+}
+
+// Chrome's install offer, kept until the button in You is pressed.
+type InstallOffer = Event & { prompt(): Promise<unknown> };
+let offer: InstallOffer | null = null;
+const installable = new Set<(can: boolean) => void>();
+function offered(event: InstallOffer | null) {
+  offer = event;
+  installable.forEach((f) => f(!!offer));
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    offered(e as InstallOffer);
+  });
+  window.addEventListener('appinstalled', () => offered(null));
 }
 
 let worker: Worker;
@@ -178,6 +201,19 @@ export const web: WebBackend = {
   onChanged: (callback) => subscribe(changed, callback),
   onTyping: (callback) => subscribe(typing, callback),
   onTaken: (callback) => subscribe(takenAway, callback),
+  onInstallable(callback) {
+    callback(!!offer);
+    return subscribe(installable, callback);
+  },
+  async install() {
+    const mine = offer;
+    offered(null); // it can only be asked once; Chrome offers again later
+    await mine?.prompt();
+  },
+  badge(count) {
+    // Only an installed app has an icon to put it on.
+    (count ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.())?.catch(() => {});
+  },
   async useHere() {
     start('take');
     await ready;

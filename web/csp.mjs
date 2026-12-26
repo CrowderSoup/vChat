@@ -18,6 +18,7 @@ export function csp(site, connect = process.env.CSP_CONNECT) {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
+    "manifest-src 'self'",
     `connect-src 'self' ${connect || 'https://vchat.crowdersoup.com https://sfo3.digitaloceanspaces.com/crowdersoup-vchat/'}`,
     "base-uri 'none'",
     "form-action 'none'",
