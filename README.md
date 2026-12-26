@@ -117,6 +117,10 @@ the phone and let it in. It starts with no history.
   be exported. Unused for 14 days, it signs itself out. Off: everything is in
   memory and goes with the tab.
 - Remove a browser from any other device: You → Your other devices.
+- **Installs as an app** (`app/ui/static/manifest.json`): Chrome and Edge from
+  You → Install vChat or the address bar; Safari on a Mac with File → Add to
+  Dock. No service worker: it needs the network to open. In Chrome and Edge it
+  shares the tab's sign-in; Safari's Dock app signs in as a new device.
 - One tab at a time; another offers "Use here".
 - **The tradeoff**: a page's code comes from its server on every visit, so
   whoever controls chat.crowdersoup.com could serve code that reads that

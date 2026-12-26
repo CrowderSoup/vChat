@@ -46,7 +46,7 @@ const server = spawn('uv', ['run', 'uvicorn', 'config.asgi:application', '--port
 });
 // Static files with the policy they're served with (nginx.conf).
 const policy = csp(site, API);
-const types = { '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.wasm': 'application/wasm', '.png': 'image/png' };
+const types = { '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.wasm': 'application/wasm', '.png': 'image/png', '.json': 'application/json' };
 const pages = http
   .createServer((request, response) => {
     const path = join(site, request.url === '/' ? 'index.html' : new URL(request.url, WEB).pathname);
@@ -112,6 +112,25 @@ try {
   await page.getByText('Remember this computer').waitFor();
   assert(await page.getByRole('checkbox').isChecked(), 'remember is on by default');
   await shot(page, 'start');
+  if (!process.env.E2E_BROWSER) {
+    const cdp = await context.newCDPSession(page);
+    const manifest = await until('the manifest', async () => {
+      const found = await cdp.send('Page.getAppManifest');
+      return found.data && found;
+    });
+    assert.deepEqual(manifest.errors, []);
+    for (const icon of JSON.parse(manifest.data).icons) assert(existsSync(join(site, icon.src)), icon.src);
+    const { installabilityErrors } = await cdp.send('Page.getInstallabilityErrors');
+    // The test's own window is a private one.
+    assert.deepEqual(installabilityErrors.map((e) => e.errorId).filter((id) => id !== 'in-incognito'), []);
+    // Chrome's offer (not made in a private window), as the page hears it.
+    await page.evaluate(() => {
+      const offer = new Event('beforeinstallprompt', { cancelable: true });
+      offer.prompt = async () => (window.prompted = true);
+      window.dispatchEvent(offer);
+    });
+    step('can be installed as an app');
+  }
   const shown = await signIn(page);
   await shot(page, 'approve');
   step('signs in by code');
@@ -182,6 +201,12 @@ try {
   // You, with a chat open beside the list; and back to it.
   await page.getByRole('button', { name: 'You', exact: true }).click();
   await page.getByRole('button', { name: 'Sign out of this browser' }).waitFor();
+  if (!process.env.E2E_BROWSER) {
+    await shot(page, 'install');
+    await page.getByRole('button', { name: 'Install', exact: true }).click();
+    assert(await page.evaluate(() => window.prompted));
+    await page.getByRole('button', { name: 'Install', exact: true }).waitFor({ state: 'detached' });
+  }
   aaron('send', chat.id, 'while in You');
   await until('it stays unread', async () => (await page.title()) === '(1) vChat');
   await page.getByRole('button', { name: 'Back to chats' }).click();
