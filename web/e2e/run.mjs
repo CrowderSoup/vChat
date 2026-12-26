@@ -179,6 +179,16 @@ try {
   await until('it was read', async () => (await page.title()) === 'vChat');
   step('notifies without the words, and counts unread in the title');
 
+  // You, with a chat open beside the list; and back to it.
+  await page.getByRole('button', { name: 'You', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out of this browser' }).waitFor();
+  aaron('send', chat.id, 'while in You');
+  await until('it stays unread', async () => (await page.title()) === '(1) vChat');
+  await page.getByRole('button', { name: 'Back to chats' }).click();
+  await page.locator('.pane').getByText('while in You').waitFor();
+  await until('it was read', async () => (await page.title()) === 'vChat');
+  step('You opens with a chat open');
+
   const other = await open();
   await other.getByText('vChat is open in another tab.').waitFor();
   await other.getByRole('button', { name: 'Use here' }).click();
