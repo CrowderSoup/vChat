@@ -8,7 +8,7 @@
 // CHROME=/path uses an installed browser; E2E_BROWSER=firefox another kind. SHOTS=dir saves screenshots.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createReadStream, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
@@ -160,9 +160,17 @@ try {
 
   const png = readFileSync(join(root, 'app/ui/static/icon.png'));
   await page.locator('.pane input[type=file]').first().setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: png });
+  // Uploaded while you write the caption. A removed one goes no further.
+  const blobs = () => (existsSync(`${dir}/blobs/blobs`) ? readdirSync(`${dir}/blobs/blobs`).length : 0);
+  await until('it uploads before Send', () => blobs() === 1);
+  const many = ['b', 'c', 'd', 'e'].map((n) => ({ name: `${n}.png`, mimeType: 'image/png', buffer: png }));
+  await page.locator('.pane input[type=file]').first().setInputFiles(many);
+  await page.getByRole('button', { name: 'Remove photo 5' }).click();
+  await page.getByRole('button', { name: 'Remove photo 4' }).click();
   await box.fill('a picture');
   await page.getByRole('button', { name: 'Send' }).click(); // waits for the picture to be ready
   const photo = await until('the photo arrives', () => aaron('sync').find((e) => e.message?.kind === 'photo'));
+  assert.equal(photo.message.photos.length, 3);
   aaron('getphoto', photo.message.id, join(dir, 'got.jpg'));
   assert.deepEqual([...readFileSync(join(dir, 'got.jpg')).subarray(0, 3)], [0xff, 0xd8, 0xff]);
   writeFileSync(join(dir, 'send.png'), png);

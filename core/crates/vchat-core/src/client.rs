@@ -1841,6 +1841,15 @@ pub struct PhotoUploader {
 }
 
 impl PhotoUploader {
+    /// For the device with this database and token, without its client (a
+    /// sync may be holding that). Keep it: its connections are reused.
+    pub fn new(db: &Path, server: &str, token: &str) -> Result<Self> {
+        Ok(Self {
+            api: Api::new(server, token)?,
+            staged: photos_dir(db).join(STAGED),
+        })
+    }
+
     /// Encrypt a photo (JPEG, already resized and without metadata), upload
     /// the ciphertext, and keep the JPEG until it's sent or discarded.
     pub fn upload(&self, jpeg: &[u8], width: u32, height: u32, preview: &[u8]) -> Result<StagedPhoto> {
