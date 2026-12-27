@@ -2282,7 +2282,7 @@ section("D1 repeatable load steps, lost answers, conflicts and rollback", async 
 		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: Array.from({ length: 201 }, (_, i) => acct(100 + i, `u${i}`)) });
 		assert.equal(r.status, 400);
 		// lock/auth and disabled route when finalized
-		assert.equal((await call("POST", "/api/_load/step", { table: "accounts", after: "", rows: [] })).status, 401);
+		assert.equal((await call("POST", "/api/_load/step", { table: "accounts", after: "", rows: [] })).status, 404);
 		// import_state sequence checkpoint done
 		assert.equal((await query(call, "SELECT done, last_key FROM import_state WHERE table_name='accounts'"))[0].last_key, "3");
 	} finally { await mf.dispose(); }
@@ -2898,8 +2898,16 @@ section("FIX8 scheduled trigger exists for pruning and cleanup", async () => {
 section("FIX7 wake retry stops at 600s, succeeded devices not resent, finished rows/timers and expired sessions removed", async () => {
 	let failToken = "tok-fail";
 	const calls = [];
+	const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const serviceAccount = {
+		project_id: "vchat-test", client_email: "firebase@vchat-test.iam.gserviceaccount.com",
+		private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+		token_uri: "https://oauth2.googleapis.com/token",
+	};
 	const outbound = async (request) => {
 		const body = await request.text();
+		const u = new URL(request.url);
+		if (u.hostname === "oauth2.googleapis.com") return Response.json({ access_token: "access-1", token_type: "Bearer", expires_in: 3600 });
 		let token = "";
 		try { token = JSON.parse(body).message.token; } catch {}
 		calls.push(token);
@@ -2907,7 +2915,7 @@ section("FIX7 wake retry stops at 600s, succeeded devices not resent, finished r
 	};
 	const { mf, call } = await start({
 		outbound,
-		envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify({ project_id: "vchat-test", access_token: "access-1" }) },
+		envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify(serviceAccount) },
 	});
 	try {
 		const user = await seedUser(call, "pushuser");
