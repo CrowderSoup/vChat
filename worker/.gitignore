@@ -4,3 +4,4 @@ build/
 .blood/
 .wrangler/
 .cloudflare/
+__pycache__/

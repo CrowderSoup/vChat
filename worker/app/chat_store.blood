@@ -1,6 +1,35 @@
 /// The one SQLite-backed Store object.
 namespace vchat
 
+/// Numbered schema migrations run inside the object; a failure stops init loudly.
+pub fn Core_apply_schema_migrations(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT v FROM meta WHERE k = 'schema' LIMIT 1", [])?
+    let ver: i64 = 1
+    if rows.len() > 0 {
+        let parsed = (try std.num.parse_i64(rows[0].text("v"))).ok()
+        if parsed is .Some(n) { ver = n }
+    }
+    if ver > 4 {
+        fail artery.BindingError { binding: "schema", reason: "database schema ${ver} is newer than this app (4)" }
+    }
+    if ver < 2 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS export_snapshots (run TEXT NOT NULL, table_name TEXT NOT NULL, PRIMARY KEY (run, table_name))", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '2') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 2
+    }
+    if ver < 3 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS job_state (job TEXT PRIMARY KEY, last_attempt_at TEXT NOT NULL, last_success_at TEXT, last_failure_at TEXT, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', consecutive_failures INTEGER NOT NULL DEFAULT 0)", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '3') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 3
+    }
+    if ver < 4 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS release_uploads (upload_id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, version TEXT NOT NULL, version_code INTEGER NOT NULL, size INTEGER NOT NULL, filename TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','failed','aborted')), response TEXT NOT NULL DEFAULT '', completed_at TEXT, error TEXT NOT NULL DEFAULT '')", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '4') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 4
+    }
+    ver
+}
+
 @derive(artery.DurableObject) @artery.binding("STORE")
 pub service Store {
     fn init(o: artery.Durable) fails { artery.BindingError };
@@ -60,10 +89,8 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
         let _ = o.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS import_state (table_name TEXT PRIMARY KEY, last_key TEXT NOT NULL DEFAULT '', rows_loaded INTEGER NOT NULL DEFAULT 0, source_rows INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS source_sequences (name TEXT PRIMARY KEY, last_value INTEGER NOT NULL, is_called INTEGER NOT NULL DEFAULT 1)", [])?
-        let _ = o.exec("CREATE TABLE IF NOT EXISTS export_snapshots (run TEXT NOT NULL, table_name TEXT NOT NULL, PRIMARY KEY (run, table_name))", [])?
-        let _ = o.exec("CREATE TABLE IF NOT EXISTS job_state (job TEXT PRIMARY KEY, last_attempt_at TEXT NOT NULL, last_success_at TEXT, last_failure_at TEXT, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', consecutive_failures INTEGER NOT NULL DEFAULT 0)", [])?
-        let _ = o.exec("CREATE TABLE IF NOT EXISTS release_uploads (upload_id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, version TEXT NOT NULL, version_code INTEGER NOT NULL, size INTEGER NOT NULL, filename TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','failed','aborted')), response TEXT NOT NULL DEFAULT '', completed_at TEXT, error TEXT NOT NULL DEFAULT '')", [])?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', '1')", [])?
+        let _ = Core_apply_schema_migrations(o)?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('boot', '0')", [])?
         let _ = o.exec("UPDATE meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'boot'", [])?
         vsuite.live_init(o)?

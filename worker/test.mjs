@@ -3901,6 +3901,29 @@ section("FINAL-1 closed 503 with Retry-After until finalized, health/load still 
 });
 
 // ---------------------------------------------------------------------------
+section("SCHEMA-1 numbered schema migrations run once and restore v1 objects on restart", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vchat-schema-"));
+	try {
+		let s = await start({ persist: dir });
+		let q = await query(s.call, "SELECT v FROM meta WHERE k='schema'");
+		assert.equal(q[0].v, "4");
+		for (const t of ["job_state", "release_uploads", "export_snapshots"]) {
+			assert.equal((await s.call("POST", "/api/_test/direct", { sql: `DROP TABLE ${t}` })).status, 200);
+		}
+		await s.call("POST", "/api/_test/exec", { sql: "UPDATE meta SET v='1' WHERE k='schema'" });
+		await s.mf.dispose();
+		s = await start({ persist: dir });
+		q = await query(s.call, "SELECT v FROM meta WHERE k='schema'");
+		assert.equal(q[0].v, "4");
+		const names = await query(s.call, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('export_snapshots','job_state','release_uploads') ORDER BY name");
+		assert.deepEqual(names.map((x) => x.name), ["export_snapshots", "job_state", "release_uploads"]);
+		await s.mf.dispose();
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------------------
 build();
 let failed = 0;
 for (const [name, fn] of sections) {
