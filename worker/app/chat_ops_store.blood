@@ -864,7 +864,7 @@ pub fn Load_link_email(o: artery.Durable, args: Core_Args) -> str needs { artery
     Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(mut_names[0].clone())}}")
 }
 
-pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
+pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
     let failures: Vec<str> = []
     let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
     let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
@@ -929,16 +929,21 @@ pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<s
     for r in rels {
         rel_json.push("{\"blob_key\":${Core_quote(r.text("blob_key"))},\"size\":${r.int("size")},\"sha256\":${Core_quote(r.text("sha256"))}}")
     }
-    (failures, rel_json)
+    let blobs = o.sql("SELECT id, size FROM blobs_blob ORDER BY id", [])?
+    let blob_json: Vec<str> = []
+    for b in blobs {
+        blob_json.push("{\"id\":${Core_quote(b.text("id"))},\"size\":${b.int("size")}}")
+    }
+    (failures, rel_json, blob_json)
 }
 
 pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let (failures, rel_json) = Load_verify_parts(o, args)?
-    Core_ok("{\"failures\":${Core_json_str_list(failures)},\"releases\":[${std.text.join(rel_json, ",")}]}")
+    let (failures, rel_json, blob_json) = Load_verify_parts(o, args)?
+    Core_ok("{\"failures\":${Core_json_str_list(failures)},\"releases\":[${std.text.join(rel_json, ",")}],\"blobs\":[${std.text.join(blob_json, ",")}]}")
 }
 
 pub fn Load_finalize(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let (failures, _) = Load_verify_parts(o, args)?
+    let (failures, _, _) = Load_verify_parts(o, args)?
     if failures.len() > 0 {
         return Core_env(409, "{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}")
     }

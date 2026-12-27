@@ -7,13 +7,6 @@ pub fn Core_count_lines(s: str) -> i64 {
     n
 }
 
-pub fn Core_read_rows(op: str, args: str) -> str needs { Store } fails { artery.BindingError } {
-    let env = Store.write(Store.named("global"), op, args)?
-    let (status, body) = Core_env_split(env)
-    let _ = status
-    body
-}
-
 pub struct Core_PieceRes {
     pub ok: bool
     pub manifest: str
@@ -389,7 +382,6 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
     let valid_runs: Vec<str> = []
     let valid_times: Vec<str> = []
     let run_times: Vec<str> = []
-    let run_known: Vec<bool> = []
     for run in runs.clone() {
         let mkey = "exports/${run}/manifest.json"
         let mut_created = ""
@@ -444,7 +436,6 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
             },
         }
         run_times.push(mut_created.clone())
-        run_known.push(mut_ok)
         if mut_ok {
             valid_runs.push(run.clone())
             valid_times.push(mut_created)
@@ -488,7 +479,6 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
             mut_export_deleted += 1
         }
     }
-    let _ = run_known
     Core_cron_export_cleanup_done(checked, candidates.len(), deleted, kept_ref, mut_export_deleted, keep.len())
 }
 
@@ -496,57 +486,84 @@ pub fn Core_cron_export_cleanup_done(checked: i64, candidates: u64, deleted: i64
     artery.Response.json(200, Core_spaced_json("{\"checked\":$checked,\"candidates\":${candidates},\"deleted\":$deleted,\"kept_ref\":$kept_ref,\"exports_deleted\":$export_deleted,\"exports_kept\":$exports_kept}"))
 }
 
-pub fn Core_load_digest(table: str, now_s: str, now_sec: i64, now_ms: i64, origin: str) -> (str, i64) needs { Store, artery.Crypto } fails { artery.BindingError } {
-    let content = ""
-    let after = ""
-    let total: i64 = 0
-    while true {
-        let extra = "\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":50"
-        let args = Core_make_args("", now_s.clone(), now_sec, now_ms, "load-digest", "", "", origin.clone(), extra)
-        let rb = Core_read_rows("ops_read_rows", args)?
-        let Some(rv) = Core_parse(rb) else { break }
-        let piece = Core_text_at(rv, "ndjson") ?? ""
-        let last = Core_text_at(rv, "last") ?? ""
-        if piece.len() == 0 { break }
-        content.push(piece.clone())
-        total += Core_count_lines(piece)
-        if last.len() == 0 || last == after { break }
-        after = last.clone()
-    }
-    (Core_hash_text(content)?, total)
-}
-
 pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
-    let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body, origin.clone(), "")
-    let env = Store.write(Store.named("global"), "load_read_verify", args)?
-    let (_, vb) = Core_env_split(env)
-    let failures: Vec<str> = []
-    if Core_parse(vb.clone()) is .Some(v) {
-        if Core_list_at(v.clone(), "failures") is .Some(items) {
-            for x in items {
-                match x {
-                    .Str { value } => failures.push(value.clone()),
-                    _ => {},
-                }
-            }
+    let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body.clone(), origin.clone(), "")
+    let env = ""
+    let custom = false
+    if Core_test_mode() {
+        let bv = Core_body_object(body.clone())
+        let tst = Core_int_at(bv.clone(), "test_verify_status")
+        let tbd = Core_text_at(bv, "test_verify_body")
+        if tst is .Some(st) {
+            let code: u64 = if st < 0 { 0 } else { st.to_u64() }
+            env = Core_env(code, tbd ?? "")
+            custom = true
+        } else if tbd is .Some(tb) {
+            env = Core_env(200, tb)
+            custom = true
         }
-
-        if Core_list_at(v.clone(), "releases") is .Some(items) {
-            for x in items {
-                if Core_is_obj(x.clone()) {
-                    let key = Core_text_at(x.clone(), "blob_key") ?? ""
-                    let size = Core_int_at(x.clone(), "size") ?? 0
-                    let want_sha = Core_text_at(x, "sha256") ?? ""
-                    match Files.get(key.clone())? {
-                        .None => failures.push("missing R2 release $key"),
-                        .Some(obj) => {
-                            if obj.size.to_i64() != size { failures.push("R2 release size mismatch $key") }
-                            let got_sha = Core_hex(artery.sha256_of(obj.body.clone())?)
-                            if got_sha != want_sha { failures.push("R2 release sha256 mismatch $key") }
-                        },
-                    }
-                }
-            }
+    }
+    if !custom {
+        env = Store.write(Store.named("global"), "load_read_verify", args)?
+    }
+    let (vst, vb) = Core_env_split(env)
+    if vst != 200 { return Core_resp_error(503, "verification unavailable status $vst") }
+    let Some(v) = Core_parse(vb) else { return Core_resp_error(503, "verification response unparsable") }
+    let failures: Vec<str> = []
+    let Some(failure_items) = Core_list_at(v.clone(), "failures") else { return Core_resp_error(503, "verification response missing failures") }
+    for x in failure_items {
+        match x {
+            .Str { value } => failures.push(value.clone()),
+            _ => return Core_resp_error(503, "verification failures malformed"),
+        }
+    }
+    let Some(release_items) = Core_list_at(v.clone(), "releases") else { return Core_resp_error(503, "verification response missing releases") }
+    for x in release_items {
+        if !Core_is_obj(x.clone()) { failures.push("malformed release record".clone()); continue }
+        let key = Core_text_at(x.clone(), "blob_key")
+        let size = Core_int_at(x.clone(), "size")
+        let want_sha = Core_text_at(x, "sha256")
+        if key is .None || size is .None || want_sha is .None {
+            failures.push("malformed release record".clone())
+            continue
+        }
+        let rk = key ?? ""
+        let rsize = size ?? -1
+        let rsha = want_sha ?? ""
+        if rk.len() == 0 || rsize < 0 || rsha.len() == 0 {
+            failures.push("malformed release record".clone())
+            continue
+        }
+        match Files.get(rk.clone())? {
+            .None => failures.push("missing R2 release $rk"),
+            .Some(obj) => {
+                if obj.size.to_i64() != rsize { failures.push("R2 release size mismatch $rk") }
+                let got_sha = Core_hex(artery.sha256_of(obj.body.clone())?)
+                if got_sha != rsha { failures.push("R2 release sha256 mismatch $rk") }
+            },
+        }
+    }
+    let Some(blob_items) = Core_list_at(v.clone(), "blobs") else { return Core_resp_error(503, "verification response missing blobs") }
+    for x in blob_items {
+        if !Core_is_obj(x.clone()) { failures.push("malformed blob record".clone()); continue }
+        let id = Core_text_at(x.clone(), "id")
+        let size = Core_int_at(x, "size")
+        if id is .None || size is .None {
+            failures.push("malformed blob record".clone())
+            continue
+        }
+        let bid = id ?? ""
+        let bsize = size ?? -1
+        if bid.len() == 0 || bsize < 0 {
+            failures.push("malformed blob record".clone())
+            continue
+        }
+        let bkey = "blobs/$bid"
+        match Files.get(bkey.clone())? {
+            .None => failures.push("missing R2 blob $bkey"),
+            .Some(obj) => {
+                if obj.size.to_i64() != bsize { failures.push("R2 blob size mismatch $bkey") }
+            },
         }
     }
     if failures.len() > 0 {

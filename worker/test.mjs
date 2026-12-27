@@ -2464,12 +2464,37 @@ section("D3 sequence seed, load verification failures and finalization", async (
 			releases_downloadlink_id_seq: { last_value: 1, is_called: 0 },
 		}) });
 		assert.equal(r.status, 200, r.text);
+		// Bad or incomplete object verification responses never become success or finalize.
+		const badVerify = [
+			[{ test_verify_status: 500, test_verify_body: '{"failures":[]}' }, 503],
+			[{ test_verify_body: "not json" }, 503],
+			[{ test_verify_body: "{}" }, 503],
+			[{ test_verify_body: '{"failures":"x"}' }, 503],
+			[{ test_verify_body: '{"failures":[]}' }, 503],
+			[{ test_verify_body: '{"failures":[],"releases":[]}' }, 503],
+		];
+		for (const [extra, want] of badVerify) {
+			r = await loadCall(call, "/api/_load/verify", { finalize: true, ...extra });
+			assert.equal(r.status, want, `${JSON.stringify(extra)} -> ${r.status} ${r.text}`);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
+		}
+		// Every blob row is checked for existence and size in R2.
+		r = await loadCall(call, "/api/_load/step", { table: "blobs_blob", after: "", rows: [{ id: "d3-blob", size: 4, created_at: "2025-06-01T00:00:00.000000+00:00", uploader_id: null }] });
+		assert.equal(r.status, 200, r.text);
+		const bucket = await mf.getR2Bucket("FILES");
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("missing R2 blob blobs/d3-blob"), r.text);
+		await bucket.put("blobs/d3-blob", Buffer.from("three"));
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("R2 blob size mismatch blobs/d3-blob"), r.text);
+		await bucket.put("blobs/d3-blob", Buffer.from("four"));
 		// missing R2 release fails verification closed
 		r = await loadCall(call, "/api/_load/verify", { finalize: false });
 		assert.equal(r.status, 409, r.text);
 		assert.ok(r.text.includes("missing R2 release releases/android/d3.apk"), r.text);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
-		const bucket = await mf.getR2Bucket("FILES");
 		await bucket.put(rel.blob_key, Buffer.from("apk"));
 		r = await loadCall(call, "/api/_load/verify", {});
 		assert.equal(r.status, 200, r.text);
