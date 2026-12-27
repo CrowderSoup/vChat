@@ -47,8 +47,8 @@ pub fn Core_bearer_hash(req: artery.Request) -> str needs { artery.RequestData, 
     Core_hash_text(tok)?
 }
 
-pub fn Core_make_args(token_hash: str, now_s: str, now_sec: i64, rid: str, fault: str, body: str, origin: str, extra: str) -> str {
-    let out = "{\"token_hash\":${Core_quote(token_hash)},\"now\":${Core_quote(now_s)},\"now_sec\":$now_sec,\"request_id\":${Core_quote(rid)},\"body\":${Core_quote(body)},\"origin\":${Core_quote(origin)}"
+pub fn Core_make_args(token_hash: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, body: str, origin: str, extra: str) -> str {
+    let out = "{\"token_hash\":${Core_quote(token_hash)},\"now\":${Core_quote(now_s)},\"now_sec\":$now_sec,\"now_ms\":$now_ms,\"request_id\":${Core_quote(rid)},\"body\":${Core_quote(body)},\"origin\":${Core_quote(origin)}"
     if fault.len() > 0 { out.push(",\"_fault\":${Core_quote(fault)}") }
     if extra.len() > 0 { out.push(",$extra") }
     out.push("}")
@@ -99,13 +99,15 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
     if path == "/healthz" { return artery.Response.text(200, "ok") }
     let now_raw = req.header("x-vchat-now") ?? "0"
     let now_sec: i64 = (try std.num.parse_i64(now_raw.clone())).ok() ?? 0
-    let now_s = Core_iso(now_sec)
+    let now_ms_raw = req.header("x-vchat-now-ms") ?? ""
+    let now_ms: i64 = if now_ms_raw.len() > 0 { (try std.num.parse_i64(now_ms_raw)).ok() ?? (now_sec * 1000) } else { now_sec * 1000 }
+    let now_s = Core_timestamp(now_ms)
     let rid = req.header("x-vchat-request-id") ?? ""
     let fault = req.header("x-vchat-fault") ?? ""
     let body = req.text()
     let origin = Core_origin_of(req.url.clone())
     let token_hash = Core_bearer_hash(req)?
-    let base_args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body.clone(), origin, "")
+    let base_args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body.clone(), origin, "")
 
     if path == "/api/login/start" {
         if method != "POST" { return Core_405("POST") }
@@ -113,7 +115,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
         let code_hash = Core_hash_text(code.clone())?
         let user_code = Core_new_user_code()?
         let extra = "\"device_code\":${Core_quote(code)},\"device_code_hash\":${Core_quote(code_hash)},\"user_code\":${Core_quote(user_code)}"
-        let args = Core_make_args(Core_bearer_hash(req)?, now_s, now_sec, rid, fault, body, origin, extra)
+        let args = Core_make_args(Core_bearer_hash(req)?, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("login_start", args)?
     }
     if path == "/api/login/poll" {
@@ -123,7 +125,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
         let token = Core_new_token()?
         let token_hash2 = Core_hash_text(token.clone())?
         let extra = "\"device_code_hash\":${Core_quote(code_hash)},\"new_device_id\":${Core_quote(new_id)},\"new_token\":${Core_quote(token)},\"new_token_hash\":${Core_quote(token_hash2)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("login_poll", args)?
     }
     if path == "/api/me" {
@@ -167,7 +169,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
         if method != "GET" && method != "HEAD" { return Core_405("GET") }
         let after = artery.Request.query(req.clone(), "after") ?? ""
         let extra = "\"after\":${Core_quote(after)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("sync", args)?
     }
     if path == "/api/ack" {
@@ -199,13 +201,13 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
             if method != "POST" { return Core_405("POST") }
             let handle = rest[0..rest.len() - 5].clone()
             let extra = "\"handle\":${Core_quote(handle)}"
-            let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+            let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
             return Core_call("wait", args)?
         }
         if rest.len() > 0 && !rest.contains("/") {
             if method != "GET" && method != "HEAD" { return Core_405("GET") }
             let extra = "\"handle\":${Core_quote(rest)}"
-            let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+            let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
             return Core_call("user", args)?
         }
         return Core_not_found()
@@ -221,7 +223,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
                 let raw_id = rest[0..rest.len() - cut].clone()
                 let Some(did) = Core_id_from_path(raw_id) else { return Core_not_found() }
                 let extra = "\"device_id\":${Core_quote(did)}"
-                let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+                let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
                 return Core_call(if is_revoke { "revoke_sibling" } else { "approve_sibling" }, args)?
             }
         }
@@ -241,7 +243,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, arter
             let token_hash2 = Core_hash_text(token.clone())?
             let did = Core_new_id()?
             let extra = "\"device_id\":${Core_quote(did)},\"token\":${Core_quote(token)}"
-            let args = Core_make_args(token_hash2, now_s, now_sec, rid, fault, body, origin, extra)
+            let args = Core_make_args(token_hash2, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
             return Core_call("test_create_device", args)?
         }
         return Core_not_found()

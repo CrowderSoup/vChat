@@ -36,7 +36,8 @@ pub fn Test_create_device(o: artery.Durable, args: str) -> str needs { artery.St
     let token = Core_arg_text(args, "token")
     let token_hash = Core_arg_text(args, "token_hash")
     let now_s = Core_arg_text(args, "now")
-    let _ = o.exec("INSERT INTO devices_device (id, user_id, name, platform, token_hash, created_at, last_seen_at, revoked_at, fcm_token, fcm_token_updated_at, signature_key, approved_at, idle_hours) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', NULL, NULL, NULL, NULL)", [Core_t(device_id.clone()), Core_i(uid), Core_t(name), Core_t(platform), Core_t(token_hash), Core_t(now_s)])?
+    let created_at = Core_text_at(v, "created_at") ?? now_s
+    let _ = o.exec("INSERT INTO devices_device (id, user_id, name, platform, token_hash, created_at, last_seen_at, revoked_at, fcm_token, fcm_token_updated_at, signature_key, approved_at, idle_hours) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', NULL, NULL, NULL, NULL)", [Core_t(device_id.clone()), Core_i(uid), Core_t(name), Core_t(platform), Core_t(token_hash), Core_t(created_at)])?
     Core_ok("{\"id\":${Core_quote(device_id)},\"token\":${Core_quote(token)}}")
 }
 

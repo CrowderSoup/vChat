@@ -56,6 +56,7 @@ async function start({ persist } = {}) {
 		}
 		if (o.token) headers.authorization = `Bearer ${o.token}`;
 		if (o.testNow !== undefined) headers["x-vchat-test-now"] = String(o.testNow);
+		if (o.testNowMs !== undefined) headers["x-vchat-test-now-ms"] = String(o.testNowMs);
 		if (o.requestId) headers["x-vchat-test-request-id"] = o.requestId;
 		if (o.drop) headers["x-vchat-test-drop"] = o.drop;
 		if (o.fault) headers["x-vchat-test-fault"] = o.fault;
@@ -1366,6 +1367,48 @@ section("FIX3 worker retries with backoff and handles throws", async () => {
 		const elapsed3 = Date.now() - t2;
 		assert.equal(bad.status, 500);
 		assert.ok(elapsed3 <= 2300, `retry total too long: ${elapsed3}ms`);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX4 millisecond timestamps, loaded exact values, stable device order", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice", "Alice");
+		const fixedMs = 1700000000123;
+		let r = await call("POST", "/api/_test/create-device", { username: "alice", name: "One", platform: "android", token: "vct_fix4_one" }, { testNowMs: fixedMs });
+		assert.equal(r.status, 200, r.text);
+		const d1 = r.json;
+		r = await call("POST", "/api/_test/create-device", { username: "alice", name: "Two", platform: "android", token: "vct_fix4_two" }, { testNowMs: fixedMs });
+		assert.equal(r.status, 200, r.text);
+		const d2 = r.json;
+		const rows = await query(call, "SELECT id, created_at FROM devices_device ORDER BY rowid");
+		const expected = "2023-11-14T22:13:20.123000+00:00";
+		assert.equal(rows[0].created_at, expected);
+		assert.equal(rows[1].created_at, expected);
+		assert.match(rows[0].created_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3,6}\+00:00$/);
+		// Ties on created_at keep insertion order.
+		assert.equal((await registerKey(call, d1.token, 1)).status, 200);
+		assert.equal((await registerKey(call, d2.token, 2)).status, 200);
+		const listing = await call("GET", "/api/users/alice", undefined, { token: d1.token });
+		assert.equal(listing.status, 200, listing.text);
+		assert.deepEqual(listing.json.devices.map((x) => x.id), [d1.id, d2.id]);
+		assert.equal(listing.json.devices[0].created_at, expected);
+		// Loaded (old Django microsecond) timestamps are kept byte for byte.
+		const loaded = "2025-01-02T03:04:05.123456+00:00";
+		r = await call("POST", "/api/_test/create-device", { username: "alice", name: "Loaded", platform: "android", token: "vct_fix4_loaded", created_at: loaded });
+		assert.equal(r.status, 200, r.text);
+		const d3 = r.json;
+		assert.equal((await query(call, `SELECT created_at FROM devices_device WHERE id='${d3.id}'`))[0].created_at, loaded);
+		assert.equal((await registerKey(call, d3.token, 3)).status, 200);
+		const listing2 = await call("GET", "/api/users/alice", undefined, { token: d1.token });
+		assert.equal(listing2.json.devices.find((x) => x.id === d3.id).created_at, loaded);
+		// A normal new request has at least milliseconds in its timestamp too.
+		const realNow = Math.floor(Date.now());
+		r = await call("POST", "/api/_test/create-device", { username: "alice", name: "Real", platform: "android", token: "vct_fix4_real" });
+		assert.equal(r.status, 200, r.text);
+		const real = (await query(call, `SELECT created_at FROM devices_device WHERE id='${r.json.id}'`))[0].created_at;
+		assert.match(real, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/);
 	} finally { await mf.dispose(); }
 });
 

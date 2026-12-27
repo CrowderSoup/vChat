@@ -58,8 +58,12 @@ pub fn Core_env_split(env: str) -> (u16, str) {
     (code.to_u16(), body)
 }
 
-pub fn Core_iso(now: i64) -> str {
-    let secs: i64 = if now < 0 { 0 } else { now }
+/// New timestamps use Django's UTC ISO-8601 shape with microseconds (at least
+/// milliseconds are kept); old loaded values are never rewritten.
+pub fn Core_timestamp(ms: i64) -> str {
+    let at: i64 = if ms < 0 { 0 } else { ms }
+    let secs: i64 = at / 1000
+    let millis: i64 = at % 1000
     let days: i64 = secs / 86400
     let date = std.time.format_date(std.time.civil_from_days(days))
     let tod: i64 = secs - days * 86400
@@ -69,8 +73,11 @@ pub fn Core_iso(now: i64) -> str {
     let hh: str = if h < 10 { "0$h" } else { "$h" }
     let mm: str = if m < 10 { "0$m" } else { "$m" }
     let ss: str = if s < 10 { "0$s" } else { "$s" }
-    "${date}T${hh}:${mm}:${ss}+00:00"
+    let f3: str = if millis < 10 { "00$millis" } else if millis < 100 { "0$millis" } else { "$millis" }
+    "${date}T${hh}:${mm}:${ss}.${f3}000+00:00"
 }
+
+pub fn Core_iso(now: i64) -> str { Core_timestamp(now * 1000) }
 
 pub fn Core_parse(s: str) -> Option<std.json.Value> {
     if s.len() == 0 { return .Some(std.json.Value.Null) }

@@ -46,14 +46,18 @@ function preflight(request, env, url) {
 function forwardedHeaders(request, env, requestId) {
 	const test = env.TEST_MODE === "1";
 	const testNow = test ? request.headers.get("x-vchat-test-now") : null;
+	const testNowMs = test ? request.headers.get("x-vchat-test-now-ms") : null;
 	const fault = test ? request.headers.get("x-vchat-test-fault") : null;
 	const headers = new Headers(request.headers);
 	for (const name of [
-		"x-vchat-now", "x-vchat-request-id", "x-vchat-fault", "x-vchat-allow-origin",
-		"x-vchat-test-now", "x-vchat-test-request-id", "x-vchat-test-fault", "x-vchat-test-drop",
+		"x-vchat-now", "x-vchat-now-ms", "x-vchat-request-id", "x-vchat-fault", "x-vchat-allow-origin",
+		"x-vchat-test-now", "x-vchat-test-now-ms", "x-vchat-test-request-id", "x-vchat-test-fault", "x-vchat-test-drop",
 		"x-vchat-test-transient", "x-vchat-test-transient-after",
 	]) headers.delete(name);
-	headers.set("x-vchat-now", testNow || String(Math.floor(Date.now() / 1000)));
+	const nowMs = testNowMs || (testNow ? String(Math.floor(Number(testNow) * 1000)) : String(Date.now()));
+	const nowSec = testNowMs ? String(Math.floor(Number(testNowMs) / 1000)) : (testNow || String(Math.floor(Date.now() / 1000)));
+	headers.set("x-vchat-now", nowSec);
+	headers.set("x-vchat-now-ms", nowMs);
 	headers.set("x-vchat-request-id", requestId);
 	if (fault) headers.set("x-vchat-fault", fault);
 	return headers;

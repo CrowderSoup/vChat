@@ -36,6 +36,11 @@ pub fn Core_arg_i64(args: str, key: str) -> i64 {
     Core_int_at(v, key) ?? 0
 }
 
+pub fn Core_arg_now_ms(args: str) -> i64 {
+    let ms = Core_arg_i64(args, "now_ms")
+    if ms > 0 { ms } else { Core_arg_i64(args, "now_sec") * 1000 }
+}
+
 pub fn Core_row_opt_text(row: artery.Row, col: str) -> str {
     if row.is_null(col) { "" } else { row.text(col) }
 }
@@ -117,21 +122,21 @@ pub fn Core_auth(o: artery.Durable, args: str) -> Core_Auth needs { artery.Stora
     let hash = Core_arg_text(args, "token_hash")
     if hash.len() == 0 { return Core_auth_none() }
     let now_s = Core_arg_text(args, "now")
-    let now_sec = Core_arg_i64(args, "now_sec")
+    let now_ms = Core_arg_now_ms(args)
     let rows = o.sql("SELECT d.id, d.user_id, d.name, d.platform, d.token_hash, d.created_at, d.last_seen_at, d.revoked_at, d.fcm_token, d.signature_key, d.approved_at, d.idle_hours, u.username, u.first_name, u.is_active FROM devices_device d JOIN accounts u ON u.id = d.user_id WHERE d.token_hash = ? AND d.revoked_at IS NULL AND u.is_active = 1 LIMIT 1", [Core_t(hash)])?
     if rows.len() == 0 { return Core_auth_none() }
     let row = rows[0]
     if !row.is_null("idle_hours") {
         let hours = row.int("idle_hours")
         let basis: str = if row.is_null("last_seen_at") { row.text("created_at") } else { row.text("last_seen_at") }
-        let cutoff = Core_iso(now_sec - hours * 3600)
+        let cutoff = Core_timestamp(now_ms - hours * 3600000)
         if basis < cutoff {
             Core_device_revoke(o, row.text("id"), row.int("user_id"), now_s)?
             return Core_auth_none()
         }
     }
     let last = Core_row_opt_text(row, "last_seen_at")
-    let cutoff300 = Core_iso(now_sec - 300)
+    let cutoff300 = Core_timestamp(now_ms - 300000)
     if last.len() == 0 || last < cutoff300 {
         let _ = o.exec("UPDATE devices_device SET last_seen_at = ? WHERE id = ?", [Core_t(now_s.clone()), Core_t(row.text("id"))])?
     }

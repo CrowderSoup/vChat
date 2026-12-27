@@ -31,8 +31,8 @@ pub fn Device_login_start(o: artery.Durable, args: str) -> str needs { artery.St
         if Core_bool_at(v, "remember") is .Some(false) { .Some(24) } else { .Some(336) }
     } else { .None }
     let now_s = Core_arg_text(args, "now")
-    let now_sec = Core_arg_i64(args, "now_sec")
-    let old_cutoff = Core_iso(now_sec - 86400)
+    let now_ms = Core_arg_now_ms(args)
+    let old_cutoff = Core_timestamp(now_ms - 86400000)
     let _ = o.exec("DELETE FROM devices_devicelogin WHERE expires_at < ?", [Core_t(old_cutoff)])?
     let pending = o.sql("SELECT count(*) AS n FROM devices_devicelogin WHERE status = 'pending' AND expires_at > ?", [Core_t(now_s.clone())])?
     if pending.len() > 0 && pending[0].int("n") >= 50 {
@@ -40,7 +40,7 @@ pub fn Device_login_start(o: artery.Durable, args: str) -> str needs { artery.St
     }
     let user_code = Core_arg_text(args, "user_code")
     let code_hash = Core_arg_text(args, "device_code_hash")
-    let expires = Core_iso(now_sec + 600)
+    let expires = Core_timestamp(now_ms + 600000)
     let _ = o.exec("INSERT INTO devices_devicelogin (device_code_hash, user_code, name, platform, status, created_at, expires_at, approved_by_id, device_id, idle_hours) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?)", [Core_t(code_hash), Core_t(user_code.clone()), Core_t(name), Core_t(platform), Core_t(now_s), Core_t(expires), Core_opt_int_val(idle)])?
     Core_fault_at(args, "mid")?
     let origin = Core_arg_text(args, "origin")
@@ -199,14 +199,14 @@ pub fn Device_user(o: artery.Durable, args: str, a: Core_Auth) -> str needs { ar
     if urows.len() == 0 { return Core_json_err(404, "not found") }
     let user = urows[0]
     let now_s = Core_arg_text(args, "now")
-    let now_sec = Core_arg_i64(args, "now_sec")
+    let now_ms = Core_arg_now_ms(args)
     let ready = o.sql("SELECT id, name, platform, created_at, last_seen_at, revoked_at, signature_key, approved_at, idle_hours FROM devices_device WHERE user_id = ? AND revoked_at IS NULL AND signature_key IS NOT NULL ORDER BY created_at, rowid", [Core_i(uid)])?
     if ready.len() == 0 { return Core_json_err(404, "not installed") }
     for r in ready {
         if !r.is_null("idle_hours") {
             let hours = r.int("idle_hours")
             let basis: str = if r.is_null("last_seen_at") { r.text("created_at") } else { r.text("last_seen_at") }
-            if basis < Core_iso(now_sec - hours * 3600) {
+            if basis < Core_timestamp(now_ms - hours * 3600000) {
                 Core_device_revoke(o, r.text("id"), uid, now_s.clone())?
             }
         }
