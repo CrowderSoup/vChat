@@ -181,7 +181,8 @@ async function cron(call, action, o = {}) {
 }
 async function loadCall(call, path, body, o = {}) {
 	if (path === "/api/_load/step" && body && Array.isArray(body.rows) && body.digest === undefined && tableDigestSafe(body.table)) {
-		const d = tableDigest(body.table, body.rows);
+		const digestRows = body.table === "account_links" ? body.rows.filter((r) => !(r && r.no_link === true)) : body.rows;
+		const d = tableDigest(body.table, digestRows);
 		body = { ...body, source_rows: body.source_rows ?? d.rows, digest: d.digest };
 	}
 	return call("POST", path, body, { headers: { "x-load-key": "test-load-key" }, ...o });
@@ -2395,6 +2396,63 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 		await pump;
 		const envs = await sync(call, B.token, 0);
 		assert.equal(envs.status, 200);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX3 mapping explicit no-link entries for device-only accounts; unmentioned accounts stop", async () => {
+	const { mf, call } = await start();
+	try {
+		const acct = (id, username, email) => ({
+			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+			email, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+			date_joined: "2025-01-01T00:00:00.000000+00:00", last_login: null,
+		});
+		const accounts = [acct(1, "one", "one@example.com"), acct(2, "two", "two@example.com"), acct(3, "deviceonly1", ""), acct(4, "deviceonly2", "")];
+		let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: accounts });
+		assert.equal(r.status, 200, r.text);
+		const issuer = "https://id.crowder.cloud";
+		const linked = [
+			{ issuer, sub: "sub-1", account_id: 1 },
+			{ issuer, sub: "sub-2", account_id: 2 },
+		];
+		// Missing mention of account 3 stops even with no_link for account 4.
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: [...linked, { account_id: 4, no_link: true }] });
+		assert.equal(r.status, 400, r.text);
+		assert.ok(r.json.error.includes("unmapped accounts") && r.json.error.includes("3"), r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 0);
+		// Unknown no_link account is refused.
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: [...linked, { account_id: 3, no_link: true }, { account_id: 99, no_link: true }] });
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.json.error.includes("unknown"), r.text);
+		// Explicit no-link entries cover the device-only accounts without creating links.
+		const mapping = [...linked, { account_id: 3, no_link: true }, { account_id: 4, no_link: true }];
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: mapping });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.inserted, 2);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 2);
+		assert.deepEqual((await query(call, "SELECT account_id FROM account_no_link ORDER BY account_id")).map((x) => x.account_id), [3, 4]);
+		// Repeat is idempotent.
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: mapping });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.inserted, 0);
+		// Devices for the unlinked accounts still authenticate after finalize.
+		const key = Buffer.alloc(65, 0x04).toString("base64");
+		const dev = (id, uid, token) => ({
+			id, user_id: uid, name: "Phone", platform: "android", token_hash: sha(token),
+			created_at: "2025-02-03T04:05:06.000000+00:00", last_seen_at: null, revoked_at: null, fcm_token: "",
+			fcm_token_updated_at: null, signature_key: key, approved_at: null, idle_hours: null,
+		});
+		const devs = [dev("55555555-5555-4555-8555-555555555551", 3, "vct_nolink3"), dev("55555555-5555-4555-8555-555555555552", 4, "vct_nolink4")];
+		r = await loadCall(call, "/api/_load/step", { table: "devices_device", after: "", rows: devs });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "sequences", after: "", rows: sequenceRows({ users_user_id_seq: { last_value: 4, is_called: 1 } }) });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: true });
+		assert.equal((await call("GET", "/api/me", undefined, { token: "vct_nolink3" })).json.user.handle, "deviceonly1");
+		assert.equal((await call("GET", "/api/me", undefined, { token: "vct_nolink4" })).json.user.handle, "deviceonly2");
 	} finally { await mf.dispose(); }
 });
 

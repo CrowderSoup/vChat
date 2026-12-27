@@ -493,6 +493,13 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
     Core_ok("{\"table\":${Core_quote(table)},\"inserted\":$inserted,\"skipped\":$skipped,\"next\":${Core_quote(last_key)},\"total\":$total}")
 }
 
+pub fn existing_no_link_contains(rows: Vec<artery.Row>, id: i64) -> bool {
+    for r in rows {
+        if r.int("account_id") == id { return true }
+    }
+    false
+}
+
 pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, spec: str, pkspec: str, source_opt: Option<i64>, digest_opt: Option<str>) -> str needs { artery.Storage } fails { artery.BindingError } {
     let rows_val = Core_value_at(v, "rows")
     let rows: Vec<std.json.Value> = []
@@ -506,10 +513,23 @@ pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, sp
     let now_s = Core_arg_text(args, "now")
     // Validate mapping shape and uniqueness before writing anything.
     let new_rows: Vec<Ops_Bound> = []
+    let new_no_link: Vec<i64> = []
     let seen_keys: Vec<str> = []
     let seen_subs: Vec<str> = []
+    let seen_map_accts: Vec<i64> = []
     for i in 0..rows.len() {
         let row = rows[i].clone()
+        if Core_bool_at(row.clone(), "no_link") == .Some(true) {
+            let Some(acct_raw) = Core_value_at(row.clone(), "account_id") else { return Core_bad("account_links/row-${i}/account_id is required") }
+            let Some(acct_id) = Core_py_int_opt(acct_raw) else { return Core_bad("account_links/row-${i}/account_id must be an integer") }
+            if acct_id == 0 { return Core_bad("account_links/row-${i}/account_id is required") }
+            let exists_n = o.sql("SELECT id FROM accounts WHERE id = ? LIMIT 1", [Core_i(acct_id)])?
+            if exists_n.len() == 0 { return Core_json_err(409, "account_links/row-${i}/account_id unknown") }
+            if seen_map_accts.contains(acct_id) { return Core_json_err(400, "account_links/row-${i}/account linked twice") }
+            seen_map_accts.push(acct_id)
+            new_no_link.push(acct_id)
+            continue
+        }
         let (ok, err, b) = Ops_bind_row(row, spec.clone(), pkspec.clone())
         if !ok { return Core_bad("account_links/row-${i}/${err}") }
         let issuer = b.params[0].clone()
@@ -523,6 +543,8 @@ pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, sp
         seen_subs.push("${iss_txt}|${sub_txt}")
         let acct_id = Core_value_key_int(account.clone())
         if acct_id == 0 { return Core_bad("account_links/${b.key}/account_id is required") }
+        if seen_map_accts.contains(acct_id) { return Core_json_err(400, "account_links/${b.key}/account linked twice") }
+        seen_map_accts.push(acct_id)
         let exists = o.sql("SELECT id FROM accounts WHERE id = ? LIMIT 1", [Core_i(acct_id)])?
         if exists.len() == 0 { return Core_json_err(409, "account_links/${b.key}/account_id unknown") }
         new_rows.push(b)
@@ -534,8 +556,19 @@ pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, sp
         existing_keys.push("${r.text("issuer")}|${r.text("sub")}")
         existing_accts.push(r.int("account_id"))
     }
+    let existing_no_link = o.sql("SELECT account_id FROM account_no_link ORDER BY account_id", [])?
     let covered: Vec<i64> = []
     for r in existing_accts { if !covered.contains(r) { covered.push(r) } }
+    for r in existing_no_link {
+        let id = r.int("account_id")
+        if covered.contains(id) { return Core_json_err(409, "account $id is both linked and marked no link") }
+        covered.push(id)
+    }
+    for id in new_no_link.clone() {
+        if existing_accts.contains(id) || covered.contains(id) && !existing_no_link_contains(existing_no_link, id) {
+            return Core_json_err(409, "account $id is both linked and marked no link")
+        }
+    }
     for b in new_rows.clone() {
         let key = b.key.clone()
         let acct_id = Core_value_key_int(b.params[2].clone())
@@ -547,7 +580,12 @@ pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, sp
                 return Core_json_err(409, "account_links/$key/account_id differs")
             }
         }
+        if existing_no_link_contains(existing_no_link, acct_id) { return Core_json_err(409, "account $acct_id is both linked and marked no link") }
+        if new_no_link.contains(acct_id) { return Core_json_err(409, "account $acct_id is both linked and marked no link") }
         if !covered.contains(acct_id) { covered.push(acct_id) }
+    }
+    for id in new_no_link.clone() {
+        if !covered.contains(id) { covered.push(id) }
     }
     // Every account must be mapped; check exactly all accounts covered once.
     let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
@@ -570,6 +608,9 @@ pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, sp
     let inserted: i64 = 0
     let skipped: i64 = 0
     let keys_after: Vec<str> = []
+    for id in new_no_link {
+        let _ = o.exec("INSERT OR IGNORE INTO account_no_link (account_id) VALUES (?)", [Core_i(id)])?
+    }
     for b in new_rows {
         let iss = Ops_value_key(b.params[0].clone())
         let sub = Ops_value_key(b.params[1].clone())
@@ -639,12 +680,14 @@ pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<s
     let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
     if acct_state.len() == 0 { failures.push("accounts source count missing") }
     else if accts.len().to_i64() != acct_state[0].int("source_rows") { failures.push("accounts count ${accts.len()} != ${acct_state[0].int("source_rows")}") }
-    let unmapped = o.sql("SELECT a.id, a.username FROM accounts a LEFT JOIN account_links l ON l.account_id = a.id WHERE l.account_id IS NULL ORDER BY a.id", [])?
+    let unmapped = o.sql("SELECT a.id, a.username FROM accounts a LEFT JOIN account_links l ON l.account_id = a.id LEFT JOIN account_no_link n ON n.account_id = a.id WHERE l.account_id IS NULL AND n.account_id IS NULL ORDER BY a.id", [])?
     if unmapped.len() > 0 {
         let parts: Vec<str> = []
         for a in unmapped { parts.push("${a.int("id")}:${a.text("username")}") }
         failures.push("unmapped accounts: ${std.text.join(parts, ", ")}")
     }
+    let both = o.sql("SELECT count(*) AS n FROM account_no_link n JOIN account_links l ON l.account_id = n.account_id", [])?
+    if both.len() > 0 && both[0].int("n") > 0 { failures.push("accounts both linked and marked no link") }
     let states = o.sql("SELECT table_name, source_rows, digest, done FROM import_state ORDER BY table_name", [])?
     for s in states {
         let t = s.text("table_name")
