@@ -324,5 +324,11 @@ pub fn Mls_typing(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs
     }
     let _ = o.exec("INSERT INTO typing_rate (device_id, group_id, last_ms) VALUES (?, ?, ?) ON CONFLICT(device_id, group_id) DO UPDATE SET last_ms = excluded.last_ms", [Core_t(a.device_id.clone()), Core_t(gid.clone()), Core_i(now_ms)])?
     Core_fault_at(args, "mid")?
+    let others = o.sql("SELECT DISTINCT d.id FROM mls_groupmember gm JOIN devices_device d ON d.id = gm.device_id WHERE gm.group_id = ? AND d.user_id != ? AND d.revoked_at IS NULL ORDER BY d.id", [Core_t(gid.clone()), Core_i(a.user_id)])?
+    let data = "{\"group_id\":${Core_quote(gid.clone())},\"handle\":${Core_quote(a.username.clone())}}"
+    let now_s = Core_arg_text(args, "now")
+    for r in others {
+        Core_enqueue_live(o, r.text("id"), "typing", data.clone(), now_s.clone())?
+    }
     Core_ok("{\"status\":\"ok\"}")
 }

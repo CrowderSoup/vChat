@@ -2347,6 +2347,68 @@ section("addresses: old host redirects, program paths kept, CORS both origins", 
 });
 
 // ---------------------------------------------------------------------------
+section("SSE-2 typing and delivered frames exact and ephemeral", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob"); await seedUser(call, "carol");
+		const A = await newDevice(call, "alice");
+		const B = await newDevice(call, "bob");
+		const C = await newDevice(call, "carol");
+		const { gid } = await setupGroup(call, A, "sse2-g", [B]);
+		await clearInbox(call, B.token); await clearInbox(call, C.token);
+		const ac = new AbortController();
+		const res = await mf.dispatchFetch("http://vchat/api/events", { headers: { authorization: `Bearer ${A.token}` }, signal: ac.signal });
+		assert.equal(res.status, 200);
+		assert.ok((res.headers.get("content-type") ?? "").includes("text/event-stream"));
+		const reader = res.body.getReader();
+		const dec = new TextDecoder();
+		let buf = "";
+		let reading = true;
+		const pump = (async () => {
+			try { while (reading) { const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true }); } } catch {}
+		})();
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+		const waitFor = async (pred, ms = 3000) => {
+			const end = Date.now() + ms;
+			while (Date.now() < end) { if (pred()) return true; await sleep(20); }
+			return false;
+		};
+		assert.ok(await waitFor(() => buf.startsWith("event: wake\ndata: {}\n\n")), JSON.stringify(buf));
+		assert.ok(!buf.includes("retry:"), "SSE matched Django's frames without retry line");
+		// Typing from Bob reaches Alice's open stream as an exact compact frame, once.
+		let r = await call("POST", "/api/typing", { group_id: gid }, { token: B.token, testNow: 1800000000 });
+		assert.equal(r.status, 200, r.text);
+		const typingFrame = `event: typing\ndata: {"group_id":"${gid}","handle":"bob"}\n\n`;
+		assert.ok(await waitFor(() => buf.includes(typingFrame)), JSON.stringify(buf));
+		// Rate limit: a second typing within 3 seconds sends no second frame.
+		await call("POST", "/api/typing", { group_id: gid }, { token: B.token, testNow: 1800000001 });
+		await sleep(150);
+		assert.equal(buf.split(typingFrame).length - 1, 1);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM live_queue"))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE recipient_id='" + A.id + "'"))[0].n, 0);
+		// Delivered: Alice sends to Bob; Bob acks; Alice's open stream gets the exact frame.
+		r = await message(call, A.token, gid, 1, "hello", "sse2-m1");
+		assert.equal(r.status, 200, r.text);
+		const bsync = await sync(call, B.token, 0);
+		assert.equal(bsync.json.envelopes.length, 1);
+		r = await ack(call, B.token, bsync.json.envelopes[0].id);
+		assert.equal(r.status, 200, r.text);
+		const deliveredFrame = `event: delivered\ndata: {"group_id":"${gid}","ids":["sse2-m1"]}\n\n`;
+		assert.ok(await waitFor(() => buf.includes(deliveredFrame)), JSON.stringify(buf));
+		assert.equal((await query(call, "SELECT count(*) AS n FROM live_queue"))[0].n, 0);
+		// Never stored for devices that were not listening: Carol's fresh stream only gets the wake.
+		const ac2 = new AbortController();
+		const res2 = await mf.dispatchFetch("http://vchat/api/events", { headers: { authorization: `Bearer ${C.token}` }, signal: ac2.signal });
+		const reader2 = res2.body.getReader();
+		let buf2 = "";
+		const pump2 = (async () => { try { const { value } = await reader2.read(); if (value) buf2 += dec.decode(value, { stream: true }); } catch {} })();
+		assert.equal((await query(call, "SELECT count(*) AS n FROM live_queue"))[0].n, 0);
+		ac2.abort(); await reader2.cancel().catch(() => {}); await pump2;
+		reading = false; ac.abort(); await reader.cancel().catch(() => {}); await pump;
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 section("C3 SSE wake before and after object eviction, no polling", async () => {
 	const { mf, call } = await start();
 	try {

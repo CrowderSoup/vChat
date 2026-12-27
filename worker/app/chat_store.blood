@@ -92,9 +92,12 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
     }
 
     fn live_flush(o: artery.Durable) fails { artery.BindingError } {
-        let rows = o.sql("SELECT id, channel, data FROM live_queue ORDER BY id LIMIT 200", [])?
+        let rows = o.sql("SELECT id, channel, event, data FROM live_queue ORDER BY id LIMIT 200", [])?
         for r in rows {
-            let _ = vsuite.live_publish(o, r.text("channel"), r.text("data"))?
+            let ev = r.text("event")
+            let data = r.text("data")
+            let msg: str = if ev == "wake" { data } else { "@@vchat:${ev}:${data}" }
+            let _ = vsuite.live_publish(o, r.text("channel"), msg)?
             let _ = o.exec("DELETE FROM live_queue WHERE id = ?", [Core_i(r.int("id"))])?
         }
     }

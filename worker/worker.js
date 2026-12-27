@@ -174,15 +174,42 @@ async function handleEvents(request, env, ctx, url) {
 	const streamRes = await openSse(request, stub, { channel: deviceId, sseEvent: "wake", heartbeatMs: 25000, maxMs: 300000, retryMs: 5000 });
 	if (streamRes.status !== 200 || !streamRes.body) return wrapResponse(request, streamRes, env, url);
 	const reader = streamRes.body.getReader();
+	const dec = new TextDecoder();
 	const stream = new ReadableStream({
 		async start(controller) {
+			let pending = "";
+			const drain = () => {
+				let out = "";
+				while (true) {
+					const cut = pending.indexOf("\n\n");
+					if (cut < 0) break;
+					const frame = pending.slice(0, cut);
+					pending = pending.slice(cut + 2);
+					if (frame.startsWith("retry:")) continue;
+					if (frame === ": still here") { out += ": ping\n\n"; continue; }
+					if (frame === ": bye") continue;
+					if (frame.startsWith("event: wake\ndata: @@vchat:")) {
+						const rest = frame.slice("event: wake\ndata: @@vchat:".length);
+						const colon = rest.indexOf(":");
+						if (colon > 0) {
+							out += `event: ${rest.slice(0, colon)}\ndata: ${rest.slice(colon + 1)}\n\n`;
+							continue;
+						}
+					}
+					out += frame + "\n\n";
+				}
+				if (out) { try { controller.enqueue(enc.encode(out)); } catch {} }
+			};
 			try { controller.enqueue(enc.encode("event: wake\ndata: {}\n\n")); } catch {}
 			try {
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) break;
-					controller.enqueue(value);
+					pending += dec.decode(value, { stream: true });
+					drain();
 				}
+				pending += dec.decode();
+				drain();
 			} catch {}
 			try { controller.close(); } catch {}
 		},

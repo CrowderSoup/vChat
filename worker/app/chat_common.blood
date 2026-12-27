@@ -70,6 +70,24 @@ pub fn Core_unique_strs(raw: Vec<str>) -> Vec<str> {
     out
 }
 
+pub fn Core_enqueue_live(o: artery.Durable, channel: str, event: str, data: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o.exec("INSERT INTO live_queue (channel, event, data, created_at) VALUES (?, ?, ?, ?)", [Core_t(channel), Core_t(event), Core_t(data), Core_t(now)])?
+}
+
+/// Tell the sender's active devices in the group that a message reached everyone.
+pub fn Core_emit_delivered(o: artery.Durable, delivery_id: i64, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let d = o.sql("SELECT group_id, sender_id, message_id FROM mls_delivery WHERE id = ? LIMIT 1", [Core_i(delivery_id)])?
+    if d.len() == 0 { return }
+    let gid = d[0].text("group_id")
+    let sender = d[0].int("sender_id")
+    let mid = d[0].text("message_id")
+    let data = "{\"group_id\":${Core_quote(gid.clone())},\"ids\":[${Core_quote(mid)}]}"
+    let devices = o.sql("SELECT d.id FROM mls_groupmember gm JOIN devices_device d ON d.id = gm.device_id WHERE gm.group_id = ? AND d.user_id = ? AND d.revoked_at IS NULL ORDER BY d.id", [Core_t(gid), Core_i(sender)])?
+    for dv in devices {
+        Core_enqueue_live(o, dv.text("id"), "delivered", data.clone(), now.clone())?
+    }
+}
+
 /// Add a wake row to the outbox for the devices (deduped). Empty device list adds nothing.
 pub fn Core_wake(o: artery.Durable, device_ids: Vec<str>, now: str) needs { artery.Storage } fails { artery.BindingError } {
     let ids = Core_unique_strs(device_ids)
@@ -97,6 +115,7 @@ pub fn Core_delivery_cross_off(o: artery.Durable, delivery_id: i64, user_id: i64
     let done: bool = next_waiting.len() == 0 && now_reached
     let delivered_at: artery.Value = if done { Core_t(now.clone()) } else if row.is_null("delivered_at") { artery.Value.Null } else { Core_t(row.text("delivered_at")) }
     let _ = o.exec("UPDATE mls_delivery SET waiting = ?, reached = ?, delivered_at = ? WHERE id = ?", [Core_t(Core_json_int_list(next_waiting)), Core_i(if now_reached { 1 } else { 0 }), delivered_at, Core_i(delivery_id)])?
+    if done { Core_emit_delivered(o, delivery_id, now)? }
     done
 }
 
