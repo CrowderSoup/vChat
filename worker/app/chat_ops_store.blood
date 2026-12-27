@@ -516,12 +516,14 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
         return Core_ok("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(digest)}}")
     }
     if op == "ops_job_record" { return Ops_job_record(o, args)? }
+    if op == "ops_service_close" { return Ops_service_close(o, args)? }
     if op == "ops_prune" { return Ops_prune(o, args)? }
     if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
     if op == "ops_read_import_status" {
         let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
         let finalized = fin.len() > 0 && fin[0].text("v") == "1"
-        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }}}")
+        let closed = Core_service_closed(o)?
+        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }},\"closed\":${if closed { "true" } else { "false" }}}")
     }
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
     if op == "load_step" { return Load_step(o, args)? }
@@ -529,6 +531,18 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "load_read_verify" { return Load_read_verify(o, args)? }
     if op == "load_finalize" { return Load_finalize(o, args)? }
     Core_json_err(404, "not found")
+}
+
+pub fn Core_service_closed(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT v FROM meta WHERE k = 'service_closed' LIMIT 1", [])?
+    rows.len() > 0 && rows[0].text("v") == "1"
+}
+
+pub fn Ops_service_close(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [Core_t(now_s)])?
+    Core_ok("{\"closed\":true}")
 }
 
 pub fn Ops_job_record(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {

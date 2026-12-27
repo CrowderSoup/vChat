@@ -7,29 +7,35 @@ Subcommands:
   load      --mapping FILE: idempotent batch load into the new object's load routes
   verify    full verification against live OLD DB/bucket and new object/bucket
   finalize  run full verify itself, then atomically open the new app
-  status    read load/finalize status (allowed after finalize)
-  wayback   --out DIR: export post-switch writes for the old server + MLS-epoch report
+  status    read load/finalize/closed status (allowed after finalize)
+  close     close the new app again (503, scheduled jobs and push off)
+  back [--dry-run]: copy the complete new state back to old Postgres/Spaces, verify, ready old server
 
-Every command that mutates or verifies the move refuses once the new object is
-finalized; there is no --force. `wayback` is the only post-switch command.
+Every forward command that mutates or verifies the move refuses once the new
+object is finalized; there is no --force. `close` and `back` are the explicit
+way-back commands and require an open, then closed, new app.
 
 Environment (no production credentials belong in the repo):
   SOURCE_DATABASE_URL (or DATABASE_URL)
   OLD_S3_ENDPOINT OLD_S3_REGION OLD_S3_BUCKET OLD_S3_ACCESS_KEY_ID OLD_S3_SECRET_ACCESS_KEY
   R2_ENDPOINT R2_REGION R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-  VCHAT_NEW_SERVER LOAD_KEY [CRON_KEY]
+  VCHAT_NEW_SERVER LOAD_KEY
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+
+import psycopg
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,18 +48,28 @@ LOAD_ORDER = [
     "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope",
     "blobs_blob", "releases_release", "releases_downloadlink", "push_notice", "sequences",
 ]
-MLS_TABLES = ["mls_group", "mls_groupmember", "mls_keypackage", "mls_envelope", "mls_delivery", "mls_waiting"]
-WAYBACK_NOTE = (
-    "A post-switch MLS write cannot be safely applied back to the old server. "
-    "MLS epochs and group secrets/ratchets live in the clients, not on either server; "
-    "the old server is stuck at its pre-cutover epoch and membership. New clients "
-    "already advanced past commits that were acknowledged and deleted on the new server "
-    "and spent one-time key packages; old-server clients never saw those epochs. Copying "
-    "new mls_group epochs/members/envelopes into the old Postgres cannot give old-server "
-    "clients the missing MLS commit/welcome state, and would put two divergent epoch "
-    "histories behind the same group id. The rows below are exported for inspection/audit; "
-    "do not reopen the old server for MLS traffic after post-switch MLS writes."
-)
+BACK_TABLES = [
+    "accounts", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage",
+    "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob",
+    "releases_release", "releases_downloadlink", "push_notice",
+]
+BACK_DELETE_ORDER = [
+    "mls_envelope", "mls_delivery", "mls_groupmember", "mls_waiting", "mls_keypackage",
+    "mls_group", "push_notice", "devices_devicelogin", "blobs_blob",
+    "releases_downloadlink", "releases_release", "devices_device",
+]
+BACK_INSERT_ORDER = [
+    "accounts", "devices_device", "devices_devicelogin", "mls_keypackage", "mls_group",
+    "mls_groupmember", "mls_delivery", "mls_envelope", "mls_waiting", "blobs_blob",
+    "releases_release", "releases_downloadlink", "push_notice",
+]
+SEQ_TABLE = {
+    "users_user_id_seq": "users_user", "devices_devicelogin_id_seq": "devices_devicelogin",
+    "mls_groupmember_id_seq": "mls_groupmember", "mls_keypackage_id_seq": "mls_keypackage",
+    "mls_envelope_id_seq": "mls_envelope", "mls_delivery_id_seq": "mls_delivery",
+    "mls_waiting_id_seq": "mls_waiting", "push_notice_id_seq": "push_notice",
+    "releases_release_id_seq": "releases_release", "releases_downloadlink_id_seq": "releases_downloadlink",
+}
 
 
 class MoveError(RuntimeError):
@@ -84,6 +100,10 @@ def state_paths(state):
         "progress": root / "load_progress.json",
         "verify": root / "verify.json",
         "finalized": root / "finalized.json",
+        "closed": root / "closed.json",
+        "back": root / "back.json",
+        "back_dry": root / "back_dry_run.json",
+        "backups": root / "backups",
     }
 
 
@@ -127,6 +147,15 @@ def http_json(method, path, body=None, headers=None, timeout=180):
     return status, parsed, text
 
 
+def http_get(path, timeout=30):
+    req = urllib.request.Request(server_url() + path, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode("utf-8", "replace")
+
+
 def load_status():
     st, js, txt = http_json("POST", "/api/_load/status", {}, {"x-load-key": load_key()})
     if st != 200 or not isinstance(js, dict):
@@ -145,7 +174,7 @@ def check_not_finalized():
 def check_finalized():
     st = load_status()
     if st.get("finalized") is not True:
-        raise MoveError("new app is not finalized; wayback is only for post-switch writes")
+        raise MoveError("new app is not finalized")
     return st
 
 
@@ -583,32 +612,62 @@ def export_latest_new(new_client, new_bucket):
         res = new_client.get_object(Bucket=new_bucket, Key="exports/latest.json")
         latest = json.loads(res["Body"].read().decode("utf-8"))
     except Exception as e:
-        raise MoveError(f"no new export found in R2 (need CRON_KEY or existing export): {e}")
+        raise MoveError(f"no new export found in R2: {e}")
+    if not isinstance(latest, dict) or latest.get("version") != 1:
+        raise MoveError("new exports/latest.json is not version 1")
     manifest_key = latest.get("manifest")
     if not isinstance(manifest_key, str) or not manifest_key.startswith("exports/"):
         raise MoveError("exports/latest.json has bad manifest key")
     res = new_client.get_object(Bucket=new_bucket, Key=manifest_key)
     manifest_raw = res["Body"].read()
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
-    if latest.get("sha256") and latest["sha256"] != manifest_sha:
-        raise MoveError("new export manifest checksum does not match latest.json")
+    if latest.get("manifest_sha256") != manifest_sha:
+        raise MoveError("new export manifest checksum does not match latest manifest_sha256")
     manifest = json.loads(manifest_raw.decode("utf-8"))
+    if manifest.get("version") != 2 or manifest.get("run") != latest.get("run") or not manifest.get("created_at"):
+        raise MoveError("new export manifest is not FORMAT.md version 2 matching latest")
     rows_by_table = {}
+    total = 0
+    seen_tables = set()
     for entry in manifest.get("tables", []):
-        table = entry["table"]
+        table = entry.get("table")
+        if not table or table in seen_tables or not isinstance(entry.get("rows"), int) or entry["rows"] < 0:
+            raise MoveError(f"new export bad table entry {table!r}")
+        seen_tables.add(table)
+        if not isinstance(entry.get("row_digest"), str) or len(entry["row_digest"]) != 64:
+            raise MoveError(f"new export table {table} missing row_digest")
         rows = []
+        piece_rows = 0
         for pc in entry.get("pieces", []):
-            obj = new_client.get_object(Bucket=new_bucket, Key=pc["key"])
+            key = pc.get("key")
+            if not isinstance(key, str) or not key.startswith(f"exports/{latest['run']}/"):
+                raise MoveError(f"new export piece key invalid {key!r}")
+            obj = new_client.get_object(Bucket=new_bucket, Key=key)
             data = obj["Body"].read()
-            if len(data) != pc.get("bytes") or hashlib.sha256(data).hexdigest() != pc.get("sha256"):
-                raise MoveError(f"new export piece checksum mismatch {pc['key']}")
+            if len(data) != pc.get("bytes") or hashlib.sha256(data).hexdigest() != pc.get("file_sha256"):
+                raise MoveError(f"new export piece checksum mismatch {key}")
             for ln in data.decode("utf-8").splitlines():
                 if ln.strip():
-                    rows.append(json.loads(ln))
-        if len(rows) != entry.get("rows"):
-            raise MoveError(f"new export table {table} rows {len(rows)} != {entry.get('rows')}")
+                    try:
+                        rows.append(json.loads(ln))
+                    except Exception as e:
+                        raise MoveError(f"new export piece {key} has invalid JSON: {e}")
+            piece_rows += len(rows) - piece_rows
+        if piece_rows != entry["rows"] or len(rows) != entry["rows"]:
+            raise MoveError(f"new export table {table} rows {len(rows)} != {entry['rows']}")
+        total += len(rows)
         rows_by_table[table] = rows
+    if manifest.get("rows") != total:
+        raise MoveError(f"new export manifest rows {manifest.get('rows')} != {total}")
     return latest, manifest, rows_by_table
+
+
+def fresh_new_export():
+    st, js, txt = http_json("POST", "/api/_load/export", {}, {"x-load-key": load_key()}, timeout=600)
+    if st != 200:
+        raise MoveError(f"new export failed: HTTP {st} {txt[:300]}")
+    new_client, new_bucket = make_s3("new")
+    return (new_client, new_bucket) + export_latest_new(new_client, new_bucket)
 
 
 def row_key(table, row):
@@ -630,148 +689,477 @@ def row_canon(table, row):
     return json.dumps(row, sort_keys=True, separators=(",", ":"))
 
 
-OLD_COLS = {
-    "accounts": ("users_user", ["id", "password", "last_login", "is_superuser", "username", "first_name", "last_name", "email", "is_staff", "is_active", "date_joined"]),
-    "push_notice": ("push_notice", ["id", "device_id", "title", "body", "created_at", "claimed_at"]),
-}
-for _t in ORDER:
-    if _t not in OLD_COLS:
-        OLD_COLS[_t] = (_t, SPECS[_t][0].split(","))
-
-
-def cmd_wayback(args, paths):
-    check_finalized()
-    if not paths["export"].exists():
-        raise MoveError("missing baseline export state; need the move state directory")
-    out = Path(args.out) if args and args.out else paths["root"] / "wayback"
-    out.mkdir(parents=True, exist_ok=True)
-    new_client, new_bucket = make_s3("new")
-    cron_key = os.environ.get("CRON_KEY", "").strip()
-    if cron_key:
-        st, js, txt = http_json(
-            "POST", "/api/_cron", {"action": "export"}, {"x-cron-key": cron_key}, timeout=300
+def old_table_columns(conn, table):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name, data_type, udt_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position",
+            (table,),
         )
-        if st != 200:
-            raise MoveError(f"new export failed: HTTP {st} {txt[:300]}")
-    latest, new_manifest, new_rows = export_latest_new(new_client, new_bucket)
-    baseline_manifest = json.loads(paths["manifest"].read_text())
-    baseline_tables = list(baseline_manifest["tables"].keys())
-    base_rows = {}
-    for table in baseline_tables:
-        p = paths["export"] / f"{table}.ndjson"
-        rows = []
-        if p.exists():
-            rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        base_rows[table] = rows
-    # Account links come from the reviewed mapping, not the old database.
-    if paths["mapping"].exists():
-        links, no_links = load_mapping(None, paths)
-        base_rows["account_links"] = sorted(links, key=lambda r: (r["issuer"], r["sub"]))
-        base_rows["account_no_link"] = [{"account_id": x} for x in sorted(set(no_links))]
-    if new_rows.get("sequences") is not None:
-        names = {r.get("name") for r in new_rows["sequences"]}
-        base_rows["sequences"] = [r for r in base_rows.get("sequences", []) if r.get("name") in names]
-    baseline_keys = {}
-    for table in set(baseline_tables) | set(new_rows.keys()):
-        base = base_rows.get(table, [])
-        bmap = {row_key(table, r): row_canon(table, r) for r in base}
-        nmap = {row_key(table, r): r for r in new_rows.get(table, [])}
-        baseline_keys[table] = set(bmap)
-        added = []
-        changed = []
-        removed = []
-        for k, row in nmap.items():
-            if k not in bmap:
-                added.append(row)
-            elif row_canon(table, row) != bmap[k]:
-                changed.append(row)
-        for k in bmap:
-            if k not in nmap:
-                removed.append(k)
-        if table in baseline_tables or new_rows.get(table):
-            rows_out = added + changed
-            if rows_out:
-                d = out / "rows" / table
-                d.mkdir(parents=True, exist_ok=True)
-                (d / "new_or_changed.ndjson").write_text(
-                    "\n".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in rows_out) + "\n",
-                    encoding="utf-8",
-                )
-            # Also shape added/changed rows for the old Postgres schema.
-            if rows_out and table in OLD_COLS:
-                old_table, old_cols = OLD_COLS[table]
-                d = out / "old_server_rows"
-                d.mkdir(parents=True, exist_ok=True)
-                with (d / f"{old_table}.ndjson").open("a", encoding="utf-8") as fh:
-                    for row in rows_out:
-                        old_row = {c: row.get(c) for c in old_cols}
-                        fh.write(json.dumps(old_row, separators=(",", ":"), ensure_ascii=False) + "\n")
-        baseline_keys[table] = {"base": bmap, "new_map": nmap, "added": added, "changed": changed, "removed": removed}
-    # Export new/changed blob and release objects from new R2.
-    objects = []
-    obj_keys = []
-    for r in baseline_keys.get("blobs_blob", {}).get("added", []) + baseline_keys.get("blobs_blob", {}).get("changed", []):
-        obj_keys.append(("blobs_blob", r, f"blobs/{r['id']}"))
-    for r in baseline_keys.get("releases_release", {}).get("added", []) + baseline_keys.get("releases_release", {}).get("changed", []):
-        obj_keys.append(("releases_release", r, r["blob_key"]))
-    seen_keys = set()
-    for table, row, key in obj_keys:
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        target = out / "objects" / key
-        target.parent.mkdir(parents=True, exist_ok=True)
-        res = new_client.get_object(Bucket=new_bucket, Key=key)
-        data = res["Body"].read()
-        target.write_bytes(data)
-        sha = hashlib.sha256(data).hexdigest()
-        if table == "releases_release" and (row.get("size") != len(data) or row.get("sha256") != sha):
-            raise MoveError(f"new release object {key} does not match its row")
-        if table == "blobs_blob" and row.get("size") != len(data):
-            raise MoveError(f"new blob object {key} size {len(data)} != row {row.get('size')}")
-        objects.append({"table": table, "key": key, "size": len(data), "sha256": sha})
-    mls_changes = {}
-    for table in MLS_TABLES:
-        info = baseline_keys.get(table)
-        if info and (info["added"] or info["changed"] or info["removed"]):
-            mls_changes[table] = {
-                "added": len(info["added"]), "changed": len(info["changed"]), "removed": len(info["removed"])
-            }
-    epoch_changed = []
-    for r in baseline_keys.get("mls_group", {}).get("added", []) + baseline_keys.get("mls_group", {}).get("changed", []):
-        epoch_changed.append({"group_id": r.get("id"), "epoch": r.get("epoch")})
-    table_report = {}
-    for table, info in baseline_keys.items():
-        if isinstance(info, dict) and "added" in info:
-            table_report[table] = {
-                "added": len(info["added"]), "changed": len(info["changed"]), "removed": len(info["removed"])
-            }
-    removed = {t: info["removed"] for t, info in baseline_keys.items() if isinstance(info, dict) and info.get("removed")}
-    report = {
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "new_export_run": latest.get("run"),
-        "tables": table_report,
-        "removed_keys_not_deleted_on_old_server": removed,
-        "objects": objects,
-        "mls_post_switch_writes": mls_changes,
-        "mls_groups_with_changed_epoch": epoch_changed,
-        "old_server_mls_rollback_safe": len(mls_changes) == 0,
-        "mls_rollback_reason": WAYBACK_NOTE if mls_changes else "",
-        "note": "Post-switch object rows are in rows/ and old-server-shaped rows in old_server_rows/; bucket objects in objects/. Nothing was changed on the old server.",
-    }
-    write_json_atomic(out / "report.json", report)
-    (out / "WAYBACK.txt").write_text(
-        "Way back export\n"
-        "===============\n"
-        "This directory contains post-switch writes from the new app for the old server:\n"
-        "- rows/<table>/new_or_changed.ndjson: object-shaped added/changed rows\n"
-        "- old_server_rows/<old_table>.ndjson: those rows shaped for old Postgres tables\n"
-        "- objects/<key>: new/changed blobs and releases copied from new R2, with SHA-256\n"
-        "- report.json: counts, removed keys (nothing is deleted on the old server), and MLS analysis\n\n"
-        + (WAYBACK_NOTE + "\n" if mls_changes else "No post-switch MLS writes were found.\n"),
-        encoding="utf-8",
+        return cur.fetchall()
+
+
+def convert_pg_value(v, data_type, col):
+    if v is None:
+        return None
+    if data_type == "uuid":
+        return str(v)
+    if data_type == "bytea":
+        return base64.b64decode(v)
+    if data_type == "boolean":
+        return bool(int(v))
+    if data_type in ("integer", "bigint", "smallint"):
+        return int(v)
+    if data_type in ("text", "character varying", "character"):
+        return str(v)
+    if data_type == "timestamp with time zone":
+        return str(v)
+    if data_type in ("jsonb", "json"):
+        return v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
+    raise MoveError(f"unsupported old PostgreSQL type {data_type} for {col}")
+
+
+def pg_insert_sql(table, cols, upsert_key=None):
+    parts = []
+    for col, dtype, _udt in cols:
+        if dtype in ("uuid",):
+            parts.append(f"%s::{dtype}")
+        elif dtype in ("timestamp with time zone",):
+            parts.append("%s::timestamptz")
+        elif dtype in ("jsonb", "json"):
+            parts.append("%s::jsonb")
+        else:
+            parts.append("%s")
+    sql = f'INSERT INTO "{table}" (' + ",".join(f'"{c[0]}"' for c in cols) + ") VALUES (" + ",".join(parts) + ")"
+    if upsert_key:
+        updates = ",".join(f'"{c[0]}" = EXCLUDED."{c[0]}"' for c in cols if c[0] != upsert_key)
+        sql += f' ON CONFLICT ("{upsert_key}") DO UPDATE SET {updates}'
+    return sql
+
+
+def pg_dump_tool():
+    if os.environ.get("PG_DUMP"):
+        return os.environ["PG_DUMP"]
+    if os.environ.get("PG_BIN"):
+        cand = Path(os.environ["PG_BIN"]) / "pg_dump"
+        if cand.exists():
+            return str(cand)
+    installed = sorted(Path.home().glob(".local/share/mise/installs/postgres/*/bin/pg_dump"))
+    if installed:
+        return str(installed[-1])
+    w = shutil.which("pg_dump")
+    if w:
+        return w
+    raise MoveError("pg_dump not found; set PG_BIN or PG_DUMP")
+
+
+def dump_old_database(db_url, paths):
+    backups = paths["backups"]
+    backups.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dump_path = backups / f"old-postgres-{stamp}.dump"
+    res = subprocess.run(
+        [pg_dump_tool(), "--format=custom", "--no-owner", "--no-privileges", "--file", str(dump_path), db_url],
+        capture_output=True, text=True,
     )
-    log(f"wayback: exported {len(list((out / 'rows').rglob('*.ndjson')))} row files, {len(objects)} objects to {out}; mls_safe={report['old_server_mls_rollback_safe']}")
+    if res.returncode != 0 or not dump_path.exists() or dump_path.stat().st_size == 0:
+        raise MoveError(f"pg_dump failed: {res.stderr[-500:]}")
+    return dump_path
+
+
+def read_old_account_state(db_url):
+    with psycopg.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, username, email FROM users_user ORDER BY id")
+            old_users = {int(r[0]): {"username": r[1], "email": r[2]} for r in cur.fetchall()}
+            social_ids = set()
+            cur.execute("SELECT to_regclass('socialaccount_socialaccount')")
+            has_social = cur.fetchone()[0] is not None
+            if has_social:
+                cur.execute("SELECT DISTINCT user_id FROM socialaccount_socialaccount")
+                social_ids = {int(r[0]) for r in cur.fetchall() if r[0] is not None}
+    return old_users, social_ids, has_social
+
+
+def required_back_objects(new_rows):
+    objects = {}
+    for row in new_rows.get("blobs_blob", []):
+        key = f"blobs/{row['id']}"
+        objects[key] = {"table": "blobs_blob", "row": row, "size": int(row["size"]), "sha256": None}
+    for row in new_rows.get("releases_release", []):
+        key = row["blob_key"]
+        prev = objects.get(key)
+        size = int(row["size"])
+        sha = str(row["sha256"])
+        if prev and (prev["size"] != size or (prev["sha256"] is not None and prev["sha256"] != sha)):
+            raise MoveError(f"new export has conflicting rows for object {key}")
+        objects[key] = {"table": "releases_release", "row": row, "size": size, "sha256": sha}
+    return objects
+
+
+def back_account_plan(new_rows, old_users, social_ids):
+    new_accounts = new_rows.get("accounts", [])
+    new_ids = {int(r["id"]) for r in new_accounts}
+    old_ids = set(old_users)
+    removed = sorted(old_ids - new_ids)
+    added = [r for r in new_accounts if int(r["id"]) not in old_ids]
+    no_old_link = []
+    links_by_account = {}
+    for lr in new_rows.get("account_links", []):
+        links_by_account.setdefault(int(lr["account_id"]), []).append({"issuer": lr["issuer"], "sub": lr["sub"]})
+    for r in new_accounts:
+        uid = int(r["id"])
+        if uid not in social_ids:
+            no_old_link.append({"id": uid, "username": r["username"], "email": r.get("email", "")})
+    return {
+        "old_accounts": len(old_ids),
+        "new_accounts": len(new_ids),
+        "added_accounts": [
+            {"id": int(r["id"]), "username": r["username"], "email": r.get("email", ""), "links": links_by_account.get(int(r["id"]), [])}
+            for r in added
+        ],
+        "removed_accounts_in_new_state": removed,
+        "accounts_without_old_pocketid_socialaccount": no_old_link,
+        "note": (
+            "Old users keep their ids and old allauth Pocket ID socialaccount rows, so they still sign in on the old web UI. "
+            "Accounts created after the move have users_user rows restored (device tokens work) but no old Pocket ID "
+            "socialaccount; they cannot sign in on the old web UI until manually linked there. They are listed here."
+        ),
+    }
+
+
+def back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket):
+    old_users, social_ids, has_social = read_old_account_state(db_url)
+    acct = back_account_plan(new_rows, old_users, social_ids)
+    old_objects = {o["key"]: o for o in s3_list(old_client, old_bucket)}
+    required = required_back_objects(new_rows)
+    copy_needed = []
+    size_conflicts = []
+    present = 0
+    for key, info in sorted(required.items()):
+        old = old_objects.get(key)
+        if old is None:
+            copy_needed.append(key)
+        elif old["size"] != info["size"]:
+            size_conflicts.append({"key": key, "old_size": old["size"], "new_size": info["size"]})
+        else:
+            present += 1
+    if size_conflicts:
+        raise MoveError(f"old Spaces has conflicting object sizes for keys: {size_conflicts[:10]}")
+    if acct["removed_accounts_in_new_state"]:
+        raise MoveError(f"new state is missing old account ids {acct['removed_accounts_in_new_state']}; back refuses (no merge)")
+    return {
+        "accounts": acct,
+        "tables": {t: len(new_rows.get(t, [])) for t in BACK_TABLES},
+        "sequences": new_rows.get("sequences", []),
+        "objects_required": len(required),
+        "objects_already_present_same_size": present,
+        "objects_to_copy": copy_needed,
+        "objects_to_copy_count": len(copy_needed),
+        "objects_in_old_bucket_before": len(old_objects),
+    }
+
+
+def replace_old_database(db_url, new_rows):
+    with psycopg.connect(db_url, autocommit=False) as conn:
+        try:
+            with conn.cursor() as cur:
+                # Validate every old table and column before deleting anything.
+                meta = {}
+                for table in BACK_TABLES:
+                    old_table = "users_user" if table == "accounts" else table
+                    cols = old_table_columns(conn, old_table)
+                    if not cols:
+                        raise MoveError(f"old database table {old_table} is missing")
+                    rows = new_rows.get(table, [])
+                    if rows:
+                        keys = set(rows[0].keys())
+                        missing = [c[0] for c in cols if c[0] not in keys]
+                        if missing:
+                            raise MoveError(f"old table {old_table} columns not in new export: {missing}")
+                    meta[table] = (old_table, cols)
+
+                cur.execute("SELECT id FROM users_user ORDER BY id")
+                old_user_ids = {int(r[0]) for r in cur.fetchall()}
+                new_user_rows = new_rows.get("accounts", [])
+                new_user_ids = {int(r["id"]) for r in new_user_rows}
+                if old_user_ids - new_user_ids:
+                    raise MoveError(f"old accounts missing in new state: {sorted(old_user_ids - new_user_ids)}")
+                if not new_user_rows:
+                    raise MoveError("new export has no accounts")
+
+                # Delete/replace every vChat-owned old table in FK-safe order.
+                for table in BACK_DELETE_ORDER:
+                    old_table = "users_user" if table == "accounts" else table
+                    cur.execute(f'DELETE FROM "{old_table}"')
+                # Users_user is shared with allauth: keep old socialaccount FKs intact,
+                # upsert existing ids and insert new accounts.
+                user_table, user_cols = meta["accounts"]
+                user_sql = pg_insert_sql(user_table, user_cols, upsert_key="id")
+                user_params = []
+                for row in new_user_rows:
+                    user_params.append(tuple(convert_pg_value(row.get(c), dt, c) for c, dt, _ in user_cols))
+                cur.executemany(user_sql, user_params)
+
+                for table in BACK_INSERT_ORDER:
+                    if table == "accounts":
+                        continue
+                    old_table, cols = meta[table]
+                    rows = new_rows.get(table, [])
+                    if not rows:
+                        continue
+                    sql = pg_insert_sql(old_table, cols)
+                    params = []
+                    for row in rows:
+                        params.append(tuple(convert_pg_value(row.get(c), dt, c) for c, dt, _ in cols))
+                    cur.executemany(sql, params)
+
+                # Raise/replace the old Postgres sequences from the new object's sequences.
+                cur.execute("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
+                old_seqs = {r[0] for r in cur.fetchall()}
+                seq_report = []
+                for seq in new_rows.get("sequences", []):
+                    name = seq["name"]
+                    if name not in old_seqs:
+                        raise MoveError(f"old database has no sequence {name}")
+                    table = SEQ_TABLE.get(name)
+                    if table is None:
+                        continue
+                    max_id = 0
+                    if table in BACK_TABLES:
+                        old_table = "users_user" if table == "accounts" else table
+                        cur.execute(f'SELECT COALESCE(MAX(id), 0) FROM "{old_table}"')
+                        max_id = int(cur.fetchone()[0])
+                    new_last = int(seq["last_value"])
+                    new_called = bool(int(seq["is_called"]))
+                    new_next = new_last + 1 if new_called else new_last
+                    target_next = max(new_next, max_id + 1)
+                    if target_next <= 1:
+                        cur.execute("SELECT setval(%s::regclass, 1, false)", (name,))
+                    else:
+                        cur.execute("SELECT setval(%s::regclass, %s, true)", (name, target_next - 1))
+                    seq_report.append({"name": name, "table": table, "max_id": max_id, "next": target_next})
+            conn.commit()
+            return seq_report
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def s3_object_to_temp(client, bucket, key, tmpdir):
+    tmp = tempfile.NamedTemporaryFile(prefix="back-", dir=str(tmpdir) if tmpdir else None, delete=False)
+    tmp_path = tmp.name
+    h = hashlib.sha256()
+    n = 0
+    try:
+        res = client.get_object(Bucket=bucket, Key=key)
+        body = res["Body"]
+        with open(tmp_path, "wb") as fh:
+            while True:
+                chunk = body.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                fh.write(chunk)
+                n += len(chunk)
+        body.close()
+        ctype = str(res.get("ContentType") or "application/octet-stream")
+        return tmp_path, n, h.hexdigest(), ctype
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def old_head(client, bucket, key):
+    try:
+        res = client.head_object(Bucket=bucket, Key=key)
+        return int(res["ContentLength"])
+    except Exception as e:
+        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise MoveError(f"old Spaces head {key} failed: {e}")
+
+
+def copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required, tmpdir):
+    copied = []
+    verified_existing = []
+    for key, info in sorted(required.items()):
+        tmp_path = None
+        try:
+            tmp_path, new_size, new_sha, ctype = s3_object_to_temp(new_client, new_bucket, key, tmpdir)
+            if new_size != info["size"]:
+                raise MoveError(f"new object {key} size {new_size} != row {info['size']}")
+            if info["sha256"] is not None and new_sha != info["sha256"]:
+                raise MoveError(f"new object {key} sha256 {new_sha} != row {info['sha256']}")
+            old_size = old_head(old_client, old_bucket, key)
+            if old_size is not None:
+                old_tmp, got_size, got_sha, _ = s3_object_to_temp(old_client, old_bucket, key, tmpdir)
+                try:
+                    if got_size != new_size or got_sha != new_sha:
+                        raise MoveError(f"old Spaces object {key} differs from new object; refusing to overwrite")
+                finally:
+                    os.unlink(old_tmp)
+                verified_existing.append(key)
+                continue
+            with open(tmp_path, "rb") as fh:
+                old_client.put_object(Bucket=old_bucket, Key=key, Body=fh, ContentLength=new_size, ContentType=ctype)
+            old_tmp, got_size, got_sha, _ = s3_object_to_temp(old_client, old_bucket, key, tmpdir)
+            try:
+                if got_size != new_size or got_sha != new_sha:
+                    raise MoveError(f"old Spaces copy checksum mismatch for {key}")
+            finally:
+                os.unlink(old_tmp)
+            copied.append({"key": key, "size": new_size, "sha256": new_sha})
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+    return {"copied": copied, "already_present_verified": verified_existing}
+
+
+def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before):
+    errors = []
+    table_report = {}
+    with Snapshot(db_url) as snap:
+        for table in ORDER:
+            old_count, old_digest = snap.table_digest(table)
+            rows = new_rows.get(table, [])
+            new_digest = table_digest(rows, spec_pairs(table))
+            table_report[table] = {"rows": old_count, "digest": old_digest}
+            if old_count != len(rows) or old_digest != new_digest:
+                errors.append(f"{table}: old DB rows={old_count} digest={old_digest} != new state rows={len(rows)} digest={new_digest}")
+        old_seq = {r["name"]: r for r in snap.sequences()}
+        seq_report = []
+        for seq in new_rows.get("sequences", []):
+            name = seq["name"]
+            table = SEQ_TABLE.get(name)
+            if table is None:
+                continue
+            if name not in old_seq:
+                errors.append(f"sequence {name} missing in old DB")
+                continue
+            old = old_seq[name]
+            old_next = int(old["last_value"]) + (1 if int(old["is_called"]) else 0)
+            max_id = 0
+            if table in BACK_TABLES:
+                old_table = "users_user" if table == "accounts" else table
+                with snap.conn.cursor() as cur:
+                    cur.execute(f'SELECT COALESCE(MAX(id), 0) FROM "{old_table}"')
+                    max_id = int(cur.fetchone()[0])
+            new_last = int(seq["last_value"])
+            new_called = int(seq["is_called"])
+            new_next = new_last + 1 if new_called else new_last
+            expected_next = max(new_next, max_id + 1)
+            seq_report.append({"name": name, "old_next": old_next, "expected_next": expected_next})
+            if old_next != expected_next:
+                errors.append(f"sequence {name}: old next={old_next} expected={expected_next}")
+    required = required_back_objects(new_rows)
+    obj_report = []
+    for key, info in sorted(required.items()):
+        new_tmp = None
+        old_tmp = None
+        try:
+            new_tmp, new_size, new_sha, _ = s3_object_to_temp(new_client, new_bucket, key, None)
+        except Exception as e:
+            errors.append(f"new R2 missing/unreadable {key}: {e}")
+            if new_tmp:
+                try: os.unlink(new_tmp)
+                except FileNotFoundError: pass
+            continue
+        if new_tmp:
+            try: os.unlink(new_tmp)
+            except FileNotFoundError: pass
+        if new_size != info["size"] or (info["sha256"] is not None and new_sha != info["sha256"]):
+            errors.append(f"new R2 {key} size/sha {new_size}/{new_sha} != row {info['size']}/{info['sha256']}")
+        try:
+            old_tmp, old_size, old_sha, _ = s3_object_to_temp(old_client, old_bucket, key, None)
+        except Exception as e:
+            errors.append(f"old Spaces missing/unreadable {key}: {e}")
+            if old_tmp:
+                try: os.unlink(old_tmp)
+                except FileNotFoundError: pass
+            continue
+        if old_tmp:
+            try: os.unlink(old_tmp)
+            except FileNotFoundError: pass
+        if old_size != new_size or old_sha != new_sha:
+            errors.append(f"object mismatch both ways {key}: new {new_size}/{new_sha} old {old_size}/{old_sha}")
+        obj_report.append({"key": key, "size": new_size, "sha256": new_sha})
+    old_now = {o["key"]: o for o in s3_list(old_client, old_bucket)}
+    for key, size in old_keys_before.items():
+        if key not in old_now:
+            errors.append(f"old Spaces key was deleted during back: {key}")
+        elif old_now[key]["size"] != size:
+            errors.append(f"old Spaces key size changed during back: {key}")
+    if errors:
+        raise MoveError("back verification failed:\n  - " + "\n  - ".join(errors))
+    return {"tables": table_report, "sequences": seq_report, "objects": obj_report, "old_bucket_keys_preserved": len(old_keys_before)}
+
+
+def cmd_close(args, paths):
+    st = load_status()
+    if st.get("finalized") is not True:
+        raise MoveError("new app is not finalized; close is only for an open app")
+    code, js, txt = http_json("POST", "/api/_load/close", {}, {"x-load-key": load_key()})
+    if code != 200 or not isinstance(js, dict) or js.get("closed") is not True:
+        raise MoveError(f"close failed: HTTP {code} {txt[:300]}")
+    st2 = load_status()
+    if st2.get("finalized") is not True or st2.get("closed") is not True:
+        raise MoveError(f"close did not stick: {st2!r}")
+    pub_status, pub_headers, pub_text = http_get("/api/me")
+    if pub_status != 503 or pub_headers.get("retry-after") != "60":
+        raise MoveError(f"public route not closed after close: {pub_status} {pub_headers} {pub_text[:100]}")
+    write_json_atomic(paths["closed"], {"closed_at": datetime.now(timezone.utc).isoformat(), "public_status": pub_status})
+    log("closed: public routes 503 with Retry-After, scheduled jobs and push disabled")
+
+
+def cmd_back(args, paths):
+    st = load_status()
+    if st.get("finalized") is not True or st.get("closed") is not True:
+        raise MoveError("back requires an open, then closed new app (run close first)")
+    db_url = require_env("SOURCE_DATABASE_URL", "DATABASE_URL")
+    new_client, new_bucket, latest, manifest, new_rows = fresh_new_export()
+    old_client, old_bucket = make_s3("old")
+    plan = back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket)
+    if args.dry_run:
+        report = {"dry_run": True, "new_export_run": latest.get("run"), **plan}
+        write_json_atomic(paths["back_dry"], report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        log(f"back dry-run: {plan['accounts']['new_accounts']} accounts, {plan['objects_to_copy_count']} objects to copy, "
+            f"{len(plan['accounts']['added_accounts'])} accounts created after the old snapshot")
+        return
+    old_keys_before = {o["key"]: o["size"] for o in s3_list(old_client, old_bucket)}
+    dump_path = dump_old_database(db_url, paths)
+    log(f"back: saved old Postgres dump {dump_path}")
+    seq_report = replace_old_database(db_url, new_rows)
+    log(f"back: replaced old Postgres tables and raised {len(seq_report)} sequences in one transaction")
+    objects_report = copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required_back_objects(new_rows), paths["root"])
+    log(f"back: copied {len(objects_report['copied'])} new objects to Spaces, verified {len(objects_report['already_present_verified'])} existing; nothing deleted")
+    verification = verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before)
+    report = {
+        "back_at": datetime.now(timezone.utc).isoformat(),
+        "dump": str(dump_path),
+        "new_export_run": latest.get("run"),
+        "accounts": plan["accounts"],
+        "tables": verification["tables"],
+        "sequences": verification["sequences"],
+        "objects": objects_report,
+        "object_count_verified_both_ways": len(verification["objects"]),
+        "old_bucket_keys_preserved": verification["old_bucket_keys_preserved"],
+    }
+    write_json_atomic(paths["back"], report)
+    log(f"back verified both ways: {len(verification['tables'])} tables, {len(verification['sequences'])} sequences, "
+        f"{len(verification['objects'])} objects; old Spaces keys preserved {verification['old_bucket_keys_preserved']}; "
+        f"old server may start")
+    if plan["accounts"]["added_accounts"]:
+        log("accounts created after the move (old web sign-in needs manual Pocket ID socialaccount): " +
+            ", ".join(f"{a['username']}(id={a['id']})" for a in plan["accounts"]["added_accounts"]))
 
 
 class Args:
@@ -781,6 +1169,7 @@ class Args:
         self.phase = None
         self.mapping = None
         self.out = None
+        self.dry_run = False
         i = 1
         while i < len(argv):
             a = argv[i]
@@ -796,6 +1185,8 @@ class Args:
             elif a == "--out":
                 i += 1
                 self.out = argv[i]
+            elif a == "--dry-run":
+                self.dry_run = True
             else:
                 raise MoveError(f"unknown argument {a}")
             i += 1
@@ -824,8 +1215,10 @@ def main(argv=None):
             cmd_finalize(args, paths)
         elif cmd == "status":
             cmd_status(args, paths)
-        elif cmd == "wayback":
-            cmd_wayback(args, paths)
+        elif cmd == "close":
+            cmd_close(args, paths)
+        elif cmd == "back":
+            cmd_back(args, paths)
         else:
             raise MoveError(f"unknown command {cmd}")
         return 0

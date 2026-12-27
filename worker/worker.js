@@ -603,6 +603,8 @@ async function recordScheduledJob(env, ctx, nowMs, job, ok, status, error) {
 
 async function runScheduled(event, env, ctx, opts = {}) {
 	const nowMs = opts.nowMs ?? (event && event.scheduledTime) ?? Date.now();
+	const state = await loadState(env, ctx);
+	if (state.ok && state.closed) return { ok: true, closed: true, failed: [], jobs: [] };
 	const jobs = event && event.cron === "0 3 * * *" ? ["prune", "cleanup", "export", "alarm"] : ["alarm"];
 	const results = [];
 	const failed = [];
@@ -655,7 +657,7 @@ function gateExempt(path) {
 	if (path.startsWith("/api/_load/") || path.startsWith("/api/_cron") || path.startsWith("/api/_ops") || path.startsWith("/api/_inside") || path.startsWith("/api/_test")) return true;
 	return false;
 }
-async function loadFinalized(env, ctx) {
+async function loadState(env, ctx) {
 	const now = Date.now();
 	const headers = {
 		"x-load-key": env.LOAD_KEY ?? "",
@@ -663,22 +665,21 @@ async function loadFinalized(env, ctx) {
 		"x-vchat-now-ms": String(now),
 		"x-vchat-request-id": crypto.randomUUID(),
 	};
-	const res = await app.fetch(new Request("http://vchat/api/_load/status", { method: "POST", headers }), env, ctx);
-	if (res.status !== 200) return false;
 	try {
+		const res = await app.fetch(new Request("http://vchat/api/_load/status", { method: "POST", headers }), env, ctx);
+		if (res.status !== 200) return { ok: false, finalized: false, closed: false };
 		const v = await res.json();
-		return v && v.finalized === true;
-	} catch { return false; }
+		return { ok: true, finalized: v?.finalized === true, closed: v?.closed === true };
+	} catch { return { ok: false, finalized: false, closed: false }; }
 }
 
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		if (request.method !== "OPTIONS" && !gateExempt(url.pathname)) {
-			let finalized = false;
-			try { finalized = await loadFinalized(env, ctx); } catch { finalized = false; }
-			if (!finalized) {
-				const closed = new Response(JSON.stringify({ error: "loading" }), {
+			const state = await loadState(env, ctx);
+			if (!state.ok || !state.finalized || state.closed) {
+				const closed = new Response(JSON.stringify({ error: state.closed ? "closed" : "loading" }), {
 					status: 503,
 					headers: { "content-type": "application/json", "retry-after": "60", "cache-control": "no-store" },
 				});

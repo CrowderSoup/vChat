@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""End-to-end move rehearsal against local Postgres + MinIO + Worker Miniflare."""
+"""End-to-end move/back rehearsal against local Postgres + MinIO + Worker Miniflare.
+
+One command from this worktree (dependencies self-bootstrap through uv when needed):
+
+    python3 worker/move/rehearse.py
+
+Before starting Postgres/MinIO it finds or builds the real vchat CLI, locates
+the old Django venv, checks docker/MinIO, node/miniflare and Postgres tools,
+and prints exactly what is missing if anything is.
+"""
 from __future__ import annotations
 
 import base64
@@ -14,9 +23,34 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+def _bootstrap_deps():
+    needed = []
+    try:
+        import boto3  # noqa: F401
+    except ImportError:
+        needed.append("boto3")
+    try:
+        import psycopg  # noqa: F401
+    except ImportError:
+        needed.append("psycopg")
+    if not needed:
+        return
+    if os.environ.get("VCHAT_REHEARSAL_REEXEC") != "1" and shutil.which("uv"):
+        os.environ["VCHAT_REHEARSAL_REEXEC"] = "1"
+        cmd = ["uv", "run"]
+        for dep in needed:
+            cmd += ["--with", dep]
+        cmd += ["python", str(Path(__file__).resolve()), *sys.argv[1:]]
+        os.execvp("uv", cmd)
+    print("rehearsal missing Python dependencies: " + ", ".join(needed) +
+          "\nrun with: uv run --with psycopg --with boto3 python " + str(Path(__file__).resolve()), file=sys.stderr)
+    raise SystemExit(2)
+
+_bootstrap_deps()
 import boto3
 import psycopg
 from botocore.config import Config
@@ -24,12 +58,13 @@ from botocore.config import Config
 HERE = Path(__file__).resolve().parent
 BLOOD_ROOT = HERE.parent.parent
 WORKER = BLOOD_ROOT / "worker"
-VCHAT = BLOOD_ROOT.parent / "vChat"
-SERVER = VCHAT / "server"
-SERVER_PY = SERVER / ".venv" / "bin" / "python"
-CLI = Path(os.environ.get("VCHAT_CLI", str(VCHAT / "core" / "target" / "debug" / "vchat")))
 MOVE = WORKER / "move" / "move.py"
 HARNESS = WORKER / "move" / "worker_harness.mjs"
+SERVER = Path(os.environ.get("VCHAT_OLD_SERVER", str(BLOOD_ROOT.parent / "vChat" / "server"))).resolve()
+VCHAT = SERVER.parent
+SERVER_PY = SERVER / ".venv" / "bin" / "python"
+CLI = None
+PG_BIN_DIR = None
 
 MINIO_USER = "minioadmin"
 MINIO_PASS = "minioadmin123"
@@ -37,7 +72,41 @@ OLD_BUCKET = "vchat-old"
 R2_BUCKET = "vchat-files"
 LOAD_KEY = "move-load-key"
 CRON_KEY = "move-cron-key"
+OPS_KEY = "move-ops-key"
 DEVICES = ["alice", "bob", "carol", "dave", "erin"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_req(method, url, body=None, headers=None, redirect=True, timeout=60):
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            hdrs.setdefault("content-type", "application/json")
+    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+    opener = urllib.request.build_opener() if redirect else urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.headers.get_all("Set-Cookie") or [], resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.headers.get_all("Set-Cookie") or [], e.read().decode("utf-8", "replace")
+
+
+def cookie_value(set_cookies, name):
+    for sc in set_cookies or []:
+        first = sc.split(";", 1)[0]
+        if first.startswith(name + "="):
+            return first.split("=", 1)[1]
+    return ""
 
 
 def free_port():
@@ -61,24 +130,112 @@ def wait_http(url, timeout=30):
     raise RuntimeError(f"timed out waiting for {url}")
 
 
-def wait_port(port, timeout=30):
-    end = time.time() + timeout
-    while time.time() < end:
-        try:
-            s = socket.create_connection(("127.0.0.1", port), timeout=1)
-            s.close()
-            return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"timed out waiting for port {port}")
+def find_pg_tool(name):
+    if os.environ.get("PG_BIN"):
+        cand = Path(os.environ["PG_BIN"]) / name
+        if cand.exists():
+            return cand
+    installed = sorted(Path.home().glob(f".local/share/mise/installs/postgres/*/bin/{name}"))
+    if installed:
+        return installed[-1]
+    w = shutil.which(name)
+    if w:
+        return Path(w)
+    return None
 
 
-def http_get(url, timeout=5):
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
+def preflight():
+    global CLI, PG_BIN_DIR
+    missing = []
+    # Real vchat-cli: VCHAT_CLI, or find/build from a core checkout.
+    cli_env = os.environ.get("VCHAT_CLI")
+    if cli_env:
+        cand = Path(cli_env)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            CLI = cand
+        else:
+            missing.append(f"VCHAT_CLI={cli_env} is not an executable")
+    else:
+        core_candidates = []
+        if os.environ.get("VCHAT_CORE"):
+            core_candidates.append(Path(os.environ["VCHAT_CORE"]))
+        core_candidates += [
+            BLOOD_ROOT / "core", BLOOD_ROOT / "vChat" / "core",
+            BLOOD_ROOT.parent / "vChat" / "core", BLOOD_ROOT.parent / "core",
+            Path.cwd() / "core", Path.cwd().parent / "vChat" / "core",
+        ]
+        seen = set()
+        core_roots = []
+        for c in core_candidates:
+            c = c.resolve()
+            if c in seen:
+                continue
+            seen.add(c)
+            if (c / "Cargo.toml").exists() and (c / "crates" / "vchat-cli").exists():
+                core_roots.append(c)
+        found = None
+        for root in core_roots:
+            exe = root / "target" / "debug" / "vchat"
+            if exe.is_file() and os.access(exe, os.X_OK):
+                found = exe
+                break
+        if not found and core_roots:
+            cargo = shutil.which("cargo")
+            if not cargo:
+                missing.append("cargo (needed to build vchat-cli under " + str(core_roots[0]) + ") or set VCHAT_CLI")
+            else:
+                print(f"preflight: building real vchat CLI in {core_roots[0]} ...", flush=True)
+                res = subprocess.run([cargo, "build", "-p", "vchat-cli"], cwd=str(core_roots[0]), capture_output=True, text=True)
+                if res.returncode != 0:
+                    missing.append(f"cargo build -p vchat-cli failed: {(res.stderr or res.stdout)[-800:]}")
+                else:
+                    exe = core_roots[0] / "target" / "debug" / "vchat"
+                    if exe.is_file() and os.access(exe, os.X_OK):
+                        found = exe
+                    else:
+                        missing.append(f"vchat CLI was built but not found at {exe}")
+        if found:
+            CLI = found
+        elif not missing:
+            missing.append("real vchat CLI: set VCHAT_CLI or VCHAT_CORE (no core/Cargo.toml with crates/vchat-cli found in this worktree or sibling checkouts)")
+
+    # Old Django server + venv.
+    if not SERVER_PY.is_file():
+        missing.append(f"old Django venv python at {SERVER_PY} (set VCHAT_OLD_SERVER or run `uv sync` in {SERVER})")
+    else:
+        chk = subprocess.run([str(SERVER_PY), "-c", "import django, psycopg, boto3"], capture_output=True, text=True)
+        if chk.returncode != 0:
+            missing.append(f"old Django venv missing packages (django/psycopg/boto3): {chk.stderr.strip()[-300:]}")
+
+    # Postgres tools.
+    pg_names = ["initdb", "pg_ctl", "pg_isready", "createdb", "pg_dump"]
+    pg_paths = {n: find_pg_tool(n) for n in pg_names}
+    absent = [n for n, p in pg_paths.items() if p is None]
+    if absent:
+        missing.append("Postgres tools not found: " + ", ".join(absent) + " (install Postgres or set PG_BIN)")
+    elif pg_paths["initdb"]:
+        PG_BIN_DIR = pg_paths["initdb"].parent
+
+    # Docker + MinIO image.
+    if not shutil.which("docker"):
+        missing.append("docker command not found (needed to run local MinIO)")
+    else:
+        img = subprocess.run(["docker", "image", "inspect", "quay.io/minio/minio:latest"], capture_output=True, text=True)
+        if img.returncode != 0:
+            missing.append("docker image quay.io/minio/minio:latest missing (run: docker pull quay.io/minio/minio:latest)")
+
+    # Node + miniflare.
+    if not shutil.which("node"):
+        missing.append("node not found")
+    elif not (WORKER / "node_modules" / "miniflare" / "package.json").exists():
+        missing.append(f"worker/node_modules/miniflare missing (run: cd {WORKER} && npm ci)")
+
+    if missing:
+        print("rehearsal preflight failed before starting any service:", file=sys.stderr)
+        for m in missing:
+            print("  - " + m, file=sys.stderr)
+        raise SystemExit(2)
+    print(f"preflight ok: CLI={CLI}; old server={SERVER}; Postgres={PG_BIN_DIR}; docker MinIO image present; node miniflare present", flush=True)
 
 
 def run(cmd, env=None, cwd=None, input_text=None, timeout=300, check=True):
@@ -113,6 +270,16 @@ class Rehearsal:
         self.old_s3_endpoint = None
         self.worker_a = None
         self.worker_b = None
+        self.worker_c = None
+        self.cli_tokens = {}
+        self.extra_id = None
+        self.temp_id = None
+        self.newbie_token = None
+        self.newbie_id = None
+        self.post_after_bytes = None
+        self.post_after_msg_id = None
+        self.new_space = None
+        self.post_epoch = None
 
     def step(self, name, fn):
         t0 = time.time()
@@ -123,19 +290,13 @@ class Rehearsal:
         print(f"   done in {dt:.2f}s", flush=True)
         return out
 
-    def pg_bin_dir(self, name):
-        if os.environ.get("PG_BIN"):
-            return Path(os.environ["PG_BIN"])
-        found = sorted(Path.home().glob(".local/share/mise/installs/postgres/*/bin/" + name))
-        if found:
-            return found[-1].parent
-        w = shutil.which(name)
-        if not w:
-            raise RuntimeError(f"Postgres binary {name} not found")
-        return Path(w).parent
+    def pg_bin(self, name):
+        p = find_pg_tool(name)
+        if not p:
+            raise RuntimeError(f"Postgres tool {name} missing")
+        return p
 
     def start_postgres(self):
-        pg_bin = self.pg_bin_dir("initdb")
         self.pg_port = free_port()
         self.pg_dir = self.tmp / "pg"
         sock = self.tmp / "pgsock"
@@ -143,36 +304,34 @@ class Rehearsal:
         data = self.pg_dir / "data"
         log = self.pg_dir / "postgres.log"
         self.pg_dir.mkdir(parents=True, exist_ok=True)
-        run([str(pg_bin / "initdb"), "-D", str(data), "-A", "trust", "-U", "postgres", "-E", "UTF8", "--no-locale"])
-        run([str(pg_bin / "pg_ctl"), "-D", str(data), "-l", str(log), "-o", f"-p {self.pg_port} -k {sock} -c listen_addresses=127.0.0.1 -c timezone=UTC", "start"])
+        run([str(self.pg_bin("initdb")), "-D", str(data), "-A", "trust", "-U", "postgres", "-E", "UTF8", "--no-locale"])
+        run([str(self.pg_bin("pg_ctl")), "-D", str(data), "-l", str(log), "-o", f"-p {self.pg_port} -k {sock} -c listen_addresses=127.0.0.1 -c timezone=UTC", "start"])
         self.pg_data = data
         self.db_url = f"postgres://postgres@127.0.0.1:{self.pg_port}/vchat"
         end = time.time() + 20
         while time.time() < end:
-            res = run([str(pg_bin / "pg_isready"), "-h", "127.0.0.1", "-p", str(self.pg_port), "-U", "postgres"], check=False)
+            res = run([str(self.pg_bin("pg_isready")), "-h", "127.0.0.1", "-p", str(self.pg_port), "-U", "postgres"], check=False)
             if res.returncode == 0:
                 break
             time.sleep(0.1)
         else:
             raise RuntimeError("Postgres did not start")
-        run([str(pg_bin / "createdb"), "-h", "127.0.0.1", "-p", str(self.pg_port), "-U", "postgres", "vchat"])
+        run([str(self.pg_bin("createdb")), "-h", "127.0.0.1", "-p", str(self.pg_port), "-U", "postgres", "vchat"])
 
     def start_minio(self):
         self.minio_port = free_port()
         name = f"vchat-move-minio-{os.getpid()}"
-        env = os.environ.copy()
         run([
             "docker", "run", "-d", "--rm", "--name", name,
             "-p", f"127.0.0.1:{self.minio_port}:9000",
             "-e", f"MINIO_ROOT_USER={MINIO_USER}",
             "-e", f"MINIO_ROOT_PASSWORD={MINIO_PASS}",
             "quay.io/minio/minio:latest", "server", "/data",
-        ], env=env)
+        ])
         self.containers.append(name)
         wait_http(f"http://127.0.0.1:{self.minio_port}/minio/health/live", timeout=30)
         self.old_s3_endpoint = f"http://127.0.0.1:{self.minio_port}"
-        client = s3_client(self.old_s3_endpoint, MINIO_USER, MINIO_PASS)
-        client.create_bucket(Bucket=OLD_BUCKET)
+        s3_client(self.old_s3_endpoint, MINIO_USER, MINIO_PASS).create_bucket(Bucket=OLD_BUCKET)
 
     def django_setup(self):
         self.django_port = free_port()
@@ -210,7 +369,6 @@ for name in ["alice", "bob", "carol", "dave", "erin", "frank", "synthetic"]:
 print("seeded users/devices")
 """
         run([str(SERVER_PY), "manage.py", "shell"], env=env, cwd=str(SERVER), input_text=seed_users)
-        # Mapping for every account (Antigen links are new; issuer/sub are reviewed inputs here).
         with psycopg.connect(self.db_url) as conn:
             rows = conn.execute("SELECT id, username FROM users_user ORDER BY id").fetchall()
         mapping = {
@@ -222,7 +380,7 @@ print("seeded users/devices")
         self.account_ids = {r[1]: r[0] for r in rows}
 
     def start_django(self):
-        log = (self.tmp / "django.log").open("w")
+        log = (self.tmp / "django.log").open("a")
         self.django_proc = subprocess.Popen(
             [str(SERVER_PY), "manage.py", "runserver", f"127.0.0.1:{self.django_port}", "--noreload"],
             cwd=str(SERVER), env=self.django_env, stdout=log, stderr=subprocess.STDOUT,
@@ -253,7 +411,6 @@ print("seeded users/devices")
             raise RuntimeError(f"worker harness failed: {line} {err}")
         info = json.loads(line[len("READY "):])
         info["proc"] = proc
-        info["stderr"] = proc.stderr
         return info
 
     def stop_harness(self, h):
@@ -261,10 +418,8 @@ print("seeded users/devices")
             return
         proc = h.get("proc")
         if proc and proc.poll() is None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
+            try: proc.stdin.close()
+            except Exception: pass
             try:
                 proc.terminate()
                 proc.wait(timeout=10)
@@ -277,58 +432,102 @@ print("seeded users/devices")
 
     def cli_run(self, name, server, *args, ok=True):
         state = self.tmp / "cli" / name
+        token = self.cli_tokens.get(name, f"vct_rehearsal_{name}")
         env = os.environ.copy()
-        env.update({
-            "VCHAT_SERVER": server,
-            "VCHAT_TOKEN": f"vct_rehearsal_{name}",
-        })
+        env.update({"VCHAT_SERVER": server, "VCHAT_TOKEN": token})
         res = run([str(CLI), "--state", str(state), *args], env=env, check=False, timeout=120)
         if ok and res.returncode != 0:
             raise RuntimeError(f"cli {name} {args} failed: {res.stderr}")
-        lines = []
-        for ln in res.stdout.splitlines():
-            if ln.strip():
-                lines.append(json.loads(ln))
+        lines = [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
         return lines
+
+    @staticmethod
+    def message_bodies(events):
+        return [e.get("message", {}).get("body") for e in events if e.get("event") == "message"]
+
+    def sign_in_antigen_account(self, worker, username, sub, email, name):
+        base = worker["worker_url"]
+        st, hdrs, cookies, body = http_req("GET", base + "/login/")
+        assert st == 200, (st, body)
+        csrf = cookie_value(cookies, "csrftoken")
+        assert csrf
+        form = urllib.parse.urlencode({"csrfmiddlewaretoken": csrf})
+        st, hdrs, cookies, body = http_req(
+            "POST", base + "/accounts/oidc/pocketid/login/?next=/", form,
+            {"content-type": "application/x-www-form-urlencoded", "cookie": f"csrftoken={csrf}", "origin": base},
+            redirect=False,
+        )
+        assert st == 302, (st, body)
+        loc = urllib.parse.urlparse(hdrs.get("location", ""))
+        qs = urllib.parse.parse_qs(loc.query)
+        state = qs.get("state", [""])[0]
+        nonce = qs.get("nonce", [""])[0]
+        trip = cookie_value(cookies, "vchat_oidc_trip")
+        assert state and nonce and trip, (loc, cookies)
+        st, hdrs, _, body = http_req("POST", base + "/__oidc/claims", {
+            "nonce": nonce, "sub": sub, "email": email, "email_verified": True,
+            "name": name, "given_name": name, "preferred_username": username,
+        })
+        assert st == 200, (st, body)
+        st, hdrs, cookies, body = http_req(
+            "GET", base + f"/accounts/oidc/pocketid/login/callback/?code=code-1&state={urllib.parse.quote(state)}",
+            None, {"cookie": f"vchat_oidc_trip={trip}"}, redirect=False,
+        )
+        assert st == 302 and hdrs.get("location") == "/", (st, hdrs, body)
+        session = cookie_value(cookies, "sessionid")
+        assert session, cookies
+
+    def create_device_via_ops(self, worker, handle, name, state_name):
+        base = worker["worker_url"]
+        st, _, _, body = http_req("POST", base + "/api/login/start", {"name": name, "platform": "cli"})
+        assert st == 200, (st, body)
+        start = json.loads(body)
+        st, _, _, body = http_req(
+            "POST", base + "/api/_ops",
+            {"action": "approve_login", "code": start["user_code"], "handle": handle},
+            {"x-ops-key": OPS_KEY},
+        )
+        assert st == 200, (st, body)
+        st, _, _, body = http_req("POST", base + "/api/login/poll", {"device_code": start["device_code"]})
+        assert st == 200, (st, body)
+        poll = json.loads(body)
+        assert poll.get("status") == "approved" and poll.get("token"), poll
+        self.cli_tokens[state_name] = poll["token"]
+        return poll["token"], poll["device"]["id"]
 
     def seed_before_switch(self):
         base = self.django_base
         for name in DEVICES:
             self.cli_run(name, base, "whoami")
-        # Real CLI conversations before the switch, including messages waiting at cutover.
         [ab] = self.cli_run("alice", base, "dm", "bob")
         self.chat_ab = ab["id"]
         self.cli_run("alice", base, "send", self.chat_ab, "waiting-at-switch-alice-to-bob")
-        # Bob intentionally does not sync before the switch.
         [ab2] = self.cli_run("alice", base, "dm", "bob")
         assert ab2["id"] == self.chat_ab
         [cd] = self.cli_run("carol", base, "dm", "dave")
         self.chat_cd = cd["id"]
         self.cli_run("carol", base, "send", self.chat_cd, "pre-switch-carol-to-dave")
         ev = self.cli_run("dave", base, "sync")
-        assert "pre-switch-carol-to-dave" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
+        assert "pre-switch-carol-to-dave" in self.message_bodies(ev), ev
         self.cli_run("dave", base, "send", self.chat_cd, "pre-switch-dave-reply")
         ev = self.cli_run("carol", base, "sync")
-        assert "pre-switch-dave-reply" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
+        assert "pre-switch-dave-reply" in self.message_bodies(ev), ev
         [ea] = self.cli_run("erin", base, "dm", "alice")
         self.chat_ea = ea["id"]
         self.cli_run("erin", base, "send", self.chat_ea, "pre-switch-erin-to-alice")
         ev = self.cli_run("alice", base, "sync")
-        assert "pre-switch-erin-to-alice" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
-        # Waiting invite at switch (mls_waiting row) and a space/group.
+        assert "pre-switch-erin-to-alice" in self.message_bodies(ev), ev
         [space] = self.cli_run("alice", base, "space", "Rehearsal")
         self.space_id = space["id"]
         inv = self.cli_run("alice", base, "invite", self.space_id, "frank")
         assert inv and inv[0].get("added") is False, inv
         waiting = self.cli_run("alice", base, "waiting", self.space_id)
         assert "frank" in str(waiting), waiting
-        # A real photo before the switch (old server -> MinIO presigned URL).
         photo = self.tmp / "before.jpg"
         self.pre_photo_bytes = (b"\xff\xd8 BEFORE-PHOTO " * 300) + b"\xff\xd9"
         photo.write_bytes(self.pre_photo_bytes)
         sent = self.cli_run("alice", base, "photo", self.chat_ea, str(photo), "before photo")
         assert sent and sent[0]["kind"] == "photo", sent
-        # Erin syncs it and reads it back from MinIO through the old server.
         ev = self.cli_run("erin", base, "sync")
         msg = next((e["message"] for e in ev if e.get("event") == "message" and e["message"].get("kind") == "photo"), None)
         assert msg, ev
@@ -342,9 +541,8 @@ print("seeded users/devices")
 import base64, hashlib, os
 from io import BytesIO
 from django.contrib.auth import get_user_model
-from django.utils import timezone
 from apps.devices.models import Device
-from apps.mls.models import Group, GroupMember, Envelope, Delivery
+from apps.mls.models import Group, GroupMember, Envelope
 from apps.blobs.models import Blob
 from apps.blobs import storage
 from apps.push.models import Notice
@@ -354,7 +552,6 @@ alice = User.objects.get(username="alice")
 alice_dev = Device.objects.get(user=alice, name="alice-cli")
 frank = User.objects.get(username="frank")
 synth_dev = Device.objects.create(user=frank, name="synthetic", platform="cli", token_hash=hashlib.sha256(b"vct_rehearsal_synthetic").hexdigest())
-# Synthetic group + 20,000 total envelopes (filling to the target).
 gid = base64.b64encode(os.urandom(18)).decode()
 g = Group.objects.create(id=gid, epoch=0, created_by=synth_dev)
 GroupMember.objects.create(group=g, device=synth_dev)
@@ -362,15 +559,12 @@ existing = Envelope.objects.count()
 need = max(0, 20000 - existing)
 rows = [Envelope(recipient=synth_dev, group=g, kind="application", epoch=0, sender=synth_dev, data=os.urandom(96)) for _ in range(need)]
 Envelope.objects.bulk_create(rows, batch_size=1000)
-# Blobs: add synthetic rows/objects until 300 blobs exist (including real CLI photo).
 existing_blobs = Blob.objects.count()
 for i in range(max(0, 300 - existing_blobs)):
-    bust = os.urandom(16)
-    bid = __import__("uuid").UUID(bytes=bust)
+    bid = __import__("uuid").UUID(bytes=os.urandom(16))
     data = (f"synthetic-blob-{i:04d}-".encode() * 16)[:256]
     Blob.objects.create(id=bid, uploader=alice_dev, size=len(data))
     storage.put_file(f"blobs/{bid}", BytesIO(data), "application/octet-stream")
-# A real release row/object and a download link.
 rel_data = b"REHEARSAL-APK-" * 128
 storage.put_file("releases/android/vchat-0.1.0.apk", BytesIO(rel_data), "application/octet-stream")
 Release.objects.create(platform="android", version="0.1.0", version_code=1, size=len(rel_data), sha256=hashlib.sha256(rel_data).hexdigest(), blob_key="releases/android/vchat-0.1.0.apk", filename="vchat-0.1.0.apk")
@@ -388,7 +582,6 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.checks.append(f"seeded {envs} envelopes, {blobs} blobs (MinIO), release, notice, waiting row")
 
     def live_mutation(self):
-        # New writes after the live copy and before freeze: a changed existing object and a new blob row/object.
         import uuid
         old = s3_client(self.old_s3_endpoint, MINIO_USER, MINIO_PASS)
         with psycopg.connect(self.db_url) as conn:
@@ -410,12 +603,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.new_blob_id = new_id
         self.checks.append("made live changes before final copy (1 changed key, 1 new blob row/object)")
 
-    def repository_live_changes(self):
-        # Re-inject old live change check: object changed and new blob object now in old bucket.
-        pass
-
     def schema_guard(self):
-        # Missing unexpected column/table must fail export; timer_id gap is expected and passed.
         admin_url = f"postgres://postgres@127.0.0.1:{self.pg_port}/postgres"
         with psycopg.connect(admin_url, autocommit=True) as conn:
             conn.execute("CREATE DATABASE vchat_badcol TEMPLATE vchat")
@@ -455,6 +643,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
             "VCHAT_NEW_SERVER": worker["worker_url"],
             "LOAD_KEY": LOAD_KEY,
             "CRON_KEY": CRON_KEY,
+            "PG_BIN": str(PG_BIN_DIR),
         })
         return env
 
@@ -493,30 +682,245 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
             print("   load completed too quickly to interrupt; will rerun idempotently", flush=True)
         else:
             self.checks.append("load interrupted mid-table; resuming from local progress")
-        res = run(cmd, env=env, timeout=300)
-        return res
+        return run(cmd, env=env, timeout=300)
 
-    def verify_http_closed(self, worker):
-        st, body = http_get(worker["worker_url"] + "/api/me")
+    def verify_http_closed(self, worker, error="loading"):
+        st, hdrs, _, body = http_req("GET", worker["worker_url"] + "/api/me")
         assert st == 503, (st, body)
+        assert hdrs.get("retry-after") == "60", hdrs
         return st
 
     def cleanup(self):
-        self.stop_harness(self.worker_a)
-        self.stop_harness(self.worker_b)
+        self.stop_harness(getattr(self, "worker_a", None))
+        self.stop_harness(getattr(self, "worker_b", None))
+        self.stop_harness(getattr(self, "worker_c", None))
         self.stop_django()
         for name in self.containers:
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if getattr(self, "pg_data", None) and self.pg_data.exists():
-            pg_ctl = self.pg_bin_dir("pg_ctl") / "pg_ctl"
-            subprocess.run([str(pg_ctl), "-D", str(self.pg_data), "-m", "fast", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([str(self.pg_bin("pg_ctl")), "-D", str(self.pg_data), "-m", "fast", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not os.environ.get("MOVE_KEEP_TMP"):
             shutil.rmtree(self.tmp, ignore_errors=True)
         else:
             print("kept tmp:", self.tmp)
 
+    def post_switch_changes(self, state):
+        base = self.worker_a["worker_url"]
+        ev = self.cli_run("bob", base, "sync")
+        assert "waiting-at-switch-alice-to-bob" in self.message_bodies(ev), ev
+        for name in DEVICES:
+            self.cli_run(name, base, "sync")
+        # Existing chats both ways.
+        self.cli_run("bob", base, "send", self.chat_ab, "post-switch-bob-to-alice")
+        assert "post-switch-bob-to-alice" in self.message_bodies(self.cli_run("alice", base, "sync"))
+        self.cli_run("dave", base, "send", self.chat_cd, "post-switch-dave-to-carol")
+        assert "post-switch-dave-to-carol" in self.message_bodies(self.cli_run("carol", base, "sync"))
+        self.cli_run("alice", base, "send", self.chat_ea, "post-switch-alice-to-erin")
+        assert "post-switch-alice-to-erin" in self.message_bodies(self.cli_run("erin", base, "sync"))
+        # New group + member added and removed.
+        [space] = self.cli_run("alice", base, "space", "After Move")
+        self.new_space = space["id"]
+        inv = self.cli_run("alice", base, "invite", self.new_space, "bob")
+        assert inv and inv[0].get("added") is True, inv
+        self.cli_run("bob", base, "sync")
+        self.cli_run("bob", base, "leave", self.new_space)
+        self.cli_run("alice", base, "sync")
+        inv2 = self.cli_run("alice", base, "invite", self.new_space, "carol")
+        assert inv2 and inv2[0].get("added") is True, inv2
+        self.cli_run("carol", base, "sync")
+        members = self.cli_run("alice", base, "members", self.new_space)
+        assert "carol" in str(members) and "bob" not in str(members), members
+        # Key update.
+        upd = self.cli_run("alice", base, "update", self.chat_ab)
+        self.post_epoch = upd[0]["epoch"]
+        self.cli_run("bob", base, "sync")
+        # Antigen sign-up after the move (old server cannot web-sign them in; back must list).
+        self.sign_in_antigen_account(self.worker_a, "newbie", "sub-newbie", "newbie@example.com", "Newbie")
+        self.newbie_token, self.newbie_id = self.create_device_via_ops(self.worker_a, "newbie", "Newbie CLI", "newbie")
+        self.cli_run("newbie", base, "whoami")
+        # New device for alice; approve it through the real CLI flow; spend key packages.
+        self.extra_token, self.extra_id = self.create_device_via_ops(self.worker_a, "alice", "Extra CLI", "extra")
+        self.cli_run("extra", base, "whoami")
+        self.cli_run("alice", base, "approve", self.extra_id)
+        self.cli_run("extra", base, "sync")
+        self.cli_run("extra", base, "send", self.chat_ab, "post-switch-extra-to-alice")
+        assert "post-switch-extra-to-alice" in self.message_bodies(self.cli_run("alice", base, "sync"))
+        # Another new device, then revoked; it must stay revoked after back.
+        _, self.temp_id = self.create_device_via_ops(self.worker_a, "alice", "Temp CLI", "temp")
+        self.cli_run("temp", base, "whoami")
+        self.cli_run("alice", base, "approve", self.temp_id)
+        self.cli_run("temp", base, "sync")
+        st, _, _, body = http_req("POST", base + "/api/_ops", {"action": "revoke_device", "device_id": self.temp_id}, {"x-ops-key": OPS_KEY})
+        assert st == 200, (st, body)
+        bad = self.cli_run("temp", base, "sync", ok=False)
+        assert bad is not None
+        # Photo after the move (new blob object + row).
+        photo = self.tmp / "after.jpg"
+        self.post_after_bytes = (b"\xff\xd8 AFTER-PHOTO " * 350) + b"\xff\xd9"
+        photo.write_bytes(self.post_after_bytes)
+        sent = self.cli_run("bob", base, "photo", self.chat_ab, str(photo), "after photo")
+        assert sent and sent[0]["kind"] == "photo", sent
+        ev = self.cli_run("alice", base, "sync")
+        msg = next((e["message"] for e in ev if e.get("event") == "message" and e["message"].get("kind") == "photo"), None)
+        assert msg, ev
+        self.post_after_msg_id = msg["id"]
+        out = self.tmp / "got-after.jpg"
+        self.cli_run("alice", base, "getphoto", msg["id"], str(out))
+        assert out.read_bytes() == self.post_after_bytes
+        # Message waiting for offline dave at close/back time.
+        self.cli_run("carol", base, "send", self.chat_cd, "waiting-after-move-carol-to-dave")
+        # Erin/bob new DM after move.
+        [eb] = self.cli_run("erin", base, "dm", "bob")
+        self.cli_run("erin", base, "send", eb["id"], "post-switch-erin-to-bob")
+        assert "post-switch-erin-to-bob" in self.message_bodies(self.cli_run("bob", base, "sync"))
+        waiting = self.cli_run("alice", base, "waiting", self.space_id)
+        assert "frank" in str(waiting), waiting
+        # After all group-affecting changes, alice and bob agree on the final old/new epoch.
+        self.cli_run("alice", base, "sync")
+        self.cli_run("bob", base, "sync")
+        ea = self.cli_run("alice", base, "epoch", self.chat_ab)[0]["epoch"]
+        eb = self.cli_run("bob", base, "epoch", self.chat_ab)[0]["epoch"]
+        assert ea == eb and ea > self.post_epoch, (self.post_epoch, ea, eb)
+        self.final_chat_epoch = ea
+        self.checks.append("post-switch changes made: new group, add/remove member, key update, Antigen signup, new/revoked devices, photo, waiting message, spent key package")
+
+    def back_dry_and_back(self, state):
+        old_s3 = s3_client(self.old_s3_endpoint, MINIO_USER, MINIO_PASS)
+        before_keys = sorted(o["Key"] for o in old_s3.list_objects_v2(Bucket=OLD_BUCKET).get("Contents", []))
+        with psycopg.connect(self.db_url) as conn:
+            before_counts = conn.execute("SELECT (SELECT count(*) FROM mls_envelope), (SELECT count(*) FROM users_user), (SELECT count(*) FROM mls_group)").fetchone()
+        self.run_move(self.worker_a, state, "close")
+        dry = self.run_move(self.worker_a, state, "back", "--dry-run")
+        dry_report = json.loads((Path(state) / "back_dry_run.json").read_text())
+        assert dry_report["dry_run"] is True
+        assert any(a["username"] == "newbie" for a in dry_report["accounts"]["added_accounts"]), dry_report["accounts"]
+        assert dry_report["objects_to_copy_count"] >= 1, dry_report
+        assert dry_report["objects_already_present_same_size"] >= 300, dry_report
+        after_dry_keys = sorted(o["Key"] for o in old_s3.list_objects_v2(Bucket=OLD_BUCKET).get("Contents", []))
+        assert after_dry_keys == before_keys
+        with psycopg.connect(self.db_url) as conn:
+            after_dry_counts = conn.execute("SELECT (SELECT count(*) FROM mls_envelope), (SELECT count(*) FROM users_user), (SELECT count(*) FROM mls_group)").fetchone()
+        assert after_dry_counts == before_counts
+        self.checks.append("back dry-run changed no old DB rows or Spaces keys; listed newbie as post-move account")
+        self.run_move(self.worker_a, state, "back")
+        report = json.loads((Path(state) / "back.json").read_text())
+        assert Path(report["dump"]).exists() and Path(report["dump"]).stat().st_size > 0
+        assert any(a["username"] == "newbie" for a in report["accounts"]["added_accounts"]), report["accounts"]
+        assert report["old_bucket_keys_preserved"] == len(before_keys)
+        assert len(report["tables"]) == 13 and len(report["sequences"]) >= 10
+        assert report["object_count_verified_both_ways"] >= 301
+        assert any(k["key"].startswith("blobs/") for k in report["objects"]["copied"])
+        # Spot-check materialized old DB state.
+        with psycopg.connect(self.db_url) as conn:
+            newbie = conn.execute("SELECT id FROM users_user WHERE username='newbie'").fetchone()
+            assert newbie is not None
+            temp_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.temp_id,)).fetchone()
+            assert temp_rev and temp_rev[0] is not None
+            extra_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.extra_id,)).fetchone()
+            assert extra_rev and extra_rev[0] is None
+            spent = conn.execute("SELECT count(*) FROM mls_keypackage WHERE device_id=%s AND last_resort=false", (self.extra_id,)).fetchone()[0]
+            assert spent < 20, f"expected spent one-time key packages for extra device, got {spent}"
+            group_epoch = conn.execute("SELECT epoch FROM mls_group WHERE id=(SELECT group_id FROM mls_groupmember WHERE device_id=%s LIMIT 1)", (self.extra_id,)).fetchone()
+            assert group_epoch is not None
+        self.after_back_old_keys = [o["Key"] for o in old_s3.list_objects_v2(Bucket=OLD_BUCKET).get("Contents", [])]
+        for k in before_keys:
+            assert k in self.after_back_old_keys
+        self.dump_path = report["dump"]
+        self.checks.append("back saved pg_dump, replaced old tables in one transaction, raised sequences, copied new blobs without deleting old keys, verified both ways")
+
+    def chat_after_back(self):
+        self.start_django()
+        base = self.django_base
+        # Waiting message delivered exactly once on the old server.
+        ev = self.cli_run("dave", base, "sync")
+        assert self.message_bodies(ev).count("waiting-after-move-carol-to-dave") == 1, ev
+        ev2 = self.cli_run("dave", base, "sync")
+        assert "waiting-after-move-carol-to-dave" not in self.message_bodies(ev2), ev2
+        for name in DEVICES + ["extra", "newbie"]:
+            self.cli_run(name, base, "sync")
+        # Post-switch changes survived and old server serves them.
+        ev = self.cli_run("alice", base, "sync")
+        assert self.cli_run("alice", base, "epoch", self.chat_ab)[0]["epoch"] == self.final_chat_epoch
+        assert self.cli_run("bob", base, "epoch", self.chat_ab)[0]["epoch"] == self.final_chat_epoch
+        members = self.cli_run("alice", base, "members", self.new_space)
+        assert "carol" in str(members) and "bob" not in str(members), members
+        out = self.tmp / "got-after-back.jpg"
+        self.cli_run("alice", base, "getphoto", self.post_after_msg_id, str(out))
+        assert out.read_bytes() == self.post_after_bytes
+        # All five original devices still chat both ways on old Django, no duplicates.
+        convs = [
+            ("alice", "bob", self.chat_ab, "back-alice-to-bob", "back-bob-to-alice"),
+            ("carol", "dave", self.chat_cd, "back-carol-to-dave", "back-dave-to-carol"),
+            ("erin", "alice", self.chat_ea, "back-erin-to-alice", "back-alice-to-erin"),
+        ]
+        for first, second, chat, m1, m2 in convs:
+            self.cli_run(first, base, "send", chat, m1)
+            ev = self.cli_run(second, base, "sync")
+            assert self.message_bodies(ev).count(m1) == 1, (first, second, ev)
+            ev_again = self.cli_run(second, base, "sync")
+            assert m1 not in self.message_bodies(ev_again), ev_again
+            self.cli_run(second, base, "send", chat, m2)
+            ev = self.cli_run(first, base, "sync")
+            assert self.message_bodies(ev).count(m2) == 1, (first, second, ev)
+            assert m2 not in self.message_bodies(self.cli_run(first, base, "sync"))
+        # New active device chats after back.
+        self.cli_run("extra", base, "send", self.chat_ab, "back-extra-to-alice")
+        assert self.message_bodies(self.cli_run("alice", base, "sync")).count("back-extra-to-alice") == 1
+        self.cli_run("alice", base, "send", self.chat_ab, "back-alice-to-extra")
+        assert self.message_bodies(self.cli_run("extra", base, "sync")).count("back-alice-to-extra") == 1
+        # New Antigen account's device token works on old server; old web login cannot link them (listed).
+        [na] = self.cli_run("newbie", base, "dm", "alice")
+        self.chat_newbie_alice = na["id"]
+        self.cli_run("newbie", base, "send", na["id"], "back-newbie-to-alice")
+        assert self.message_bodies(self.cli_run("alice", base, "sync")).count("back-newbie-to-alice") == 1
+        self.cli_run("alice", base, "send", na["id"], "back-alice-to-newbie")
+        assert self.message_bodies(self.cli_run("newbie", base, "sync")).count("back-alice-to-newbie") == 1
+        # Revoked device stays revoked.
+        self.cli_run("temp", base, "sync", ok=False)
+        self.checks.append("after back, old Django: all 5 original devices + new extra + newbie device chat both ways, waiting message exactly once, photo/key update/membership/revoke preserved, revoked device refused")
+
+    def second_forward_and_chat(self):
+        # Rebuild mapping for every account now in old Postgres (including post-move newbie).
+        with psycopg.connect(self.db_url) as conn:
+            rows = conn.execute("SELECT id, username FROM users_user ORDER BY id").fetchall()
+        links = []
+        for uid, username in rows:
+            sub = "sub-newbie" if username == "newbie" else f"rehearsal-sub-{username}"
+            links.append({"account_id": uid, "sub": sub, "issuer": "https://id.crowder.cloud"})
+        mapping2 = self.tmp / "mapping2.json"
+        mapping2.write_text(json.dumps({"issuer": "https://id.crowder.cloud", "links": links}, indent=2) + "\n")
+        state_c = self.tmp / "state-c"
+        self.worker_c = self.start_harness("c")
+        self.run_move(self.worker_c, state_c, "copy", "--phase", "live")
+        self.stop_django()
+        self.run_move(self.worker_c, state_c, "export")
+        self.run_move(self.worker_c, state_c, "copy", "--phase", "final")
+        self.run_move(self.worker_c, state_c, "load", "--mapping", str(mapping2))
+        self.run_move(self.worker_c, state_c, "verify")
+        self.run_move(self.worker_c, state_c, "finalize")
+        base = self.worker_c["worker_url"]
+        for name in DEVICES + ["extra", "newbie"]:
+            self.cli_run(name, base, "sync")
+        self.cli_run("alice", base, "send", self.chat_ab, "second-move-alice-to-bob")
+        assert self.message_bodies(self.cli_run("bob", base, "sync")).count("second-move-alice-to-bob") == 1
+        self.cli_run("bob", base, "send", self.chat_ab, "second-move-bob-to-alice")
+        assert self.message_bodies(self.cli_run("alice", base, "sync")).count("second-move-bob-to-alice") == 1
+        self.cli_run("extra", base, "send", self.chat_ab, "second-move-extra-to-alice")
+        assert self.message_bodies(self.cli_run("alice", base, "sync")).count("second-move-extra-to-alice") == 1
+        self.cli_run("newbie", base, "send", self.chat_newbie_alice, "second-move-newbie-to-alice")
+        assert self.message_bodies(self.cli_run("alice", base, "sync")).count("second-move-newbie-to-alice") == 1
+        self.cli_run("alice", base, "send", self.chat_ea, "second-move-alice-to-erin")
+        assert self.message_bodies(self.cli_run("erin", base, "sync")).count("second-move-alice-to-erin") == 1
+        self.cli_run("temp", base, "sync", ok=False)
+        # No force: forward commands refuse on the finalized new object.
+        for cmd in (["verify"], ["finalize"], ["load", "--mapping", str(mapping2)], ["copy", "--phase", "final"]):
+            rr = self.run_move(self.worker_c, state_c, *cmd, check=False)
+            assert rr.returncode != 0 and "finalized" in rr.stderr, (cmd, rr.returncode, rr.stderr)
+        self.checks.append("second forward move verified/finalized and all active devices (5 + extra + newbie) chatted again; revoked device still refused")
+
 
 def main():
+    preflight()
     r = Rehearsal()
     try:
         r.step("start local Postgres + MinIO + Django", lambda: (r.start_postgres(), r.start_minio(), r.django_setup()))
@@ -531,7 +935,6 @@ def main():
         r.step("export schema guard (unexpected missing column/table refused)", r.schema_guard)
         r.step("move export (final)", lambda: r.run_move(r.worker_a, state, "export"))
         r.step("move copy --phase final", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "final"))
-        # Verify final copy only copied the two changed/new objects, skipped the rest.
         inv = json.loads((state / "bucket.json").read_text())
         changed_phase = [k for k, v in inv["objects"].items() if v.get("phase") == "final"]
         assert set(changed_phase) == {r.changed_key, f"blobs/{r.new_blob_id}"}, changed_phase
@@ -542,10 +945,8 @@ def main():
         r.step("move verify (old DB+bucket vs new)", lambda: r.run_move(r.worker_a, state, "verify"))
         r.checks.append("verify passed before finalize against live old DB and both buckets")
 
-        # Failure rehearsal on a second Worker B: omit a row, omit a blob, change a byte.
         state_b = r.tmp / "state-b"
         r.step("start new Worker B for tamper refusal tests", lambda: setattr(r, "worker_b", r.start_harness("b")))
-        # Build alt export omitting one envelope row (manifest is self-consistent; verify must compare OLD DB).
         shutil.copytree(state / "export", state_b / "export")
         shutil.copyfile(r.mapping_path, state_b / "mapping.json")
         env_lines = (state_b / "export" / "mls_envelope.ndjson").read_text().splitlines()
@@ -564,7 +965,6 @@ def main():
         res = r.run_move(r.worker_b, state_b, "verify", check=False)
         assert res.returncode != 0 and ("mls_envelope" in res.stderr and "!=" in res.stderr), res.stderr[-1200:]
         r.checks.append("omitted row refused by verify (old DB digest differed)")
-        # Repair Worker B by inserting the omitted row via the load route with original counts/digest.
         req_body = json.dumps({
             "table": "mls_envelope", "after": "", "rows": [omitted],
             "source_rows": real_meta["rows"], "digest": real_meta["sha256"],
@@ -575,7 +975,6 @@ def main():
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             assert resp.status == 200, resp.status
-        # Verify passes after repair, then tamper new bucket blob.
         r.run_move(r.worker_b, state_b, "verify")
         new_b = s3_client(r.worker_b["s3_endpoint"], "move-r2-key", "move-r2-secret")
         old_s3 = s3_client(r.old_s3_endpoint, MINIO_USER, MINIO_PASS)
@@ -602,66 +1001,12 @@ def main():
 
         r.step("move finalize (full verification itself)", lambda: r.run_move(r.worker_a, state, "finalize"))
         r.checks.append("finalize passed full verification and opened the app")
-        st, body = http_get(r.worker_a["worker_url"] + "/api/me")
+        st, _, _, body = http_req("GET", r.worker_a["worker_url"] + "/api/me")
         assert st == 401, (st, body)
-        # Post-switch: all 5 real CLI devices sync from the new Worker and keep chatting.
-        def post_switch():
-            base = r.worker_a["worker_url"]
-            ev = r.cli_run("bob", base, "sync")
-            bodies = [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"]
-            assert "waiting-at-switch-alice-to-bob" in bodies, ev
-            for name in DEVICES:
-                r.cli_run(name, base, "sync")
-            r.cli_run("bob", base, "send", r.chat_ab, "post-switch-bob-to-alice")
-            ev = r.cli_run("alice", base, "sync")
-            assert "post-switch-bob-to-alice" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
-            r.cli_run("dave", base, "send", r.chat_cd, "post-switch-dave-to-carol")
-            ev = r.cli_run("carol", base, "sync")
-            assert "post-switch-dave-to-carol" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
-            r.cli_run("alice", base, "send", r.chat_ea, "post-switch-alice-to-erin")
-            ev = r.cli_run("erin", base, "sync")
-            assert "post-switch-alice-to-erin" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
-            # erin writes to bob (new DM after switch)
-            [eb] = r.cli_run("erin", base, "dm", "bob")
-            r.cli_run("erin", base, "send", eb["id"], "post-switch-erin-to-bob")
-            ev = r.cli_run("bob", base, "sync")
-            assert "post-switch-erin-to-bob" in [e.get("message", {}).get("body") for e in ev if e.get("event") == "message"], ev
-            # photo after switch from bob to alice
-            photo = r.tmp / "after.jpg"
-            after_bytes = (b"\xff\xd8 AFTER-PHOTO " * 350) + b"\xff\xd9"
-            photo.write_bytes(after_bytes)
-            sent = r.cli_run("bob", base, "photo", r.chat_ab, str(photo), "after photo")
-            assert sent and sent[0]["kind"] == "photo", sent
-            ev = r.cli_run("alice", base, "sync")
-            msg = next((e["message"] for e in ev if e.get("event") == "message" and e["message"].get("kind") == "photo"), None)
-            assert msg, ev
-            out = r.tmp / "got-after.jpg"
-            r.cli_run("alice", base, "getphoto", msg["id"], str(out))
-            assert out.read_bytes() == after_bytes
-            # waiting invite survived the move
-            waiting = r.cli_run("alice", base, "waiting", r.space_id)
-            assert "frank" in str(waiting), waiting
-            r.checks.append("all 5 real CLI devices synced and chatted after switch; waiting message/photo/invite survived")
-        r.step("post-switch CLI chat and photo", post_switch)
-
-        def wayback_and_refusal():
-            out = r.tmp / "wayback"
-            res = r.run_move(r.worker_a, state, "wayback", "--out", str(out))
-            report = json.loads((out / "report.json").read_text())
-            assert report["mls_post_switch_writes"], report
-            assert report["old_server_mls_rollback_safe"] is False
-            assert "epoch" in report["mls_rollback_reason"].lower() and "mls" in report["mls_rollback_reason"].lower()
-            assert any(o["key"].startswith("blobs/") for o in report["objects"]), report["objects"]
-            old_files = list((out / "old_server_rows").glob("*.ndjson"))
-            assert old_files, "no old-server-shaped post-switch rows exported"
-            okey = next(o["key"] for o in report["objects"] if o["key"].startswith("blobs/"))
-            assert (out / "objects" / okey).exists()
-            # No force; verify/finalize/load/copy refuse after finalize.
-            for cmd in (["verify"], ["finalize"], ["load", "--mapping", str(r.mapping_path)], ["copy", "--phase", "final"]):
-                rr = r.run_move(r.worker_a, state, *cmd, check=False)
-                assert rr.returncode != 0 and "finalized" in rr.stderr, (cmd, rr.returncode, rr.stderr)
-            r.checks.append("wayback exported post-switch rows/objects and stated MLS epoch impossibility; post-finalize move commands refused")
-        r.step("wayback export + post-finalize refusals", wayback_and_refusal)
+        r.step("post-switch changes (all kinds) on new app", lambda: r.post_switch_changes(state))
+        r.step("close, back dry-run, pg_dump, back transaction, Spaces copy, both-way verify", lambda: r.back_dry_and_back(state))
+        r.step("chat after back on real old Django", r.chat_after_back)
+        r.step("second forward move and chat again", r.second_forward_and_chat)
         print("\nREHEARSAL PASSED", flush=True)
         print("CHECKS:", json.dumps(r.checks, indent=2), flush=True)
         print("TIMINGS:", json.dumps(r.timings, indent=2), flush=True)

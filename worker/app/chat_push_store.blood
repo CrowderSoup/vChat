@@ -167,6 +167,10 @@ pub fn Core_arm_due(o: artery.Durable) -> Option<i64> needs { artery.Storage, ar
 }
 
 pub fn Core_arm_next(o: artery.Durable) needs { artery.Storage, artery.Vars } fails { artery.BindingError } {
+    if Core_service_closed(o)? {
+        if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+        return
+    }
     let due = Core_arm_due(o)?
     if due is .Some(ms) {
         let want = if ms < 0 { 0 } else { ms }.to_u64()
@@ -197,6 +201,7 @@ pub fn Core_payload_devices(text: str) -> Vec<str> {
 }
 
 pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { artery.Storage, artery.Vars, artery.Fetch, artery.Crypto } fails { artery.BindingError } {
+    if Core_service_closed(o)? { return }
     let cfg = Core_fcm_config()
     let rows = o.sql("SELECT id, kind, payload, attempts, created_at FROM work_outbox WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY id LIMIT 100", [Core_i(now_ms)])?
     let cutoff = Core_timestamp(now_ms - 600000)
@@ -336,6 +341,10 @@ pub fn Push_claim(o: artery.Durable, a: Core_Auth, now_s: str) -> str needs { ar
 }
 
 pub fn Ops_alarm(o: artery.Durable) needs { artery.Storage, artery.Vars, artery.Fetch, artery.Crypto } fails { artery.BindingError } {
+    if Core_service_closed(o)? {
+        if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+        return
+    }
     let now_ms = Core_clock_ms(o)?
     let now_sec = now_ms / 1000
     let now_s = Core_timestamp(now_ms)

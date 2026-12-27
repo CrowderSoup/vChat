@@ -3855,7 +3855,7 @@ section("FINAL-1 closed 503 with Retry-After until finalized, health/load still 
 		// Load status and load routes are reachable while closed.
 		r = await loadCall(call, "/api/_load/status", {});
 		assert.equal(r.status, 200, r.text);
-		assert.deepEqual(r.json, { finalized: false });
+		assert.deepEqual(r.json, { finalized: false, closed: false });
 		r = await call("POST", "/api/_load/verify", {}, { headers: { "x-load-key": "test-load-key" } });
 		assert.equal(r.status, 409, r.text);
 		// Internal test/ops tooling is not a public page.
@@ -3900,7 +3900,7 @@ section("FINAL-1 closed 503 with Retry-After until finalized, health/load still 
 		assert.equal(r.status, 200, r.text);
 		r = await loadCall(call, "/api/_load/status", {});
 		assert.equal(r.status, 200, r.text);
-		assert.deepEqual(r.json, { finalized: true });
+		assert.deepEqual(r.json, { finalized: true, closed: false });
 		r = await call("GET", "/api/me");
 		assert.equal(r.status, 401, r.text);
 		r = await call("GET", "/");
@@ -4013,6 +4013,41 @@ section("SEC-1 every test route 404 with TEST_MODE unset even when TEST_KEY is s
 			}
 		} finally { await mf.dispose(); }
 	}
+});
+
+// ---------------------------------------------------------------------------
+section("CLOSE-1 close returns 503, stops scheduled jobs/alarms and does not dispatch push", async () => {
+	const { mf, call } = await start();
+	try {
+		let r = await call("GET", "/api/me");
+		assert.equal(r.status, 401);
+		r = await call("POST", "/api/_load/close", {}, { headers: { "x-load-key": "test-load-key" } });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { closed: true });
+		r = await call("GET", "/api/me");
+		assert.equal(r.status, 503, r.text);
+		assert.equal(r.headers.get("retry-after"), "60");
+		assert.equal(r.json.error, "closed");
+		r = await call("POST", "/api/_load/status", {}, { headers: { "x-load-key": "test-load-key" } });
+		assert.deepEqual(r.json, { finalized: true, closed: true });
+		// All cron job routes refuse while closed; scheduled runs no jobs.
+		for (const action of ["prune", "cleanup", "export", "alarm", "dispatch"]) {
+			r = await call("POST", "/api/_cron", { action }, { headers: { "x-cron-key": "test-cron-key" } });
+			assert.equal(r.status, 503, `${action}: ${r.status} ${r.text}`);
+		}
+		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: 1800000000000 });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json.jobs, []);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM job_state"))[0].n, 0);
+		// A pending wake row is not dispatched and no alarm is armed while closed.
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[]', '2026-12-26T00:00:00.000000+00:00', 0, 0, NULL, '')" });
+		r = await call("POST", "/api/_cron", { action: "alarm" }, { headers: { "x-cron-key": "test-cron-key" } });
+		assert.equal(r.status, 503);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM work_outbox WHERE done_at IS NULL"))[0].n, 1);
+		// close is idempotent
+		r = await call("POST", "/api/_load/close", {}, { headers: { "x-load-key": "test-load-key" } });
+		assert.equal(r.status, 200);
+	} finally { await mf.dispose(); }
 });
 
 // ---------------------------------------------------------------------------

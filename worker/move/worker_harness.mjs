@@ -26,21 +26,69 @@ for (let i = 0; i < args.length; i++) {
 
 const env = {
 	WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
-	TEST_MODE: { type: "text", value: "0" },
 	FILES: { type: "r2", name: "vchat-files" },
 	SIGNING_KEY: { type: "text", value: "move-signing-key-0123456789abcdef0123456789abcdef" },
 	RELEASE_UPLOAD_KEY: { type: "text", value: "move-release-key" },
 	LOAD_KEY: { type: "text", value: "move-load-key" },
 	CRON_KEY: { type: "text", value: "move-cron-key" },
-	TEST_KEY: { type: "text", value: "move-test-key" },
 	OPS_KEY: { type: "text", value: "move-ops-key" },
+	OIDC_ISSUER: { type: "text", value: "https://id.rehearsal" },
+	OIDC_CLIENT_ID: { type: "text", value: "vchat-client" },
+	OIDC_CLIENT_SECRET: { type: "text", value: "secret" },
 	VCHAT_OLD_API_ORIGIN: { type: "text", value: "http://127.0.0.1" },
 	VCHAT_NEW_API_ORIGIN: { type: "text", value: "http://127.0.0.1" },
 	WEB_OLD_ORIGIN: { type: "text", value: "http://old.invalid" },
 	WEB_NEW_ORIGIN: { type: "text", value: "http://new.invalid" },
 };
+const oidcKey = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const oidcJwk = oidcKey.publicKey.export({ format: "jwk" });
+oidcJwk.kid = "rehearsal-k1";
+oidcJwk.alg = "RS256";
+oidcJwk.use = "sig";
+let oidcClaims = {};
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+const oidcOutbound = async (request) => {
+	const u = new URL(request.url);
+	if (u.hostname !== "id.rehearsal") return new Response("no", { status: 404 });
+	if (u.pathname === "/.well-known/openid-configuration") {
+		return Response.json({
+			issuer: "https://id.rehearsal",
+			authorization_endpoint: "https://id.rehearsal/authorize",
+			token_endpoint: "https://id.rehearsal/token",
+			userinfo_endpoint: "https://id.rehearsal/userinfo",
+			jwks_uri: "https://id.rehearsal/jwks.json",
+		});
+	}
+	if (u.pathname === "/jwks.json") return Response.json({ keys: [oidcJwk] });
+	if (u.pathname === "/token" && request.method === "POST") {
+		const form = new URLSearchParams(await request.text());
+		if (form.get("grant_type") !== "authorization_code" || !form.get("code_verifier")) return Response.json({ error: "bad" }, { status: 400 });
+		const now = Math.floor(Date.now() / 1000);
+		const head = b64u(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "rehearsal-k1" }));
+		const claims = {
+			iss: "https://id.rehearsal", aud: "vchat-client", iat: now, exp: now + 600,
+			nonce: oidcClaims.nonce || "",
+			sub: oidcClaims.sub || "sub-newbie", email: oidcClaims.email || "newbie@example.com",
+			email_verified: true, name: oidcClaims.name || "Newbie",
+			given_name: oidcClaims.given_name || "Newbie", preferred_username: oidcClaims.preferred_username || "newbie",
+		};
+		const body = b64u(JSON.stringify(claims));
+		const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), oidcKey.privateKey).toString("base64url");
+		return Response.json({ access_token: "access-1", token_type: "Bearer", id_token: `${head}.${body}.${sig}` });
+	}
+	if (u.pathname === "/userinfo") {
+		if (request.headers.get("authorization") !== "Bearer access-1") return new Response("{}", { status: 401 });
+		return Response.json({
+			sub: oidcClaims.sub || "sub-newbie", email: oidcClaims.email || "newbie@example.com",
+			email_verified: true, name: oidcClaims.name || "Newbie",
+			given_name: oidcClaims.given_name || "Newbie", preferred_username: oidcClaims.preferenced_username || oidcClaims.preferred_username || "newbie",
+		});
+	}
+	return new Response("no", { status: 404 });
+};
 const opts = {
 	workers: [{
+		dev: { outboundService: { type: "fetcher", handler: oidcOutbound } },
 		config: {
 			name: "vchat",
 			compatibilityDate: "2026-12-22",
@@ -87,6 +135,13 @@ const proxy = http.createServer(async (req, res) => {
 		const chunks = [];
 		for await (const c of req) chunks.push(c);
 		const buf = Buffer.concat(chunks);
+		if (req.url === "/__oidc/claims" && req.method === "POST") {
+			oidcClaims = JSON.parse(buf.toString("utf8") || "{}");
+			res.statusCode = 200;
+			res.setHeader("content-type", "application/json");
+			res.end("{}");
+			return;
+		}
 		const headers = new Headers();
 		for (const [k, v] of Object.entries(req.headers)) {
 			if (v === undefined) continue;
@@ -105,6 +160,8 @@ const proxy = http.createServer(async (req, res) => {
 			if (["set-cookie", "transfer-encoding", "content-length", "connection", "content-encoding"].includes(lk)) continue;
 			res.setHeader(k, v);
 		}
+		const cookies = r.headers.getSetCookie?.() ?? [];
+		if (cookies.length) res.setHeader("set-cookie", cookies);
 		const out = Buffer.from(await r.arrayBuffer());
 		res.end(out);
 	} catch (e) {

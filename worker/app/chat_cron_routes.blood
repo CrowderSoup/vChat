@@ -239,6 +239,14 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
 }
 
 pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let sargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), "")
+    let senv = Store.write(Store.named("global"), "ops_read_import_status", sargs)?
+    let (sst, sb) = Core_env_split(senv)
+    if sst == 200 {
+        if Core_parse(sb) is .Some(sv) {
+            if Core_bool_at(sv, "closed") ?? false { return Core_resp_error(503, "service closed") }
+        }
+    }
     if action == "job_record" {
         let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
         let env = Store.write(Store.named("global"), "ops_job_record", args)?

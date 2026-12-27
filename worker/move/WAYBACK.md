@@ -1,42 +1,83 @@
 # Going back to the old server
 
-The old Django app, its Postgres database and its Spaces bucket are left
-untouched as the go-back point. Before `finalize`, rolling back is simply
-aborting the move: the new app is still closed (503), the old app is still the
-source of truth; unfreeze it and keep serving.
+The server is a relay plus bookkeeping, not a holder of MLS keys. Clients hold
+their own MLS state and follow the address. A complete move back is therefore
+the same operation as a complete move forward in the other direction: move
+**all** server state, not a merge of an old snapshot with added rows.
 
-After `finalize`, `worker/move/move.py wayback --state DIR --out DIR` exports
-what was written after cutover for the old server:
+The way back is two explicit commands:
 
-- `rows/<table>/new_or_changed.ndjson` — object-shaped added/changed rows since
-  the final export;
-- `old_server_rows/<old_table>.ndjson` — the same rows shaped for the old
-  Postgres tables (`users_user` for accounts, `push_notice` without
-  `timer_id`, etc.);
-- `objects/<key>` — new/changed blob and release bytes downloaded from new R2
-  with SHA-256 verification;
-- `report.json` and `WAYBACK.txt` — counts, removed keys (nothing is deleted on
-  the old server), and MLS-epoch analysis.
+```sh
+# 1. Close the new app again: public routes 503 + Retry-After, scheduled jobs
+#    off, no alarms/outbox/FCM dispatch.
+... worker/move/move.py close --state STATE
 
-If **any post-switch MLS write exists**, automatic rollback to the old server
-is not safe. The reason is MLS epochs and client-held key state, not a missing
-SQL export:
+# 2. Inspect the complete plan without changing old Postgres or Spaces.
+... worker/move/move.py back --dry-run --state STATE
 
-- MLS group epochs, ratchets, and keys live in the clients. The old server is
-  frozen at the pre-cutover epoch and membership.
-- New-server clients advanced through commits (old-server clients never saw
-  them). Acknowledged envelopes and spent one-time key packages were deleted
-  on the new server, so they cannot be replayed from a new export.
-- Copying newer `mls_group.epoch`/members/envelopes into old Postgres cannot
-  give old-server clients the missing commit/welcome messages; worse, the old
-  server already has pre-cutover memberships/key packages, and two divergent
-  epoch histories under the same group id cannot be merged safely by a relay
-  server.
-- Therefore `report.json` sets `old_server_mls_rollback_safe: false` and lists
-  the changed MLS tables/groups. The exported MLS rows are for audit and
-  forensics only; do not reopen the old server for MLS traffic. Stay on the new
-  app (or have clients create new groups after any emergency recovery).
+# 3. The real back (old Django must be stopped):
+... worker/move/move.py back --state STATE
+```
 
-If there were no post-switch MLS writes, the exported non-MLS rows/objects can
-be reviewed and applied to the old server manually; this tool deliberately
-never writes or deletes anything on the old server itself.
+`back` does this in order:
+
+1. Takes a fresh verified export snapshot of the current closed new object
+   (`/api/_load/export` → `exports/latest.json` + FORMAT.md pieces) and reads
+   every account, device, MLS row, blob/release row and sequence.
+2. Saves the old PostgreSQL database with `pg_dump --format=custom` under
+   `STATE/backups/old-postgres-*.dump`.
+3. Replaces the contents of every vChat-owned old table in one PostgreSQL
+   transaction: `devices_device`, `devices_devicelogin`, `mls_waiting`,
+   `mls_keypackage`, `mls_group`, `mls_groupmember`, `mls_delivery`,
+   `mls_envelope`, `blobs_blob`, `releases_release`, `releases_downloadlink`,
+   `push_notice`, and `users_user`. Group epochs, memberships, pending
+   envelopes, deliveries, key packages (with spent ones gone), devices/link
+   state and release rows are copied exactly; old deleted envelopes are not
+   resurrected.
+4. Raises every old PostgreSQL sequence from the new object's sequences and
+   the inserted maximum ids (`setval`), so new ids continue above everything
+   on either side.
+5. Copies new blob/release objects from new R2 to Spaces **without deleting
+   anything there**. Existing keys are verified byte-for-byte and never
+   overwritten or removed; new keys are written and read back with SHA-256.
+6. Verifies both ways: old Postgres table counts/canonical SHA-256 digests and
+   sequences against the new object state, every object in both buckets with
+   SHA-256/size against its row (and both buckets against each other), and
+   every Spaces key that existed before the back still present unchanged.
+   Any mismatch fails and leaves the old server stopped. Only after this may
+   the old Django server be started.
+
+## Accounts created with Antigen after the move
+
+Existing accounts keep their numeric ids and their old allauth Pocket ID
+`socialaccount_socialaccount` rows are preserved, so they still sign in on the
+old web UI. Accounts created after the move are inserted into `users_user` with
+their original ids, so old-server device tokens and all rows/FKs work. They
+have no old Pocket ID socialaccount; the old server uses Pocket ID
+(`SOCIALACCOUNT_ONLY=True`) and cannot web-sign-in an Antigen-only account
+until an operator links it there (or keeps that person on the new app).
+`back --dry-run` and `back` list every `added_accounts` entry with id,
+username, email and Antigen link, plus `accounts_without_old_pocketid_socialaccount`.
+
+## Rehearsal proof
+
+`worker/move/rehearse.py` runs the real old Django + Postgres + MinIO + real
+`vchat-cli` and real local Worker:
+
+- 5 CLI devices chatted before the forward move; a message and photo waited
+  at cutover.
+- After the forward move, changes included: new group, member added, member
+  removed, key update, Antigen account sign-up (`newbie`), a new approved
+  device, a revoked device, a post-move photo, a message waiting for an
+  offline device, and spent one-time key packages.
+- `close` returned public routes to 503; `back --dry-run` changed no old DB
+  rows or Spaces keys and listed `newbie`; `back` wrote the dump, replaced the
+  tables and sequences in one transaction, copied 1 new blob object, kept all
+  302 old Spaces keys, and verified 303 objects both ways.
+- Old Django then started. All 5 original devices, the new device and the
+  Antigen account's device chatted in both directions on old Django; the
+  waiting message arrived exactly once (a second sync saw no duplicate); the
+  photo, key update/epoch, membership changes and revoked-device refusal all
+  held. There were no client errors.
+- A second forward move then verified/finalized and all active devices chatted
+  again; the revoked device stayed refused.
