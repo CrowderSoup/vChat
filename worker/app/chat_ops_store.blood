@@ -517,6 +517,8 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     }
     if op == "ops_job_record" { return Ops_job_record(o, args)? }
     if op == "ops_service_close" { return Ops_service_close(o, args)? }
+    if op == "ops_service_reopen" { return Ops_service_reopen(o, args)? }
+    if op == "media_guard" { return Core_ok("{\"ok\":true}") }
     if op == "ops_prune" { return Ops_prune(o, args)? }
     if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
     if op == "ops_read_import_status" {
@@ -538,11 +540,31 @@ pub fn Core_service_closed(o: artery.Durable) -> bool needs { artery.Storage } f
     rows.len() > 0 && rows[0].text("v") == "1"
 }
 
+/// The one explicit list of operations that may still run while the service is closed:
+/// load, move, dump/export, verify, health/status, close (idempotent) and reopen. Every other
+/// Store.write operation is refused by the single closed guard at the top of Store.write.
+pub fn Core_closed_allowed(op: str) -> bool {
+    op == "ops_read_import_status" ||
+    op == "ops_service_close" ||
+    op == "ops_service_reopen" ||
+    op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" ||
+    op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" ||
+    op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "ops_read_r2_refs"
+}
+
 pub fn Ops_service_close(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if Core_service_closed(o)? { return Core_ok("{\"closed\":true}") }
     let now_s = Core_arg_text(args, "now")
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [Core_t(now_s)])?
     Core_ok("{\"closed\":true}")
+}
+
+pub fn Ops_service_reopen(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let _ = args
+    if !Core_service_closed(o)? { return Core_ok("{\"closed\":false}") }
+    let _ = o.exec("DELETE FROM meta WHERE k IN ('service_closed', 'service_closed_at')", [])?
+    Core_ok("{\"closed\":false}")
 }
 
 pub fn Ops_job_record(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {

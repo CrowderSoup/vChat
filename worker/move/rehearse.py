@@ -790,9 +790,13 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         with psycopg.connect(self.db_url) as conn:
             before_counts = conn.execute("SELECT (SELECT count(*) FROM mls_envelope), (SELECT count(*) FROM users_user), (SELECT count(*) FROM mls_group)").fetchone()
         self.run_move(self.worker_a, state, "close")
+        orphan_key = "blobs/orphan-after-close"
+        new_s3 = s3_client(self.worker_a["s3_endpoint"], "move-r2-key", "move-r2-secret")
+        new_s3.put_object(Bucket=R2_BUCKET, Key=orphan_key, Body=b"orphan after close")
         dry = self.run_move(self.worker_a, state, "back", "--dry-run")
         dry_report = json.loads((Path(state) / "back_dry_run.json").read_text())
         assert dry_report["dry_run"] is True
+        assert orphan_key not in dry_report["objects_to_copy"], "back must follow DB rows, not an R2 listing"
         assert any(a["username"] == "newbie" for a in dry_report["accounts"]["added_accounts"]), dry_report["accounts"]
         assert dry_report["objects_to_copy_count"] >= 1, dry_report
         assert dry_report["objects_already_present_same_size"] >= 300, dry_report
@@ -825,6 +829,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.after_back_old_keys = [o["Key"] for o in old_s3.list_objects_v2(Bucket=OLD_BUCKET).get("Contents", [])]
         for k in before_keys:
             assert k in self.after_back_old_keys
+        assert orphan_key not in self.after_back_old_keys, "unreferenced R2 object written after close must not be copied back"
         self.dump_path = report["dump"]
         self.checks.append("back saved pg_dump, replaced old tables in one transaction, raised sequences, copied new blobs without deleting old keys, verified both ways")
 
@@ -878,6 +883,14 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         # Revoked device stays revoked.
         self.cli_run("temp", base, "sync", ok=False)
         self.checks.append("after back, old Django: all 5 original devices + new extra + newbie device chat both ways, waiting message exactly once, photo/key update/membership/revoke preserved, revoked device refused")
+
+    def reopen_after_back(self, state):
+        self.run_move(self.worker_a, state, "reopen")
+        st, _, _, body = http_req("GET", self.worker_a["worker_url"] + "/api/me")
+        assert st != 503, (st, body)
+        status_code, _, _, status_body = http_req("POST", self.worker_a["worker_url"] + "/api/_load/status", body=None, headers={"x-load-key": LOAD_KEY, "content-type": "application/json"})
+        assert status_code == 200 and json.loads(status_body).get("closed") is False, (status_code, status_body)
+        self.checks.append("reopen after back cleared the closed flag inside the object and public routes no longer answer 503")
 
     def second_forward_and_chat(self):
         # Rebuild mapping for every account now in old Postgres (including post-move newbie).
@@ -1006,6 +1019,7 @@ def main():
         r.step("post-switch changes (all kinds) on new app", lambda: r.post_switch_changes(state))
         r.step("close, back dry-run, pg_dump, back transaction, Spaces copy, both-way verify", lambda: r.back_dry_and_back(state))
         r.step("chat after back on real old Django", r.chat_after_back)
+        r.step("reopen new app after back with its state", lambda: r.reopen_after_back(state))
         r.step("second forward move and chat again", r.second_forward_and_chat)
         print("\nREHEARSAL PASSED", flush=True)
         print("CHECKS:", json.dumps(r.checks, indent=2), flush=True)

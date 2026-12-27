@@ -4021,6 +4021,7 @@ section("CLOSE-1 close returns 503, stops scheduled jobs/alarms and does not dis
 	try {
 		let r = await call("GET", "/api/me");
 		assert.equal(r.status, 401);
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[]', '2026-12-26T00:00:00.000000+00:00', 0, 0, NULL, '')" });
 		r = await call("POST", "/api/_load/close", {}, { headers: { "x-load-key": "test-load-key" } });
 		assert.equal(r.status, 200, r.text);
 		assert.deepEqual(r.json, { closed: true });
@@ -4040,13 +4041,260 @@ section("CLOSE-1 close returns 503, stops scheduled jobs/alarms and does not dis
 		assert.deepEqual(r.json.jobs, []);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM job_state"))[0].n, 0);
 		// A pending wake row is not dispatched and no alarm is armed while closed.
-		await call("POST", "/api/_test/exec", { sql: "INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[]', '2026-12-26T00:00:00.000000+00:00', 0, 0, NULL, '')" });
 		r = await call("POST", "/api/_cron", { action: "alarm" }, { headers: { "x-cron-key": "test-cron-key" } });
 		assert.equal(r.status, 503);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM work_outbox WHERE done_at IS NULL"))[0].n, 1);
 		// close is idempotent
 		r = await call("POST", "/api/_load/close", {}, { headers: { "x-load-key": "test-load-key" } });
 		assert.equal(r.status, 200);
+	} finally { await mf.dispose(); }
+});
+
+
+// ---------------------------------------------------------------------------
+section("CLOSE-GUARD flag inside the object: held writes, 20-writer load, retries, methods/ops lists", async () => {
+	// Static check: every Store service method is either gated by Core_service_closed or the
+	// single bootstrap method (init). An added method with neither fails this test.
+	const storeSrc = read("app/chat_store.blood");
+	const svc = storeSrc.slice(storeSrc.indexOf("pub service Store {"), storeSrc.indexOf("pub layer Store.Live"));
+	const methods = [...svc.matchAll(/fn\s+(\w+)\s*\(\s*o:\s*artery\.Durable/g)].map((m) => m[1]);
+	const expectedMethods = ["init", "arm", "alarm", "run_due", "run_due_at", "run_alarm", "test_direct", "live_flush", "on_connect", "on_message", "on_close", "write"];
+	assert.deepEqual([...methods].sort(), [...expectedMethods].sort(), "new Store method must be gated (or added to the explicit list in this test)");
+	const layer = storeSrc.slice(storeSrc.indexOf("pub layer Store.Live"));
+	for (const name of methods) {
+		if (name === "init") continue;
+		const start = layer.indexOf(`fn ${name}(o: artery.Durable`);
+		assert.ok(start >= 0, `implementation for ${name} missing`);
+		const rest = layer.slice(start + 1);
+		const cut = rest.indexOf("\n    fn ");
+		const endBrace = rest.indexOf("\n}");
+		const body = rest.slice(0, Math.min(...[cut, endBrace].filter((x) => x >= 0)));
+		assert.ok(body.includes("Core_service_closed"), `${name} is neither gated by Core_service_closed nor on the explicit exception list`);
+	}
+	const opsSrc = read("app/chat_ops_store.blood");
+	const allowBlock = opsSrc.slice(opsSrc.indexOf("pub fn Core_closed_allowed"), opsSrc.indexOf("pub fn Ops_service_close"));
+	const allowed = [...allowBlock.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]).sort();
+	const expectedAllowed = [
+		"load_digest", "load_finalize", "load_link_email", "load_read_verify", "load_step",
+		"ops_export_begin", "ops_export_drop", "ops_export_sequences",
+		"ops_read_import_status", "ops_read_r2_refs", "ops_read_rows",
+		"ops_read_snapshot_digest", "ops_read_snapshot_page", "ops_service_close", "ops_service_reopen",
+	].sort();
+	assert.deepEqual(allowed, expectedAllowed, "the closed exception list changed; classify the new operation");
+	// Every operation dispatched in Store.write is either on that list or passes the default-deny
+	// guard at the top of Store.write. A new method outside Store.write is caught above.
+
+	const { mf, call } = await start();
+	try {
+		const bucket = await mf.getR2Bucket("FILES");
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "guard-g", [B]);
+		const tables = (await query(call, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")).map((r) => r.name)
+			.filter((name) => name === "sqlite_sequence" || (!name.startsWith("sqlite_") && !name.startsWith("_cf_") && !name.startsWith("d1_")));
+		if (!tables.includes("sqlite_sequence")) tables.push("sqlite_sequence");
+		async function snapDb() {
+			const out = {};
+			for (const t of tables) {
+				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) continue;
+				const rows = await query(call, `SELECT * FROM "${t}"`);
+				out[t] = rows.map((r) => JSON.stringify(r)).sort();
+			}
+			return JSON.stringify(out);
+		}
+		async function closeNow() {
+			const r = await loadCall(call, "/api/_load/close", {});
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.closed, true);
+		}
+		async function reopenNow() {
+			const r = await loadCall(call, "/api/_load/reopen", {});
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.closed, false);
+		}
+		async function arm(pattern, all = false) {
+			const r = await call("POST", "/api/_test/hold", { pattern, all });
+			assert.equal(r.status, 200, r.text);
+		}
+		async function holdArrived(n = 1, timeout = 15000) {
+			const end = Date.now() + timeout;
+			while (Date.now() < end) {
+				const r = await call("GET", "/api/_test/hold");
+				if (r.status === 200 && r.json.arrived >= n) return;
+				await new Promise((done) => setTimeout(done, 20));
+			}
+			throw new Error(`hold did not reach ${n} arrivals`);
+		}
+		async function releaseHold() {
+			const r = await call("POST", "/api/_test/hold/release", {});
+			assert.equal(r.status, 200, r.text);
+		}
+		function closed503(r, label) {
+			assert.equal(r.status, 503, `${label}: ${r.status} ${r.text}`);
+			assert.equal(r.headers.get("retry-after"), "60", `${label}: Retry-After ${r.headers.get("retry-after")}`);
+			assert.equal(r.json?.error, "closed", `${label}: ${r.text}`);
+		}
+
+		// 1. Normal save: send a group message; held after the Worker check, then closed.
+		await arm("^POST /api/groups/messages$");
+		const p1 = message(call, A.token, gid, 1, "held-save", "held-save-1");
+		await holdArrived();
+		await closeNow();
+		const frozen1 = await snapDb();
+		await releaseHold();
+		const r1 = await p1;
+		closed503(r1, "held message");
+		assert.equal(await snapDb(), frozen1, "held message changed state after close");
+		assert.equal((await query(call, `SELECT count(*) AS n FROM mls_delivery WHERE group_id='${gid}' AND message_id='held-save-1'`))[0].n, 0);
+		await reopenNow();
+		const r1r = await message(call, A.token, gid, 1, "held-save", "held-save-1");
+		assert.equal(r1r.status, 200, r1r.text);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM mls_delivery WHERE group_id='${gid}' AND message_id='held-save-1'`))[0].n, 1);
+
+		// 2. Token/sign-in write: login poll creates the device and token.
+		const st = await loginStart(call, { platform: "android", name: "Held Sign In" });
+		const ap = await call("POST", "/api/_test/approve-login", { user_code: st.json.user_code, username: "alice" });
+		assert.equal(ap.status, 200, ap.text);
+		const devicesBefore = (await query(call, "SELECT count(*) AS n FROM devices_device"))[0].n;
+		await arm("^POST /api/login/poll$");
+		const p2 = call("POST", "/api/login/poll", { device_code: st.json.device_code });
+		await holdArrived();
+		await closeNow();
+		const frozen2 = await snapDb();
+		await releaseHold();
+		const r2 = await p2;
+		closed503(r2, "held login poll");
+		assert.equal(await snapDb(), frozen2, "held login poll changed state after close");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM devices_device"))[0].n, devicesBefore);
+		await reopenNow();
+		const r2r = await call("POST", "/api/login/poll", { device_code: st.json.device_code });
+		assert.equal(r2r.status, 200, r2r.text);
+		assert.equal(r2r.json.status, "approved");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM devices_device"))[0].n, devicesBefore + 1);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM devices_device WHERE token_hash='${sha(r2r.json.token)}'`))[0].n, 1);
+
+		// 3. Upload finish / media metadata: release APK upload held after check; no R2 object/row.
+		await arm("^POST /api/releases$");
+		const p3 = uploadRelease(call, { version: "9.9.9", version_code: 999, platform: "android", apk: true });
+		await holdArrived();
+		await closeNow();
+		const frozen3 = await snapDb();
+		await releaseHold();
+		const r3 = await p3;
+		closed503(r3, "held release upload");
+		assert.equal(await snapDb(), frozen3, "held release upload changed state after close");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='9.9.9'"))[0].n, 0);
+		assert.equal((await bucket.list()).objects.filter((o) => o.key.startsWith("releases/android/") && o.key.endsWith("vchat-9.9.9.apk")).length, 0);
+		await reopenNow();
+		const r3r = await uploadRelease(call, { version: "9.9.9", version_code: 999, platform: "android", apk: true });
+		assert.equal(r3r.status, 201, r3r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='9.9.9'"))[0].n, 1);
+
+		// 4. Media file PUT to a signed URL: media guard in the object refuses after close; no R2 object.
+		const bl = await call("POST", "/api/blobs", { size: 10 }, { token: A.token });
+		assert.equal(bl.status, 201, bl.text);
+		const blobId = bl.json.id;
+		const putPath = (() => { const u = new URL(bl.json.put_url); return u.pathname + u.search; })();
+		await arm("^PUT /files/");
+		const p4 = call("PUT", putPath, undefined, { raw: Buffer.alloc(10, 7), headers: { "content-type": "application/octet-stream" } });
+		await holdArrived();
+		await closeNow();
+		const frozen4 = await snapDb();
+		await releaseHold();
+		const r4 = await p4;
+		closed503(r4, "held blob put");
+		assert.equal(await snapDb(), frozen4, "held blob put changed state after close");
+		assert.ok(!(await bucket.get(`blobs/${blobId}`)));
+		await reopenNow();
+		const r4r = await call("PUT", putPath, undefined, { raw: Buffer.alloc(10, 7), headers: { "content-type": "application/octet-stream" } });
+		assert.equal(r4r.status, 200, r4r.text);
+		assert.ok(await bucket.get(`blobs/${blobId}`));
+
+		// 5. Media metadata (blob_create) itself is gated inside the object too.
+		await arm("^POST /api/blobs$");
+		const p5 = call("POST", "/api/blobs", { size: 5 }, { token: A.token });
+		await holdArrived();
+		await closeNow();
+		const frozen5 = await snapDb();
+		await releaseHold();
+		const r5 = await p5;
+		closed503(r5, "held blob_create");
+		assert.equal(await snapDb(), frozen5, "held blob_create changed state after close");
+		assert.equal((await query(call, `SELECT count(*) AS n FROM blobs_blob WHERE id='${blobId}'`))[0].n, 1, "no extra blob row");
+		await reopenNow();
+		const r5r = await call("POST", "/api/blobs", { size: 5 }, { token: A.token });
+		assert.equal(r5r.status, 201, r5r.text);
+
+		// 6. Push claiming: notices/claim marks claimed_at; held then closed -> no claim.
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES ('${A.id}','t','b','2026-01-01T00:00:00.000000+00:00',NULL)` });
+		await arm("^POST /api/notices/claim$");
+		const p6 = call("POST", "/api/notices/claim", {}, { token: A.token });
+		await holdArrived();
+		await closeNow();
+		const frozen6 = await snapDb();
+		await releaseHold();
+		const r6 = await p6;
+		closed503(r6, "held notices claim");
+		assert.equal(await snapDb(), frozen6, "held notices claim changed state after close");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE claimed_at IS NOT NULL"))[0].n, 0);
+		await reopenNow();
+		const r6r = await call("POST", "/api/notices/claim", {}, { token: A.token });
+		assert.equal(r6r.status, 200, r6r.text);
+		assert.equal(r6r.json.notices.length, 1);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE claimed_at IS NOT NULL"))[0].n, 1);
+
+		// 6b. Sockets: an SSE events request held after the Worker check is refused inside the object.
+		await arm("^GET /api/events$");
+		const pS = call("GET", "/api/events", undefined, { headers: { authorization: `Bearer ${A.token}`, accept: "text/event-stream" } });
+		await holdArrived();
+		await closeNow();
+		const frozenS = await snapDb();
+		await releaseHold();
+		const rS = await pS;
+		closed503(rS, "held events socket");
+		assert.equal(await snapDb(), frozenS, "held events socket changed state after close");
+		await reopenNow();
+
+		// 7. Scheduled job (alarm): held after the scheduled state check, close, release -> fails, no writes.
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO push_timers (device_id, due_at_ms, kind, created_at, done_at) VALUES ('${B.id}', 0, 'test_notice', '2026-01-01T00:00:00.000000+00:00', NULL)` });
+		await arm("^POST /api/_cron$");
+		const p7 = call("POST", "/api/_test/scheduled", { nowMs: Date.now() });
+		await holdArrived();
+		await closeNow();
+		const frozen7 = await snapDb();
+		await releaseHold();
+		const r7 = await p7;
+		assert.equal(r7.status, 500, `held scheduled job should fail: ${r7.status} ${r7.text}`);
+		assert.ok((r7.json?.failed ?? []).includes("alarm"), r7.text);
+		assert.equal(await snapDb(), frozen7, "held scheduled job changed state after close");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_timers WHERE done_at IS NOT NULL"))[0].n, 0);
+		await reopenNow();
+		const r7r = await call("POST", "/api/_test/scheduled", { nowMs: Date.now() });
+		assert.equal(r7r.status, 200, r7r.text);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM push_notice WHERE device_id='${B.id}'`))[0].n, 1);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM push_timers WHERE device_id='${B.id}'`))[0].n, 0);
+
+		// 8. Close under load: 20 writers completed a first wave; second 20 are held in flight.
+		const N = 20;
+		const first = await Promise.all(Array.from({ length: N }, (_, i) => message(call, A.token, gid, 1, `load-a-${i}`, `load-guard-a-${i}`)));
+		assert.ok(first.every((r) => r.status === 200), first.map((r) => `${r.status} ${r.text}`).join("; "));
+		await arm("^POST /api/groups/messages$", true);
+		const secondP = Array.from({ length: N }, (_, i) => message(call, A.token, gid, 1, `load-b-${i}`, `load-guard-b-${i}`));
+		await holdArrived(N, 20000);
+		await closeNow();
+		const frozen8 = await snapDb();
+		await releaseHold();
+		const second = await Promise.all(secondP);
+		for (const r of second) closed503(r, "blocked load writer");
+		assert.equal(await snapDb(), frozen8, "state changed after close under load");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE message_id LIKE 'load-guard-a-%'"))[0].n, N);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE message_id LIKE 'load-guard-b-%'"))[0].n, 0);
+		await reopenNow();
+		const retries = await Promise.all(Array.from({ length: N }, (_, i) => message(call, A.token, gid, 1, `load-b-${i}`, `load-guard-b-${i}`)));
+		assert.ok(retries.every((r) => r.status === 200), retries.map((r) => `${r.status} ${r.text}`).join("; "));
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE message_id LIKE 'load-guard-a-%'"))[0].n, N);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE message_id LIKE 'load-guard-b-%'"))[0].n, N);
+		assert.equal((await query(call, "SELECT COUNT(*) AS n FROM (SELECT message_id FROM mls_delivery WHERE message_id LIKE 'load-guard-%' GROUP BY group_id, message_id HAVING COUNT(*) != 1)"))[0].n, 0);
 	} finally { await mf.dispose(); }
 });
 

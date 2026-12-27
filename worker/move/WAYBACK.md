@@ -17,7 +17,15 @@ The way back is two explicit commands:
 
 # 3. The real back (old Django must be stopped):
 ... worker/move/move.py back --state STATE
+
+# To undo a close without going back (explicit, idempotent):
+... worker/move/move.py reopen --state STATE
 ```
+
+`reopen` clears `meta.service_closed` inside the object (`/api/_load/reopen`, in one atomic
+object call); while closed, every write goes through one guard at the top of `Store.write` and the
+explicit exception list is only load/move/dump/verify/health/close/reopen. Alarms, sockets, push
+claiming, media operations and the media PUT guard check the same flag inside the object.
 
 `back` does this in order:
 

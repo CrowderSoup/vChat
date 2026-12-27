@@ -75,6 +75,56 @@ function forwardedHeaders(request, env, requestId) {
 
 const dec = new TextDecoder();
 const enc = new TextEncoder();
+
+// Test-only pause between the Worker's open-state check and the object write. TEST_MODE is off in
+// production (cloudflare.config.ts never sets it); the test routes answer 404 without it.
+let testHold = null;
+async function testHoldGate(env, method, pathname) {
+	if (env.TEST_MODE !== "1" || !testHold) return;
+	if (!testHold.pattern.test(method + " " + pathname)) return;
+	if (!testHold.all && testHold.arrived > 0) return;
+	testHold.arrived += 1;
+	const mine = testHold;
+	while (!mine.released) await new Promise((done) => setTimeout(done, 10));
+}
+function testHoldControl(request, env, url) {
+	if (env.TEST_MODE !== "1") return new Response("Not Found\n", { status: 404 });
+	const key = request.headers.get("x-test-key") ?? "";
+	if (!env.TEST_KEY || key !== env.TEST_KEY) return new Response("Not Found\n", { status: 404 });
+	if (url.pathname === "/api/_test/hold/release") {
+		if (testHold) testHold.released = true;
+		return jsonResponse(200, { ok: true });
+	}
+	if (url.pathname === "/api/_test/hold" && request.method === "GET") {
+		return jsonResponse(200, { armed: Boolean(testHold), arrived: testHold?.arrived ?? 0, released: testHold?.released ?? false });
+	}
+	return new Response("Not Found\n", { status: 404 });
+}
+async function armTestHold(request, env) {
+	if (env.TEST_MODE !== "1") return new Response("Not Found\n", { status: 404 });
+	const key = request.headers.get("x-test-key") ?? "";
+	if (!env.TEST_KEY || key !== env.TEST_KEY) return new Response("Not Found\n", { status: 404 });
+	let body = {};
+	try { body = await request.json(); } catch {}
+	const pattern = String(body.pattern ?? "");
+	if (!pattern) return jsonResponse(400, { error: "pattern required" });
+	testHold = { pattern: new RegExp(pattern), all: body.all === true, arrived: 0, released: false };
+	return jsonResponse(200, { ok: true });
+}
+
+async function mediaGuard(env, ctx) {
+	const now = Date.now();
+	const headers = {
+		"content-type": "application/json",
+		"x-vchat-inside": env.SIGNING_KEY ?? "",
+		"x-vchat-now": String(Math.floor(now / 1000)),
+		"x-vchat-now-ms": String(now),
+		"x-vchat-request-id": crypto.randomUUID(),
+	};
+	const res = await app.fetch(new Request("http://vchat/api/_inside/media", { method: "POST", headers, body: "{}" }), env, ctx);
+	if (res.status === 200) return null;
+	return res;
+}
 function b64urlDecode(s) {
 	const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
 	const b64 = s.replaceAll("-", "+").replaceAll("_", "/") + pad;
@@ -159,13 +209,15 @@ function serveStatic(request, url) {
 	return new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers });
 }
 
-async function serveFile(request, env, url) {
+async function serveFile(request, env, ctx, url) {
 	const token = decodeURIComponent(url.pathname.slice("/files/".length));
 	const payload = await verifyFileToken(env, token);
 	if (!payload) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 	if (!env.FILES) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 	if (payload.op === "put") {
 		if (request.method !== "PUT") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "PUT" } });
+		const closed = await mediaGuard(env, ctx);
+		if (closed) return closed;
 		const bytes = await request.arrayBuffer();
 		if (payload.size !== undefined && bytes.byteLength !== payload.size) {
 			return new Response("Bad Request\n", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -266,8 +318,8 @@ function releaseKeyOk(env, request) {
 	for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
 	return diff === 0;
 }
-function jsonResponse(status, obj) {
-	return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+function jsonResponse(status, obj, headers = {}) {
+	return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...headers } });
 }
 function releaseFilename(platform, version, raw) {
 	if (platform === "android") return `vchat-${version}.apk`;
@@ -307,9 +359,10 @@ async function releaseUploadCall(env, ctx, nowMs, body) {
 	const request = new Request("http://vchat/api/_inside/release-upload", { method: "POST", headers, body: JSON.stringify(body) });
 	const res = await app.fetch(request, env, ctx);
 	const text = await res.text();
+	const retryAfter = res.headers.get("retry-after") ?? "";
 	let json = null;
 	try { json = JSON.parse(text); } catch {}
-	return { status: res.status, text, json };
+	return { status: res.status, text, json, retryAfter };
 }
 async function abortStaleUploads(env, ctx, nowMs) {
 	const listed = await releaseUploadCall(env, ctx, nowMs, { action: "abortable" });
@@ -339,6 +392,8 @@ async function abortStaleUploads(env, ctx, nowMs) {
 async function handleDirectRelease(request, env, ctx, url) {
 	if (!releaseKeyOk(env, request)) return jsonResponse(401, { error: "unauthorized" });
 	if (!env.FILES) return jsonResponse(503, { error: "files unavailable" });
+	const closed = await mediaGuard(env, ctx);
+	if (closed) return closed;
 	const path = url.pathname;
 	const now = requestNowMs(request, env);
 	if (path === "/api/releases/direct/init" && request.method === "POST") {
@@ -362,8 +417,9 @@ async function handleDirectRelease(request, env, ctx, url) {
 		});
 		if (begun.status !== 201) {
 			try { await upload.abort(); } catch {}
-			if (begun.json) return jsonResponse(begun.status, begun.json);
-			return jsonResponse(begun.status || 503, { error: "upload init failed" });
+			const h = begun.retryAfter ? { "retry-after": begun.retryAfter } : {};
+			if (begun.json) return jsonResponse(begun.status, begun.json, h);
+			return jsonResponse(begun.status || 503, { error: "upload init failed" }, h);
 		}
 		return jsonResponse(201, { upload_id: upload.uploadId, key, part_size: RELEASE_PART_SIZE });
 	}
@@ -374,7 +430,10 @@ async function handleDirectRelease(request, env, ctx, url) {
 		if (!key.startsWith("releases/") || key.includes("..") || !uploadId || !Number.isInteger(partNo) || partNo < 1 || partNo > 10000) return jsonResponse(400, { error: "bad part" });
 		const lookup = await releaseUploadCall(env, ctx, now, { action: "lookup", upload_id: uploadId });
 		if (lookup.status === 404) return jsonResponse(404, { error: "unknown upload" });
-		if (lookup.status !== 200 || !lookup.json) return jsonResponse(503, { error: "upload lookup failed" });
+		if (lookup.status !== 200 || !lookup.json) {
+			const h = lookup.retryAfter ? { "retry-after": lookup.retryAfter } : {};
+			return jsonResponse(lookup.status || 503, lookup.json ?? { error: "upload lookup failed" }, h);
+		}
 		const intent = lookup.json;
 		if (intent.key !== key) return jsonResponse(409, { error: "upload key mismatch" });
 		if (intent.status !== "pending") return jsonResponse(410, { error: `upload ${intent.status}` });
@@ -395,7 +454,10 @@ async function handleDirectRelease(request, env, ctx, url) {
 		if (!uploadId || parts.length === 0 || parts.some((p) => !Number.isInteger(p.partNumber) || p.partNumber < 1 || !p.etag)) return jsonResponse(400, { error: "bad parts" });
 		const lookup = await releaseUploadCall(env, ctx, now, { action: "lookup", upload_id: uploadId });
 		if (lookup.status === 404) return jsonResponse(404, { error: "unknown upload" });
-		if (lookup.status !== 200 || !lookup.json) return jsonResponse(503, { error: "upload lookup failed" });
+		if (lookup.status !== 200 || !lookup.json) {
+			const h = lookup.retryAfter ? { "retry-after": lookup.retryAfter } : {};
+			return jsonResponse(lookup.status || 503, lookup.json ?? { error: "upload lookup failed" }, h);
+		}
 		const intent = lookup.json;
 		if (intent.platform !== meta.platform || intent.version !== meta.version || Number(intent.version_code) !== meta.version_code || intent.filename !== meta.filename) {
 			return jsonResponse(409, { error: "upload metadata mismatch" });
@@ -442,7 +504,10 @@ async function handleDirectRelease(request, env, ctx, url) {
 		const text = await res.text();
 		if (res.status < 200 || res.status >= 300) {
 			await releaseUploadCall(env, ctx, now, { action: "fail", upload_id: uploadId, error: `release record status ${res.status}` });
-			return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
+			const h = { "content-type": "application/json" };
+			const ra = res.headers.get("retry-after");
+			if (ra) h["retry-after"] = ra;
+			return new Response(text, { status: res.status, headers: h });
 		}
 		return new Response(text, { status: 201, headers: { "content-type": "application/json" } });
 	}
@@ -619,6 +684,7 @@ async function runScheduled(event, env, ctx, opts = {}) {
 				"x-vchat-request-id": crypto.randomUUID(),
 			};
 			if (opts.testFaults && opts.testFaults[action]) headers["x-vchat-fault"] = String(opts.testFaults[action]);
+			await testHoldGate(env, "POST", "/api/_cron");
 			const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action }) });
 			const res = await app.fetch(request, env, ctx);
 			status = res.status;
@@ -676,6 +742,10 @@ async function loadState(env, ctx) {
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		if (env.TEST_MODE === "1" && url.pathname.startsWith("/api/_test/hold")) {
+			if (request.method === "POST" && url.pathname === "/api/_test/hold") return armTestHold(request, env);
+			return testHoldControl(request, env, url);
+		}
 		if (request.method !== "OPTIONS" && !gateExempt(url.pathname)) {
 			const state = await loadState(env, ctx);
 			if (!state.ok || !state.finalized || state.closed) {
@@ -686,6 +756,7 @@ export default {
 				return wrapResponse(request, closed, env, url);
 			}
 		}
+		await testHoldGate(env, request.method, url.pathname);
 		const oldHost = originHost(webOrigin(env, "old"));
 		const newHost = originHost(webOrigin(env, "new"));
 		if (oldHost && (url.hostname === oldHost || url.hostname === newHost)) {
@@ -722,7 +793,7 @@ export default {
 		}
 		if (url.pathname.startsWith("/files/")) {
 			try {
-				const res = await serveFile(request, env, url);
+				const res = await serveFile(request, env, ctx, url);
 				return wrapResponse(request, res, env, url);
 			} catch (error) {
 				const res = new Response("Internal Server Error\n", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });

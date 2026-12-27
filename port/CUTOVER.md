@@ -120,6 +120,12 @@ the freeze window).
 
 ## Go-back point
 
+- **Undo a close without going back:** `... move.py reopen --state "$STATE"` clears the closed
+  flag inside the object (idempotent). While closed, the object refuses every write except the
+  explicit load/move/dump/verify/health/close/reopen operations; alarms, sockets, push claiming
+  and media check the same flag inside the object. `test.mjs` covers held saves, upload finish,
+  token/sign-in writes, push claim, media PUT/blob/release, scheduled alarm, 20-writer close under
+  load and retries; `move/rehearse.py` covers close, back and reopen with the state.
 - **Before finalize:** abort the move. The new app is still closed; unfreeze
   the old app and continue on old Postgres/Spaces (the move only read them).
 - **After finalize:** the complete way back is built and rehearsed:

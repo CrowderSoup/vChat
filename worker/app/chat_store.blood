@@ -97,32 +97,50 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
     }
 
     fn arm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Core_arm_next(o)?
+            return
+        }
         Core_arm_next(o)?
     }
 
     fn alarm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Ops_alarm(o)?
+            return
+        }
         Ops_alarm(o)?
     }
 
     fn run_due(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
         let now_ms = Core_clock_ms(o)?
         Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
     }
 
     fn run_due_at(o: artery.Durable, now_ms: i64) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
         Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
     }
 
     fn run_alarm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Ops_alarm(o)?
+            return
+        }
         Ops_alarm(o)?
     }
 
     fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            fail artery.BindingError { binding: "closed", reason: "service is closed" }
+        }
         let run = o.exec(sql, [])?
         run.changes.to_i64()
     }
 
     fn live_flush(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
         let rows = o.sql("SELECT id, channel, event, data FROM live_queue ORDER BY id LIMIT 200", [])?
         for r in rows {
             let ev = r.text("event")
@@ -134,18 +152,30 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
     }
 
     fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            let _ = try { artery.Durable.close(o, socket.clone(), 1001, "service closed")?; true } catch { artery.BindingError { .. } => false }
+            return
+        }
         vsuite.live_on_connect(o, socket)?
     }
 
     fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            let _ = try { artery.Durable.close(o, socket.clone(), 1001, "service closed")?; true } catch { artery.BindingError { .. } => false }
+            return
+        }
         vsuite.live_on_message(o, socket, text)?
     }
 
     fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
         vsuite.live_on_close(o, socket, code, reason)?
     }
 
     fn write(o: artery.Durable, op: str, args_text: str) -> str fails { artery.BindingError } {
+        if !Core_closed_allowed(op) && !(Core_test_mode() && op == "test_query") && Core_service_closed(o)? {
+            return Core_env(503, "{\"error\":\"closed\"}")
+        }
         let Some(parsed) = Core_parse(args_text) else { return Core_json_err(500, "bad args") }
         let args = Core_Args { value: parsed }
         let rid = Core_arg_text(args, "request_id")
@@ -163,7 +193,7 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
             Blobs_store(o, op, args)?
         } else if op == "release_upsert" || op == "release_upload_admin" || op == "dl_index" || op == "dl_file" {
             Releases_store(o, op, args)?
-        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "ops_job_record" || op == "ops_service_close" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "ops_job_record" || op == "ops_service_close" || op == "ops_service_reopen" || op == "media_guard" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
             Ops_store(o, op, args)?
         } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
             Web_store(o, op, args)?

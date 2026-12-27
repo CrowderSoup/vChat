@@ -251,14 +251,18 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
         let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
         let env = Store.write(Store.named("global"), "ops_job_record", args)?
         let (status, resp) = Core_env_split(env)
-        return artery.Response.json(status, Core_spaced_json(resp))
+        let res = artery.Response.json(status, Core_spaced_json(resp))
+        if status == 503 { res.headers.set("retry-after", "60") }
+        return res
     }
     if action == "prune" {
         let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body.clone(), origin, "")
         let env = Store.write(Store.named("global"), "ops_prune", args)?
         if !Core_op_skips_receipt("ops_prune") { Store.arm(Store.named("global"))? }
         let (status, resp) = Core_env_split(env)
-        return artery.Response.json(status, Core_spaced_json(resp))
+        let res = artery.Response.json(status, Core_spaced_json(resp))
+        if status == 503 { res.headers.set("retry-after", "60") }
+        return res
     }
     if action == "dispatch" {
         Store.run_due_at(Store.named("global"), now_ms)?
@@ -279,7 +283,9 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
 }
 
 pub fn Core_resp_error(status: u16, msg: str) -> artery.Response {
-    artery.Response.json(status, Core_spaced_json("{\"error\":${Core_quote(msg)}}"))
+    let res = artery.Response.json(status, Core_spaced_json("{\"error\":${Core_quote(msg)}}"))
+    if status == 503 { res.headers.set("retry-after", "60") }
+    res
 }
 
 pub fn Core_parse_ref_keys(body: str) -> Option<Vec<str>> {
@@ -320,6 +326,7 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
     let Some(gv) = Core_parse(gbody) else { return Core_resp_error(503, "cleanup status unparsable") }
     let finalized = Core_bool_at(gv, "finalized") ?? false
     if !finalized { return Core_resp_error(409, "cleanup refused before import_finalized") }
+    if Core_bool_at(gv, "closed") ?? false { return Core_resp_error(503, "service closed") }
     // Only blobs/ and releases/; find old keys, check fresh references before any delete and enforce limits.
     let old_keys: Vec<str> = []
     let checked: i64 = 0

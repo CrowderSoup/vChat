@@ -115,6 +115,7 @@ pub fn Core_fcm_access_token(o: artery.Durable, cfg: Core_Fcm, now_ms: i64, now_
     let .Some(v) = Core_parse(res.text_body()) else { return .None }
     let token = Core_text_at(v.clone(), "access_token") ?? ""
     if token.len() == 0 { return .None }
+    if Core_service_closed(o)? { return .None }
     let expires_in: i64 = match Core_value_at(v, "expires_in") {
         .Some(x) => Core_py_int_opt(x) ?? 3600,
         .None => 3600,
@@ -173,7 +174,7 @@ pub fn Core_arm_next(o: artery.Durable) needs { artery.Storage, artery.Vars } fa
     }
     let due = Core_arm_due(o)?
     if due is .Some(ms) {
-        let want = if ms < 0 { 0 } else { ms }.to_u64()
+        let want = if ms <= 0 { 1 } else { ms }.to_u64()
         o.set_alarm(want)?
     } else {
         if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
@@ -206,6 +207,7 @@ pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { art
     let rows = o.sql("SELECT id, kind, payload, attempts, created_at FROM work_outbox WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY id LIMIT 100", [Core_i(now_ms)])?
     let cutoff = Core_timestamp(now_ms - 600000)
     for row in rows {
+        if Core_service_closed(o)? { return }
         let wid = row.int("id")
         let kind = row.text("kind")
         let payload = row.text("payload")
@@ -251,6 +253,7 @@ pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { art
                                 }
                                 try {
                                     let res = artery.Fetch.send(req)?
+                                    if Core_service_closed(o)? { return }
                                     if res.status >= 200 && res.status < 300 {
                                         // sent
                                     } else {
@@ -274,6 +277,7 @@ pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { art
                     if !mut_done { remaining.push(did.clone()) }
                 }
             }
+            if Core_service_closed(o)? { return }
             if remaining.len() == 0 {
                 let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
             } else {
@@ -349,8 +353,10 @@ pub fn Ops_alarm(o: artery.Durable) needs { artery.Storage, artery.Vars, artery.
     let now_sec = now_ms / 1000
     let now_s = Core_timestamp(now_ms)
     let _ = vsuite.receipt_tidy(o, now_sec)?
+    if Core_service_closed(o)? { return }
     let timers = o.sql("SELECT id, device_id FROM push_timers WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY due_at_ms, id", [Core_i(now_ms)])?
     for t in timers {
+        if Core_service_closed(o)? { return }
         let tid = t.int("id")
         let did = t.text("device_id")
         let _ = o.exec("INSERT OR IGNORE INTO push_notice (device_id, title, body, created_at, claimed_at, timer_id) VALUES (?, 'vChat', 'Push works! This arrived while vChat was closed.', ?, NULL, ?)", [Core_t(did.clone()), Core_t(now_s.clone()), Core_i(tid)])?
@@ -359,7 +365,9 @@ pub fn Ops_alarm(o: artery.Durable) needs { artery.Storage, artery.Vars, artery.
             Core_wake(o, [did], now_s.clone())?
         }
     }
+    if Core_service_closed(o)? { return }
     Core_dispatch_due(o, now_ms, now_s)?
+    if Core_service_closed(o)? { return }
     Core_housekeeping(o, now_s.clone())?
     Core_arm_next(o)?
 }

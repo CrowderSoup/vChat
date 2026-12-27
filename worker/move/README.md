@@ -6,7 +6,7 @@ and for going back by copying the complete state.
 
 | File | Purpose |
 |---|---|
-| `move.py` | Resumable steps: `export`, `copy --phase live|final`, `load --mapping`, `verify`, `finalize`, `status`, `close`, `back [--dry-run]`. |
+| `move.py` | Resumable steps: `export`, `copy --phase live|final`, `load --mapping`, `verify`, `finalize`, `status`, `close`, `reopen`, `back [--dry-run]`. |
 | `export_postgres.py` | Reads old Postgres in **one** `REPEATABLE READ READ ONLY` transaction, writes NDJSON + chained SHA-256 digests + every sequence, validates schema. |
 | `worker_harness.mjs` | Local rehearsal Worker in Miniflare, a small S3 HTTP bridge to its R2 binding, and a fake OIDC provider for Antigen sign-up. |
 | `rehearse.py` | One-command local Postgres + MinIO + real Django + real `vchat-cli` rehearsal, including going back and moving forward again. |

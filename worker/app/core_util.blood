@@ -422,7 +422,7 @@ pub fn Core_coerce_py_str(v: Option<std.json.Value>) -> str {
 
 /// Read-only operations (and test helpers) never store a request receipt.
 pub fn Core_op_skips_receipt(op: str) -> bool {
-    if op == "sync" || op == "me" || op == "user" || op == "delivered" || op == "keypackages_get" || op == "events_hello" { return true }
+    if op == "sync" || op == "me" || op == "user" || op == "delivered" || op == "keypackages_get" || op == "events_hello" || op == "media_guard" { return true }
     if op.starts_with("ops_read_") || op.starts_with("load_read_") || op.starts_with("web_read_") || op.starts_with("web_") { return true }
     op.starts_with("test_")
 }

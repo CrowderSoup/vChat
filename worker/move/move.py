@@ -9,6 +9,7 @@ Subcommands:
   finalize  run full verify itself, then atomically open the new app
   status    read load/finalize/closed status (allowed after finalize)
   close     close the new app again (503, scheduled jobs and push off)
+  reopen    undo a close without going back (idempotent; inside the object)
   back [--dry-run]: copy the complete new state back to old Postgres/Spaces, verify, ready old server
 
 Every forward command that mutates or verifies the move refuses once the new
@@ -1119,6 +1120,24 @@ def cmd_close(args, paths):
     log("closed: public routes 503 with Retry-After, scheduled jobs and push disabled")
 
 
+def cmd_reopen(args, paths):
+    st = load_status()
+    if st.get("finalized") is not True:
+        raise MoveError("new app is not finalized; reopen is only for an opened app")
+    code, js, txt = http_json("POST", "/api/_load/reopen", {}, {"x-load-key": load_key()})
+    if code != 200 or not isinstance(js, dict) or js.get("closed") is not False:
+        raise MoveError(f"reopen failed: HTTP {code} {txt[:300]}")
+    st2 = load_status()
+    if st2.get("finalized") is not True or st2.get("closed") is not False:
+        raise MoveError(f"reopen did not stick: {st2!r}")
+    try:
+        paths["closed"].unlink()
+    except FileNotFoundError:
+        pass
+    write_json_atomic(paths["root"] / "reopened.json", {"reopened_at": datetime.now(timezone.utc).isoformat()})
+    log("reopened: object serves public routes again; closed flag cleared inside the object")
+
+
 def cmd_back(args, paths):
     st = load_status()
     if st.get("finalized") is not True or st.get("closed") is not True:
@@ -1217,6 +1236,8 @@ def main(argv=None):
             cmd_status(args, paths)
         elif cmd == "close":
             cmd_close(args, paths)
+        elif cmd == "reopen":
+            cmd_reopen(args, paths)
         elif cmd == "back":
             cmd_back(args, paths)
         else:

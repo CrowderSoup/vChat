@@ -125,7 +125,15 @@ pub fn Core_call(op: str, args: str, origin: str, now_ms: i64) -> artery.Respons
         }
         return Core_not_found()
     }
-    artery.Response.json(status, Core_spaced_json(body))
+    if status == 503 && body == "{\"error\":\"closed\"}" {
+        let out = artery.Response.json(503, "{\"error\":\"closed\"}")
+        out.headers.set("cache-control", "no-store")
+        out.headers.set("retry-after", "60")
+        return out
+    }
+    let res = artery.Response.json(status, Core_spaced_json(body))
+    if status == 503 { res.headers.set("retry-after", "60") }
+    res
 }
 
 pub fn Core_test_mode() -> bool needs { artery.Vars } {
@@ -175,6 +183,9 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let raw_name = if platform == "android" { "vchat-$version.apk" } else { apk.filename.clone() }
         let filename = Core_release_filename_safe(raw_name)
         if filename.len() == 0 { filename = "vchat-$version" }
+        let gargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        let gres = Core_call("media_guard", gargs, origin.clone(), now_ms)?
+        if gres.status != 200 { return gres }
         let blob_key = ""
         let tries: i64 = 0
         while blob_key.len() == 0 && tries < 5 {
@@ -238,6 +249,12 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let extra = "\"action\":${Core_quote(Core_text_at(v.clone(), "action") ?? "")},\"upload_id\":${Core_quote(Core_text_at(v.clone(), "upload_id") ?? "")},\"key\":${Core_quote(Core_text_at(v.clone(), "key") ?? "")},\"platform\":${Core_quote(Core_text_at(v.clone(), "platform") ?? "")},\"version\":${Core_quote(Core_text_at(v.clone(), "version") ?? "")},\"version_code\":${Core_int_at(v.clone(), "version_code") ?? 0},\"size\":${Core_int_at(v.clone(), "size") ?? 0},\"filename\":${Core_quote(Core_text_at(v.clone(), "filename") ?? "")},\"error\":${Core_quote(err)}"
         let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, "", origin, extra)
         return Core_call("release_upload_admin", args, origin, now_ms)?
+    }
+    if path == "/api/_inside/media" {
+        if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
+        if method != "POST" { return Core_405("POST") }
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, "")
+        return Core_call("media_guard", args, origin, now_ms)?
     }
     if path == "/api/_inside/events" {
         if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
@@ -433,6 +450,12 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
         let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
         return Core_call("ops_service_close", args, origin, now_ms)?
+    }
+    if path == "/api/_load/reopen" {
+        if method != "POST" { return Core_405("POST") }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
+        let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        return Core_call("ops_service_reopen", args, origin, now_ms)?
     }
     if path == "/api/_load/status" {
         if method != "POST" && method != "GET" { return Core_405("GET, POST") }
