@@ -30,7 +30,11 @@ pub fn Web_email_owned_by_other(o: artery.Durable, uid: i64, email: str) -> bool
 
 /// Profile fields from sign-in: only a verified email is ever written, and never one another account has.
 pub fn Web_profile_update(o: artery.Durable, uid: i64, given: str, family: str, verified_email: str) needs { artery.Storage } fails { artery.BindingError } {
-    if given.len() > 0 { let _ = o.exec("UPDATE accounts SET first_name = ? WHERE id = ?", [Core_t(Web_trim_len(given, 150)), Core_i(uid)])? }
+    // display_name is the first name, else the username, everywhere: the two change together.
+    if given.len() > 0 {
+        let first = Web_trim_len(given, 150)
+        let _ = o.exec("UPDATE accounts SET first_name = ?, display_name = ? WHERE id = ?", [Core_t(first.clone()), Core_t(first), Core_i(uid)])?
+    }
     if family.len() > 0 { let _ = o.exec("UPDATE accounts SET last_name = ? WHERE id = ?", [Core_t(Web_trim_len(family, 150)), Core_i(uid)])? }
     if verified_email.len() > 0 {
         let e = Web_trim_len(verified_email, 150)

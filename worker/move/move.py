@@ -1155,6 +1155,10 @@ def cmd_back(args, paths):
         raise MoveError("back requires an open, then closed new app (run close first)")
     db_url = require_env("SOURCE_DATABASE_URL", "DATABASE_URL")
     new_client, new_bucket, latest, manifest, new_rows = fresh_new_export()
+    # Old Django has no display_name; Snapshot derives it from the first name. Do the same here, because
+    # sign-ins before the M7 fix changed only first_name in the new app.
+    for row in new_rows.get("accounts", []):
+        row["display_name"] = row["first_name"] or row["username"]
     old_client, old_bucket = make_s3("old")
     plan = back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket)
     if args.dry_run:
@@ -1239,12 +1243,12 @@ def main(argv=None):
             cmd_copy(args, paths)
         elif cmd == "load":
             cmd_load(args, paths)
+        elif cmd == "reset":
+            cmd_reset(args, paths)
         elif cmd == "verify":
             cmd_verify(args, paths)
         elif cmd == "finalize":
             cmd_finalize(args, paths)
-        elif cmd == "reset":
-            cmd_reset(args, paths)
         elif cmd == "status":
             cmd_status(args, paths)
         elif cmd == "close":

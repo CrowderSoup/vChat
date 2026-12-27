@@ -737,6 +737,8 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.cli_run("bob", base, "sync")
         # Antigen sign-up after the move (old server cannot web-sign them in; back must list).
         self.sign_in_antigen_account(self.worker_a, "newbie", "sub-newbie", "newbie@example.com", "Newbie")
+        # M7: an existing person signs in with another name at Antigen.
+        self.sign_in_antigen_account(self.worker_a, "alice", "rehearsal-sub-alice", "alice@example.com", "Alicia")
         self.newbie_token, self.newbie_id = self.create_device_via_ops(self.worker_a, "newbie", "Newbie CLI", "newbie")
         self.cli_run("newbie", base, "whoami")
         # New device for alice; approve it through the real CLI flow; spend key packages.
@@ -819,6 +821,8 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         with psycopg.connect(self.db_url) as conn:
             newbie = conn.execute("SELECT id FROM users_user WHERE username='newbie'").fetchone()
             assert newbie is not None
+            names = dict(conn.execute("SELECT username, first_name FROM users_user WHERE username IN ('alice', 'carol')").fetchall())
+            assert names == {"alice": "Alicia", "carol": "Carol\u2028Line\u0085Two"}, names
             temp_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.temp_id,)).fetchone()
             assert temp_rev and temp_rev[0] is not None
             extra_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.extra_id,)).fetchone()
@@ -944,26 +948,26 @@ def main():
         state = r.tmp / "state-a"
         r.step("move export (live)", lambda: r.run_move(r.worker_a, state, "export"))
         r.step("move copy --phase live", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "live"))
+        r.step("move load of the live export (given up later)", lambda: r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path)))
         r.step("live source changes", r.live_mutation)
         r.step("freeze old server (stop Django)", r.stop_django)
         r.step("export schema guard (unexpected missing column/table refused)", r.schema_guard)
         r.step("move export (final)", lambda: r.run_move(r.worker_a, state, "export"))
-        r.step("move load of the live export (given up later)", lambda: r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path)))
         r.step("move copy --phase final", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "final"))
         inv = json.loads((state / "bucket.json").read_text())
         changed_phase = [k for k, v in inv["objects"].items() if v.get("phase") == "final"]
         assert set(changed_phase) == {r.changed_key, f"blobs/{r.new_blob_id}"}, changed_phase
         assert len(inv["objects"]) >= 301, len(inv["objects"])
         r.checks.append(f"final copy only changed {len(changed_phase)} objects, skipped {len(inv['objects']) - len(changed_phase)}")
-        r.step("move load (interrupt + resume)", lambda: r.run_load_with_interrupt(r.worker_a, state))
-        r.step("public app is still closed before finalize", lambda: r.verify_http_closed(r.worker_a))
-        r.step("move verify (old DB+bucket vs new)", lambda: r.run_move(r.worker_a, state, "verify"))
-        r.checks.append("verify passed before finalize against live old DB and both buckets")
         res = r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path), check=False)
         assert res.returncode != 0 and "differs" in res.stderr, res.stderr[-600:]
         r.step("move reset (a newer export replaces a started load)", lambda: r.run_move(r.worker_a, state, "reset"))
         assert not (state / "load_progress.json").exists()
         r.checks.append("a newer export is refused over a started load until reset gives that load up")
+        r.step("move load (interrupt + resume)", lambda: r.run_load_with_interrupt(r.worker_a, state))
+        r.step("public app is still closed before finalize", lambda: r.verify_http_closed(r.worker_a))
+        r.step("move verify (old DB+bucket vs new)", lambda: r.run_move(r.worker_a, state, "verify"))
+        r.checks.append("verify passed before finalize against live old DB and both buckets")
 
         state_b = r.tmp / "state-b"
         r.step("start new Worker B for tamper refusal tests", lambda: setattr(r, "worker_b", r.start_harness("b")))

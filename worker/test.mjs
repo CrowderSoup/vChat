@@ -3182,6 +3182,11 @@ section("FIX5 sign-in stores only verified emails and never another account's em
 		assert.equal(row[0].email, "newbie@example.com");
 		const victim = await query(call, "SELECT email FROM accounts WHERE username='victim'");
 		assert.equal(victim[0].email, "victim@example.com");
+		// M7: a changed name at Antigen changes both name columns, as the move derives one from the other.
+		r = await signIn("sub-new", { email: "newbie@example.com", email_verified: true, preferred_username: "newbie", given_name: "Nora" });
+		assert.equal(r.status, 302, r.text);
+		row = await query(call, "SELECT first_name, display_name FROM accounts WHERE username='newbie'");
+		assert.deepEqual(row[0], { first_name: "Nora", display_name: "Nora" });
 		// An unverified email matching an existing account is refused, not a new empty duplicate.
 		const before = (await query(call, "SELECT count(*) AS n FROM accounts"))[0].n;
 		r = await signIn("sub-bad", { email: "victim@example.com", email_verified: false, preferred_username: "baddupe" });
