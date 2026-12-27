@@ -86,6 +86,8 @@ const out = {};
 const worker = await start();
 try {
 	const { call } = worker;
+	const fin = await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+	assert.equal(fin.status, 200, JSON.stringify(fin));
 	const tokens = { alice: "vct_compare_alice", bob: "vct_compare_bob", carol: "vct_compare_carol" };
 	for (const [name, first] of [["alice", "Alice"], ["bob", "Bob"], ["carol", ""]]) {
 		let r = await call("POST", "/api/_test/seed-account", { username: name, first_name: first, email: "" });

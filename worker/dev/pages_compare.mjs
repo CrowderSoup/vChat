@@ -69,6 +69,7 @@ async function query(q) {
 	return JSON.parse(r.text);
 }
 try {
+	await sql("INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v");
 	// Same made-up data as dev/pages_django.py.
 	let r = await call("POST", "/api/_test/seed-account", JSON.stringify({ username: "aaron", first_name: "Aaron", email: "aaron@example.com" }), { "content-type": "application/json", "x-test-key": "test-test-key" });
 	assert.equal(r.status, 200, r.text);

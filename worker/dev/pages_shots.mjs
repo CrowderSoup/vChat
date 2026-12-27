@@ -77,6 +77,7 @@ async function wPost(pathname, body, headers = {}) {
 	const r = await fetch(workerBase + pathname, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 	assert.equal(r.status, 200, await r.text());
 }
+await wPost("/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" }, { "x-test-key": "test-test-key" });
 await wPost("/api/_test/seed-account", { username: "aaron", first_name: "Aaron", email: "aaron@example.com" }, { "x-test-key": "test-test-key" });
 async function wExec(sql) { await wPost("/api/_test/exec", { sql }, { "x-test-key": "test-test-key" }); }
 await wExec("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('" + sha("session-token") + "', 1, '2025-01-01T00:00:00.000000+00:00', '2030-01-01T00:00:00.000000+00:00')");

@@ -161,6 +161,7 @@ async function scenario(name, fn) {
 	catch (e) { results.push(["FAIL", name]); console.error("FAIL", name, e?.stack ?? e); }
 }
 
+await exec("INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v");
 await seedAccount("Dad", "Dad");
 
 await scenario("dm both ways and nothing readable on server", async () => {
@@ -587,11 +588,10 @@ await scenario("cursor 50000 after sequence-seeded move", async () => {
 	await z.run("sync");
 	await exec("DELETE FROM mls_envelope");
 	await exec("DELETE FROM mls_delivery");
-	let res = await fetch(base + "/api/_load/step", {
-		method: "POST", headers: { "content-type": "application/json", "x-load-key": "test-load-key" },
-		body: JSON.stringify({ table: "sequences", after: "", rows: [{ name: "mls_envelope_id_seq", last_value: 50000, is_called: 1 }] }),
-	});
-	assert.equal(res.status, 200, await res.text());
+	// The app is finalized (public routes open, load routes closed), so seed the
+	// post-move sequence through the test-only helper instead of the load route.
+	const seeded = await testApi("/api/_test/seed-seq", { table: "mls_envelope", seq: 50000 });
+	assert.equal(seeded.status, 200, seeded.text);
 	const local = new DatabaseSync(path.join(z.state, "vchat.db"));
 	local.prepare("INSERT INTO vchat_meta (key, value) VALUES ('cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(Buffer.from("50000"));
 	local.close();
