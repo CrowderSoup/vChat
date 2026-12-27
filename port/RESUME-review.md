@@ -28,5 +28,6 @@ All local. Nothing was tried on Cloudflare.
 ## Open
 
 - Nothing is left of the four findings.
+- `reset` being refused was run on a finalized, open app. That it is also refused after `close` was only read in the code.
 - `reset` empties the tables but not the new bucket. Files copied for the earlier export stay there; the next `copy`
   and `verify` check every file the old server has, not extra ones.
