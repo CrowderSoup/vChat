@@ -126,7 +126,12 @@ async function putFixedFileOnce(env, key, bytes) {
 			httpMetadata: { contentType: "application/octet-stream" },
 			onlyIf: { etagDoesNotMatch: "*" },
 		});
-		return 200;
+		// Some R2-compatible runtimes ignore the condition and still answer 200;
+		// read back and only accept if the stored bytes are ours.
+		const stored = await env.FILES.get(key);
+		if (!stored) return 503;
+		const got = new Uint8Array(await stored.arrayBuffer());
+		return sameBytes(got, want) ? 200 : 409;
 	} catch (error) {
 		const status = error?.status ?? error?.statusCode;
 		if (status === 412 || /precondition/i.test(String(error?.message ?? error))) return compareExisting();
