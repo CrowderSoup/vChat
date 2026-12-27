@@ -183,7 +183,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let raw_name = if platform == "android" { "vchat-$version.apk" } else { apk.filename.clone() }
         let filename = Core_release_filename_safe(raw_name)
         if filename.len() == 0 { filename = "vchat-$version" }
-        let gargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        let gargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "", "", "", origin.clone(), "")
         let gres = Core_call("media_guard", gargs, origin.clone(), now_ms)?
         if gres.status != 200 { return gres }
         let blob_key = ""
