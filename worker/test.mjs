@@ -35,7 +35,10 @@ async function start({ persist, outbound, envExtra, unfinalized } = {}) {
 		TEST_KEY: { type: "text", value: "test-test-key" },
 		OPS_KEY: { type: "text", value: "test-ops-key" },
 	};
-	for (const [k, v] of Object.entries(envExtra ?? {})) env[k] = { type: "text", value: String(v) };
+	for (const [k, v] of Object.entries(envExtra ?? {})) {
+		if (v === undefined) delete env[k];
+		else env[k] = { type: "text", value: String(v) };
+	}
 	const opts = {
 		workers: [{
 			dev: outbound ? { outboundService: { type: "fetcher", handler: outbound } } : undefined,
@@ -3199,9 +3202,11 @@ section("FIX5 sign-in stores only verified emails and never another account's em
 // ---------------------------------------------------------------------------
 section("FIX4 secrets bindings and internal routes: 404 on empty/missing keys, constant time, no outside header", async () => {
 	const cfg = read("cloudflare.config.ts");
-	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "TEST_KEY", "SENTRY_DSN"]) {
+	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "SENTRY_DSN"]) {
 		assert.match(cfg, new RegExp(`${name}: bindings\\.secret\\(\\)`), `${name} must be a secret binding`);
 	}
+	assert.ok(!cfg.includes("TEST_KEY"), "TEST_KEY must not be a production binding");
+	assert.ok(!cfg.includes("TEST_MODE"), "TEST_MODE must not be a production binding");
 	assert.ok(!/SIGNING_KEY: bindings\.text|FCM_SERVICE_ACCOUNT: bindings\.text|RELEASE_UPLOAD_KEY: bindings\.text|LOAD_KEY: bindings\.text|CRON_KEY: bindings\.text|OIDC_CLIENT_SECRET: bindings\.text/.test(cfg));
 	// Every internal route refuses with its key empty (404, not 401/200).
 	{
@@ -3983,6 +3988,31 @@ section("EXPORT-FMT check_export.py passes nightly export; export changes nothin
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("SEC-1 every test route 404 with TEST_MODE unset even when TEST_KEY is set", async () => {
+	for (const mode of [undefined, "0", ""]) {
+		const envExtra = { TEST_KEY: "production-should-not-enable-tests", TEST_MODE: mode };
+		const { mf, call } = await start({ unfinalized: true, envExtra });
+		try {
+			const routes = [
+				["/api/_test/seed-account", { username: "x" }],
+				["/api/_test/approve-login", { user_code: "AAAA-AAAA", username: "x" }],
+				["/api/_test/query", { sql: "SELECT 1 AS x" }],
+				["/api/_test/seed-seq", { table: "mls_envelope", seq: 5 }],
+				["/api/_test/exec", { sql: "CREATE TABLE should_not_exist (x INTEGER)" }],
+				["/api/_test/direct", { sql: "PRAGMA foreign_keys=OFF" }],
+				["/api/_test/create-device", { username: "x", token: "vct_x" }],
+				["/api/_test/scheduled", { cron: "* * * * *" }],
+				["/api/_test/unknown", {}],
+			];
+			for (const [path, body] of routes) {
+				const r = await call("POST", path, body, { headers: { "x-test-key": "production-should-not-enable-tests" } });
+				assert.equal(r.status, 404, `TEST_MODE=${String(mode)} ${path}: ${r.status} ${r.text}`);
+			}
+		} finally { await mf.dispose(); }
+	}
 });
 
 // ---------------------------------------------------------------------------

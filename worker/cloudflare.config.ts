@@ -13,7 +13,6 @@ export default defineConfig({
 		],
 		env: {
 			WEB_ORIGIN: bindings.text(process.env.VCHAT_WEB_ORIGIN ?? "http://localhost:5175"),
-			TEST_MODE: bindings.text(process.env.VCHAT_TEST_MODE ?? "0"),
 			FILES: bindings.r2({ name: process.env.VCHAT_FILES_BUCKET ?? "vchat-files" }),
 			// Secrets are only named here; their values are set on the Worker, never in this file.
 			SIGNING_KEY: bindings.secret(),
@@ -21,7 +20,6 @@ export default defineConfig({
 			RELEASE_UPLOAD_KEY: bindings.secret(),
 			LOAD_KEY: bindings.secret(),
 			CRON_KEY: bindings.secret(),
-			TEST_KEY: bindings.secret(),
 			OPS_KEY: bindings.secret(),
 			VCHAT_OLD_API_ORIGIN: bindings.text(process.env.VCHAT_OLD_API_ORIGIN ?? "https://vchat.crowdersoup.com"),
 			VCHAT_NEW_API_ORIGIN: bindings.text(process.env.VCHAT_NEW_API_ORIGIN ?? "https://chat-api.crowder.cloud"),
