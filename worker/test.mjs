@@ -3187,6 +3187,20 @@ section("FIX5 sign-in stores only verified emails and never another account's em
 		assert.equal(r.status, 302, r.text);
 		row = await query(call, "SELECT first_name, display_name FROM accounts WHERE username='newbie'");
 		assert.deepEqual(row[0], { first_name: "Nora", display_name: "Nora" });
+		// S6: over https no other host of the domain can set or replace the sign-in cookie.
+		const site = "https://chat-api.crowder.cloud";
+		let res = await mf.dispatchFetch(`${site}/accounts/oidc/pocketid/login/?next=/`, { redirect: "manual" });
+		const asked = new URL(res.headers.get("location"));
+		nonce = asked.searchParams.get("nonce");
+		current = { sub: "sub-new", email: "newbie@example.com", email_verified: true, preferred_username: "newbie", given_name: "Nora" };
+		const back = `${site}/accounts/oidc/pocketid/login/callback/?code=code-1&state=${asked.searchParams.get("state")}`;
+		const set = res.headers.getSetCookie().find((c) => c.includes("vchat_oidc_trip="));
+		assert.match(set, /^__Host-vchat_oidc_trip=[^;]{20,}; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
+		const tripValue = set.split(";")[0].split("=").slice(1).join("=");
+		res = await mf.dispatchFetch(back, { redirect: "manual", headers: { cookie: `vchat_oidc_trip=${tripValue}` } });
+		assert.ok(res.headers.get("location").includes("/login/error/"), "the plain name must not be read over https");
+		res = await mf.dispatchFetch(back, { redirect: "manual", headers: { cookie: `__Host-vchat_oidc_trip=${tripValue}` } });
+		assert.equal(res.headers.get("location"), "/");
 		// An unverified email matching an existing account is refused, not a new empty duplicate.
 		const before = (await query(call, "SELECT count(*) AS n FROM accounts"))[0].n;
 		r = await signIn("sub-bad", { email: "victim@example.com", email_verified: false, preferred_username: "baddupe" });

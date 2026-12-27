@@ -103,7 +103,7 @@ pub fn Web_app_start_oidc(req: artery.Request, origin: str, method: str, query: 
     res.status = 302
     res.headers.set("content-type", "text/html; charset=utf-8")
     let secure = vsuite.is_secure(origin)
-    res.headers.add("set-cookie", vsuite.cookie("vchat_oidc_trip", sealed, "/", 600, secure))
+    res.headers.add("set-cookie", vsuite.cookie(vsuite.host_cookie(origin, "vchat_oidc_trip"), sealed, "/", 600, secure))
     (true, res)
 }
 
@@ -113,7 +113,7 @@ pub fn Web_oidc_callback(req: artery.Request, origin: str, now_s: str, now_sec: 
     let state = artery.Request.query(req.clone(), "state") ?? ""
     let code = artery.Request.query(req.clone(), "code") ?? ""
     if code.len() == 0 || state.len() == 0 { return err_redirect }
-    let sealed = req.cookie("vchat_oidc_trip") ?? ""
+    let sealed = req.cookie(vsuite.host_cookie(origin, "vchat_oidc_trip")) ?? ""
     let issuer = Web_oidc_issuer()
     let client = Web_oidc_client()
     let secret = Web_oidc_secret()
