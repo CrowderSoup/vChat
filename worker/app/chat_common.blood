@@ -18,6 +18,13 @@ pub struct Core_Auth {
     pub idle_hours: Option<i64>
 }
 
+/// Remove finished external work/timers and expired browser sessions.
+pub fn Core_housekeeping(o: artery.Durable, now_s: str) needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o.exec("DELETE FROM work_outbox WHERE done_at IS NOT NULL", [])?
+    let _ = o.exec("DELETE FROM push_timers WHERE done_at IS NOT NULL", [])?
+    let _ = o.exec("DELETE FROM sessions WHERE expires_at <= ?", [Core_t(now_s.clone())])?
+}
+
 pub fn Core_auth_none() -> Core_Auth {
     Core_Auth {
         ok: false, device_id: "", user_id: 0, username: "", first_name: "", display_name: "",

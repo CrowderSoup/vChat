@@ -7,6 +7,7 @@ pub service Store {
     fn arm(o: artery.Durable) fails { artery.BindingError };
     fn alarm(o: artery.Durable) fails { artery.BindingError };
     fn run_due(o: artery.Durable) fails { artery.BindingError };
+    fn run_due_at(o: artery.Durable, now_ms: i64) fails { artery.BindingError };
     fn run_alarm(o: artery.Durable) fails { artery.BindingError };
     fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError };
     fn live_flush(o: artery.Durable) fails { artery.BindingError };
@@ -74,6 +75,10 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
 
     fn run_due(o: artery.Durable) fails { artery.BindingError } {
         let now_ms = Core_clock_ms(o)?
+        Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
+    }
+
+    fn run_due_at(o: artery.Durable, now_ms: i64) fails { artery.BindingError } {
         Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
     }
 

@@ -349,6 +349,7 @@ pub fn Ops_prune(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
     let r2 = o.exec("DELETE FROM mls_delivery WHERE created_at < ?", [Core_t(cutoff.clone())])?
     let r3 = o.exec("DELETE FROM blobs_blob WHERE created_at < ?", [Core_t(cutoff.clone())])?
     let r4 = o.exec("DELETE FROM push_notice WHERE claimed_at IS NOT NULL AND claimed_at < ?", [Core_t(cutoff.clone())])?
+    Core_housekeeping(o, Core_arg_text(args, "now"))?
     Core_ok("{\"deleted_envelopes\":${r1.changes},\"deleted_deliveries\":${r2.changes},\"deleted_blobs\":${r3.changes},\"deleted_notices\":${r4.changes}}")
 }
 

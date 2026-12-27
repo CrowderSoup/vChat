@@ -1649,17 +1649,19 @@ section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
 		let retried = false;
 		for (let i = 0; i < 80; i++) {
 			await new Promise((res) => setTimeout(res, 50));
-			const row = (await query(call, `SELECT done_at, attempts FROM work_outbox WHERE id=${pending[0].id}`))[0];
-			if (row.done_at !== null) { retried = true; break; }
+			const rows = await query(call, `SELECT done_at, attempts FROM work_outbox WHERE id=${pending[0].id}`);
+			if (rows.length === 0 || rows[0].done_at !== null) { retried = true; break; }
 		}
 		if (!retried) {
 			assert.equal((await cron(call, "dispatch")).status, 200);
-			retried = (await query(call, `SELECT done_at FROM work_outbox WHERE id=${pending[0].id}`))[0].done_at !== null;
+			const rows = await query(call, `SELECT done_at FROM work_outbox WHERE id=${pending[0].id}`);
+			retried = rows.length === 0 || rows[0].done_at !== null;
 		}
 		assert.ok(retried, "failed outbox row was not retried");
 		assert.ok(calls.length >= 1);
 		assert.equal(JSON.parse(calls[calls.length - 1].body).message.token, "fcm-retry");
-		assert.ok((await query(call, `SELECT attempts FROM work_outbox WHERE id=${pending[0].id}`))[0].attempts >= 2);
+		const afterRetry = await query(call, `SELECT attempts FROM work_outbox WHERE id=${pending[0].id}`);
+		assert.ok(afterRetry.length === 0 || afterRetry[0].attempts >= 2);
 		// cron fallback picks pending work even if no alarm was scheduled
 		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[\"${D2.id}\"]', '${new Date().toISOString()}', 0, 0, NULL, '')` });
 		calls = [];
@@ -1684,8 +1686,8 @@ section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
 		assert.ok(calls.length >= 1);
 		assert.equal(JSON.parse(calls[0].body).message.data.t, "wake");
 		// alarm retry/duplicate dispatch does not duplicate the Notice (timer_id marker)
-		const tid = (await query(call, "SELECT id FROM push_timers WHERE device_id='" + O.id + "' ORDER BY id DESC LIMIT 1"))[0].id;
-		await call("POST", "/api/_test/exec", { sql: `UPDATE push_timers SET done_at=NULL WHERE id=${tid}` });
+		const tid = (await query(call, "SELECT timer_id FROM push_notice WHERE device_id='" + O.id + "' ORDER BY id DESC LIMIT 1"))[0].timer_id;
+		await call("POST", "/api/_test/exec", { sql: `INSERT OR REPLACE INTO push_timers (id, device_id, due_at_ms, kind, created_at, done_at) VALUES (${tid}, '${O.id}', 0, 'test_notice', '${new Date().toISOString()}', NULL)` });
 		await cron(call, "alarm");
 		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE timer_id=" + tid))[0].n, 1);
 	} finally { await mf.dispose(); }
@@ -2398,6 +2400,72 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 		await pump;
 		const envs = await sync(call, B.token, 0);
 		assert.equal(envs.status, 200);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX7 wake retry stops at 600s, succeeded devices not resent, finished rows/timers and expired sessions removed", async () => {
+	let failToken = "tok-fail";
+	const calls = [];
+	const outbound = async (request) => {
+		const body = await request.text();
+		let token = "";
+		try { token = JSON.parse(body).message.token; } catch {}
+		calls.push(token);
+		return new Response(token === failToken ? "boom" : "{}", { status: token === failToken ? 500 : 200 });
+	};
+	const { mf, call } = await start({
+		outbound,
+		envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify({ project_id: "vchat-test", access_token: "access-1" }) },
+	});
+	try {
+		const user = await seedUser(call, "pushuser");
+		const D1 = await newDevice(call, "pushuser", "One");
+		const D2 = await newDevice(call, "pushuser", "Two");
+		await call("POST", "/api/devices/current/push", { fcm_token: "tok-fail" }, { token: D1.token });
+		await call("POST", "/api/devices/current/push", { fcm_token: "tok-ok" }, { token: D2.token });
+		const base = 1800000000000;
+		// Two devices in one wake row; one fails after the other succeeded.
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '["${D1.id}","${D2.id}"]', '${isoAt(base)}', 0, 0, NULL, '')` });
+		let wid = (await query(call, "SELECT max(id) AS id FROM work_outbox WHERE kind='wake'"))[0].id;
+		let r = await cron(call, "dispatch", { testNowMs: base });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual([...calls].sort(), ["tok-fail", "tok-ok"]);
+		let row = (await query(call, `SELECT payload, attempts, done_at, last_error FROM work_outbox WHERE id=${wid}`))[0];
+		assert.equal(row.done_at, null);
+		assert.equal(row.attempts, 1);
+		assert.deepEqual(JSON.parse(row.payload), [D1.id], "succeeded device must leave the pending wake");
+		// Retry: only the failed device is sent again.
+		calls.length = 0;
+		failToken = "";
+		r = await cron(call, "dispatch", { testNowMs: base + 2000 });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(calls, ["tok-fail"]);
+		row = (await query(call, `SELECT payload, attempts, done_at FROM work_outbox WHERE id=${wid}`))[0];
+		assert.ok(row.done_at);
+		assert.equal(row.attempts, 2);
+		// A wake older than 600 seconds is not retried again.
+		failToken = "tok-fail";
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '["${D1.id}"]', '${isoAt(base - 601000)}', 0, 0, NULL, '')` });
+		const oldId = (await query(call, "SELECT max(id) AS id FROM work_outbox WHERE kind='wake'"))[0].id;
+		calls.length = 0;
+		r = await cron(call, "dispatch", { testNowMs: base });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(calls.length, 0, "expired wake must not call FCM");
+		assert.equal((await query(call, `SELECT count(*) AS n FROM work_outbox WHERE id=${oldId} AND done_at IS NULL`))[0].n, 0);
+		// Housekeeping removes finished outbox rows, finished timers and expired sessions.
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[]', '${isoAt(base)}', 0, 1, '${isoAt(base)}', '')` });
+		const doneRow = (await query(call, "SELECT max(id) AS id FROM work_outbox"))[0].id;
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO push_timers (device_id, due_at_ms, kind, created_at, done_at) VALUES ('${D1.id}', 0, 'test_notice', '${isoAt(base)}', '${isoAt(base)}')` });
+		const doneTimer = (await query(call, "SELECT max(id) AS id FROM push_timers"))[0].id;
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('expired-sess', ${user.id}, '${isoAt(base)}', '${isoAt(base - 1000)}')` });
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('active-sess', ${user.id}, '${isoAt(base)}', '${isoAt(base + 3600000)}')` });
+		r = await cron(call, "prune", { testNowMs: base });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM work_outbox WHERE id=${doneRow}`))[0].n, 0);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM push_timers WHERE id=${doneTimer}`))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM sessions WHERE token_hash='expired-sess'"))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM sessions WHERE token_hash='active-sess'"))[0].n, 1);
 	} finally { await mf.dispose(); }
 });
 

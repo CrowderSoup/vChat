@@ -93,18 +93,25 @@ pub fn Core_payload_devices(text: str) -> Vec<str> {
 
 pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { artery.Storage, artery.Vars, artery.Fetch } fails { artery.BindingError } {
     let cfg = Core_fcm_config()
-    let rows = o.sql("SELECT id, kind, payload, attempts FROM work_outbox WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY id LIMIT 100", [Core_i(now_ms)])?
+    let rows = o.sql("SELECT id, kind, payload, attempts, created_at FROM work_outbox WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY id LIMIT 100", [Core_i(now_ms)])?
+    let cutoff = Core_timestamp(now_ms - 600000)
     for row in rows {
         let wid = row.int("id")
         let kind = row.text("kind")
         let payload = row.text("payload")
         let attempts = row.int("attempts")
-        let ok: bool = true
-        let err: str = ""
+        let created_at = row.text("created_at")
+        if created_at < cutoff {
+            let _ = o.exec("UPDATE work_outbox SET done_at = ?, last_error = 'expired' WHERE id = ? AND done_at IS NULL", [Core_t(now_s.clone()), Core_i(wid)])?
+            continue
+        }
         if kind == "wake" {
             let ids = Core_payload_devices(payload)
+            let remaining: Vec<str> = []
+            let err = ""
             if cfg.configured {
                 for did in ids {
+                    let mut_done = true
                     let drows = o.sql("SELECT id, fcm_token, revoked_at FROM devices_device WHERE id = ? LIMIT 1", [Core_t(did.clone())])?
                     if drows.len() == 1 && drows[0].is_null("revoked_at") {
                         let token = drows[0].text("fcm_token")
@@ -126,27 +133,31 @@ pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { art
                                     if res.status == 404 || said.contains("UNREGISTERED") {
                                         let _ = o.exec("UPDATE devices_device SET fcm_token = '' WHERE id = ? AND fcm_token = ?", [Core_t(did.clone()), Core_t(token.clone())])?
                                     } else {
-                                        ok = false
+                                        mut_done = false
                                         err = "fcm ${res.status}"
                                     }
                                 }
                             } catch {
                                 artery.BindingError { reason } => {
-                                    ok = false
+                                    mut_done = false
                                     err = "fcm fetch: ${reason}"
                                 }
                             }
                         }
                     }
+                    if !mut_done { remaining.push(did.clone()) }
                 }
             }
-        }
-        if ok {
-            let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
+            if remaining.len() == 0 {
+                let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
+            } else {
+                let next_attempt = attempts + 1
+                let delay = if next_attempt * 1000 > 60000 { 60000 } else { next_attempt * 1000 }
+                let left = Core_json_str_list(remaining)
+                let _ = o.exec("UPDATE work_outbox SET attempts = ?, last_error = ?, due_at_ms = ?, payload = ? WHERE id = ? AND done_at IS NULL", [Core_i(next_attempt), Core_t(err), Core_i(now_ms + delay), Core_t(left), Core_i(wid)])?
+            }
         } else {
-            let next_attempt = attempts + 1
-            let delay = if next_attempt * 1000 > 60000 { 60000 } else { next_attempt * 1000 }
-            let _ = o.exec("UPDATE work_outbox SET attempts = ?, last_error = ?, due_at_ms = ? WHERE id = ? AND done_at IS NULL", [Core_i(next_attempt), Core_t(err), Core_i(now_ms + delay), Core_i(wid)])?
+            let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
         }
     }
 }
@@ -219,6 +230,7 @@ pub fn Ops_alarm(o: artery.Durable) needs { artery.Storage, artery.Vars, artery.
         }
     }
     Core_dispatch_due(o, now_ms, now_s)?
+    Core_housekeeping(o, now_s.clone())?
     Core_arm_next(o)?
 }
 

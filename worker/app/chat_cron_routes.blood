@@ -23,7 +23,7 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
         return artery.Response.json(status, Core_spaced_json(resp))
     }
     if action == "dispatch" {
-        Store.run_due(Store.named("global"))?
+        Store.run_due_at(Store.named("global"), now_ms)?
         Store.arm(Store.named("global"))?
         return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
     }
