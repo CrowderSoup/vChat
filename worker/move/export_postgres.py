@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import sys
+import signal
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -278,15 +279,14 @@ class Snapshot:
             for r in self.cur.fetchall()
         ]
 
-    def export_to(self, out_dir):
-        out = Path(out_dir)
-        out.mkdir(parents=True, exist_ok=True)
+    def export_to(self, open_file):
+        """Write every file through `open_file(name)`; returns the manifest."""
         manifest = {"format": 1, "tables": {}}
 
         seqs = self.sequences()
         seq_lines = [json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in seqs]
         seq_text = "\n".join(seq_lines) + ("\n" if seq_lines else "")
-        (out / "sequences.ndjson").write_text(seq_text, encoding="utf-8")
+        open_file("sequences.ndjson").write(seq_text.encode("utf-8"))
         seq_digest = table_digest(seqs, spec_pairs("sequences"))
         manifest["sequences"] = seq_digest
         manifest["sequence_rows"] = len(seqs)
@@ -300,52 +300,80 @@ class Snapshot:
             h = hashlib.sha256(b"").digest()
             block = []
             count = 0
-            path = out / f"{table}.ndjson"
-            with path.open("w", encoding="utf-8") as fh:
-                for rowd in self.iter_rows(table):
-                    line = "{" + ",".join(
-                        json.dumps(c) + ":" + value_json(rowd.get(c), c, blobs) for c in cols
-                    ) + "}"
-                    fh.write(line + "\n")
-                    block.append({c: rowd.get(c) for c, _ in spec})
-                    count += 1
-                    if len(block) == 50:
-                        page = "".join(canon_row(r, spec) + "\n" for r in block)
-                        h = hashlib.sha256(h + page.encode("utf-8")).digest()
-                        block = []
-                if block:
+            fh = open_file(f"{table}.ndjson")
+            for rowd in self.iter_rows(table):
+                line = "{" + ",".join(
+                    json.dumps(c) + ":" + value_json(rowd.get(c), c, blobs) for c in cols
+                ) + "}"
+                fh.write((line + "\n").encode("utf-8"))
+                block.append({c: rowd.get(c) for c, _ in spec})
+                count += 1
+                if len(block) == 50:
                     page = "".join(canon_row(r, spec) + "\n" for r in block)
                     h = hashlib.sha256(h + page.encode("utf-8")).digest()
+                    block = []
+            if block:
+                page = "".join(canon_row(r, spec) + "\n" for r in block)
+                h = hashlib.sha256(h + page.encode("utf-8")).digest()
             manifest["tables"][table] = {"rows": count, "sha256": h.hex()}
             _ = info
-        (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        open_file("manifest.json").write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         return manifest
 
 
+def private_files():
+    """Files with people's data are for their owner only, and `kill` or a closed terminal ends the
+    tool like Ctrl-C does, so that it still tidies up."""
+    os.umask(0o077)
+
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+
 def export_database(database_url, out_dir):
-    """Export into a temporary sibling directory, then replace out_dir atomically."""
+    """Export into files without a name (gone by themselves if the tool dies, also by `kill -9`), then
+    write them to a private sibling directory and replace out_dir with it."""
     out = Path(out_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="." + out.name + ".tmp.", dir=str(out.parent)))
+    for kind in ("tmp", "old"):  # what a `kill -9` during the short last step left
+        for left in out.parent.glob(f".{out.name}.{kind}.*"):
+            shutil.rmtree(left)
+    files = {}
+    tmp = None
+
+    def open_file(name):
+        files[name] = tempfile.TemporaryFile(dir=out.parent)
+        return files[name]
     try:
         with Snapshot(database_url) as snap:
-            manifest = snap.export_to(tmp)
+            manifest = snap.export_to(open_file)
+        tmp = Path(tempfile.mkdtemp(prefix="." + out.name + ".tmp.", dir=str(out.parent)))
+        for name, fh in files.items():
+            fh.seek(0)
+            with (tmp / name).open("wb") as dest:
+                shutil.copyfileobj(fh, dest)
         if out.exists():
             old = out.with_name("." + out.name + ".old." + str(os.getpid()))
             try:
                 out.rename(old)
                 tmp.rename(out)
-                shutil.rmtree(old, ignore_errors=True)
-            except Exception:
+            except BaseException:
                 if old.exists() and not out.exists():
                     old.rename(out)
                 raise
+            finally:
+                if out.exists():
+                    shutil.rmtree(old, ignore_errors=True)
         else:
             tmp.rename(out)
         return manifest
-    except Exception:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
+    finally:
+        for fh in files.values():
+            fh.close()
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
@@ -356,6 +384,7 @@ def main():
     if not db_url:
         print("set DATABASE_URL or SOURCE_DATABASE_URL", file=sys.stderr)
         sys.exit(2)
+    private_files()
     manifest = export_database(db_url, sys.argv[1])
     print(f"exported {len(manifest['tables'])} tables and sequences in one repeatable-read snapshot")
 

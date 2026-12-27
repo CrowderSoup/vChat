@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from export_postgres import (
-    ORDER, SPECS, Snapshot, export_database, spec_pairs, table_digest, canon_row, value_json,
+    ORDER, SPECS, Snapshot, export_database, private_files, spec_pairs, table_digest, canon_row, value_json,
 )
 
 LOAD_ORDER = [
@@ -91,8 +91,11 @@ def require_env(*names):
 
 
 def state_paths(state):
+    # The folder holds the old database in plain text: only its owner may read it.
+    private_files()
     root = Path(state)
     root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o700)
     return {
         "root": root,
         "export": root / "export",
@@ -296,53 +299,45 @@ def cmd_copy(args, paths):
         if not need:
             skipped += 1
             continue
-        tmp = tempfile.NamedTemporaryFile(prefix="copy-", dir=str(tmpdir), delete=False)
-        tmp_name = tmp.name
-        try:
-            with open(tmp_name, "wb") as sink:
-                # Re-read source metadata and stream once, hashing as we go.
-                try:
-                    res = old_client.get_object(Bucket=old_bucket, Key=key)
-                except Exception as e:
-                    raise MoveError(f"source get {key} failed: {e}")
-                body = res["Body"]
-                h = hashlib.sha256()
-                size = 0
-                while True:
-                    chunk = body.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-                    sink.write(chunk)
-                    size += len(chunk)
-                body.close()
+        with tempfile.TemporaryFile(dir=tmpdir) as tmp:  # no name: gone by itself if the tool dies
+            # Re-read source metadata and stream once, hashing as we go.
+            try:
+                res = old_client.get_object(Bucket=old_bucket, Key=key)
+            except Exception as e:
+                raise MoveError(f"source get {key} failed: {e}")
+            body = res["Body"]
+            h = hashlib.sha256()
+            size = 0
+            while True:
+                chunk = body.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                tmp.write(chunk)
+                size += len(chunk)
+            body.close()
             if size != item["size"]:
                 raise MoveError(f"source object {key} changed size while copying: {size} != {item['size']}")
             src_sha = h.hexdigest()
             ctype = str(res.get("ContentType") or "application/octet-stream")
-            with open(tmp_name, "rb") as src:
-                try:
-                    new_client.put_object(Bucket=new_bucket, Key=key, Body=src, ContentLength=size, ContentType=ctype)
-                except Exception as e:
-                    raise MoveError(f"destination put {key} failed: {e}")
-            new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, expected_size=size)
-            if new_size != size or new_sha != src_sha:
-                raise MoveError(f"checksum mismatch after copy {key}: source {src_sha}/{size}, dest {new_sha}/{new_size}")
-            inv["objects"][key] = {
-                "size": size,
-                "sha256": src_sha,
-                "source_etag": item["etag"],
-                "source_last_modified": item["last_modified"],
-                "phase": phase,
-                "copied_at": datetime.now(timezone.utc).isoformat(),
-            }
-            write_json_atomic(inv_path, inv)
-            copied += 1
-        finally:
+            tmp.seek(0)
             try:
-                os.unlink(tmp_name)
-            except FileNotFoundError:
-                pass
+                new_client.put_object(Bucket=new_bucket, Key=key, Body=tmp, ContentLength=size, ContentType=ctype)
+            except Exception as e:
+                raise MoveError(f"destination put {key} failed: {e}")
+        new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, expected_size=size)
+        if new_size != size or new_sha != src_sha:
+            raise MoveError(f"checksum mismatch after copy {key}: source {src_sha}/{size}, dest {new_sha}/{new_size}")
+        inv["objects"][key] = {
+            "size": size,
+            "sha256": src_sha,
+            "source_etag": item["etag"],
+            "source_last_modified": item["last_modified"],
+            "phase": phase,
+            "copied_at": datetime.now(timezone.utc).isoformat(),
+        }
+        write_json_atomic(inv_path, inv)
+        copied += 1
     log(f"copy {phase}: copied {copied}, skipped unchanged {skipped}, total source objects {len(source)}")
 
 
@@ -770,12 +765,17 @@ def dump_old_database(db_url, paths):
     backups.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dump_path = backups / f"old-postgres-{stamp}.dump"
-    res = subprocess.run(
-        [pg_dump_tool(), "--format=custom", "--no-owner", "--no-privileges", "--file", str(dump_path), db_url],
-        capture_output=True, text=True,
-    )
-    if res.returncode != 0 or not dump_path.exists() or dump_path.stat().st_size == 0:
-        raise MoveError(f"pg_dump failed: {res.stderr[-500:]}")
+    with tempfile.TemporaryFile(dir=backups) as tmp:  # no name: gone by itself if the tool dies
+        res = subprocess.run([pg_dump_tool(), "--format=custom", "--no-owner", "--no-privileges", db_url], stdout=tmp, stderr=subprocess.PIPE)
+        if res.returncode != 0 or tmp.tell() == 0:
+            raise MoveError(f"pg_dump failed: {res.stderr.decode('utf-8', 'replace')[-500:]}")
+        tmp.seek(0)
+        try:
+            with dump_path.open("wb") as dest:
+                shutil.copyfileobj(tmp, dest)
+        except BaseException:
+            dump_path.unlink(missing_ok=True)
+            raise
     return dump_path
 
 
@@ -958,33 +958,6 @@ def replace_old_database(db_url, new_rows):
             raise
 
 
-def s3_object_to_temp(client, bucket, key, tmpdir):
-    tmp = tempfile.NamedTemporaryFile(prefix="back-", dir=str(tmpdir) if tmpdir else None, delete=False)
-    tmp_path = tmp.name
-    h = hashlib.sha256()
-    n = 0
-    try:
-        res = client.get_object(Bucket=bucket, Key=key)
-        body = res["Body"]
-        with open(tmp_path, "wb") as fh:
-            while True:
-                chunk = body.read(1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-                fh.write(chunk)
-                n += len(chunk)
-        body.close()
-        ctype = str(res.get("ContentType") or "application/octet-stream")
-        return tmp_path, n, h.hexdigest(), ctype
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        raise
-
-
 def old_head(client, bucket, key):
     try:
         res = client.head_object(Bucket=bucket, Key=key)
@@ -1000,38 +973,23 @@ def copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required
     copied = []
     verified_existing = []
     for key, info in sorted(required.items()):
-        tmp_path = None
-        try:
-            tmp_path, new_size, new_sha, ctype = s3_object_to_temp(new_client, new_bucket, key, tmpdir)
+        with tempfile.TemporaryFile(dir=tmpdir) as tmp:  # no name: gone by itself if the tool dies
+            new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, sink=tmp)
             if new_size != info["size"]:
                 raise MoveError(f"new object {key} size {new_size} != row {info['size']}")
             if info["sha256"] is not None and new_sha != info["sha256"]:
                 raise MoveError(f"new object {key} sha256 {new_sha} != row {info['sha256']}")
-            old_size = old_head(old_client, old_bucket, key)
-            if old_size is not None:
-                old_tmp, got_size, got_sha, _ = s3_object_to_temp(old_client, old_bucket, key, tmpdir)
-                try:
-                    if got_size != new_size or got_sha != new_sha:
-                        raise MoveError(f"old Spaces object {key} differs from new object; refusing to overwrite")
-                finally:
-                    os.unlink(old_tmp)
+            if old_head(old_client, old_bucket, key) is not None:
+                if s3_stream_hash(old_client, old_bucket, key) != (new_size, new_sha):
+                    raise MoveError(f"old Spaces object {key} differs from new object; refusing to overwrite")
                 verified_existing.append(key)
                 continue
-            with open(tmp_path, "rb") as fh:
-                old_client.put_object(Bucket=old_bucket, Key=key, Body=fh, ContentLength=new_size, ContentType=ctype)
-            old_tmp, got_size, got_sha, _ = s3_object_to_temp(old_client, old_bucket, key, tmpdir)
-            try:
-                if got_size != new_size or got_sha != new_sha:
-                    raise MoveError(f"old Spaces copy checksum mismatch for {key}")
-            finally:
-                os.unlink(old_tmp)
-            copied.append({"key": key, "size": new_size, "sha256": new_sha})
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except FileNotFoundError:
-                    pass
+            ctype = str(new_client.head_object(Bucket=new_bucket, Key=key).get("ContentType") or "application/octet-stream")
+            tmp.seek(0)
+            old_client.put_object(Bucket=old_bucket, Key=key, Body=tmp, ContentLength=new_size, ContentType=ctype)
+        if s3_stream_hash(old_client, old_bucket, key) != (new_size, new_sha):
+            raise MoveError(f"old Spaces copy checksum mismatch for {key}")
+        copied.append({"key": key, "size": new_size, "sha256": new_sha})
     return {"copied": copied, "already_present_verified": verified_existing}
 
 
@@ -1074,32 +1032,18 @@ def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket
     required = required_back_objects(new_rows)
     obj_report = []
     for key, info in sorted(required.items()):
-        new_tmp = None
-        old_tmp = None
         try:
-            new_tmp, new_size, new_sha, _ = s3_object_to_temp(new_client, new_bucket, key, None)
+            new_size, new_sha = s3_stream_hash(new_client, new_bucket, key)
         except Exception as e:
             errors.append(f"new R2 missing/unreadable {key}: {e}")
-            if new_tmp:
-                try: os.unlink(new_tmp)
-                except FileNotFoundError: pass
             continue
-        if new_tmp:
-            try: os.unlink(new_tmp)
-            except FileNotFoundError: pass
         if new_size != info["size"] or (info["sha256"] is not None and new_sha != info["sha256"]):
             errors.append(f"new R2 {key} size/sha {new_size}/{new_sha} != row {info['size']}/{info['sha256']}")
         try:
-            old_tmp, old_size, old_sha, _ = s3_object_to_temp(old_client, old_bucket, key, None)
+            old_size, old_sha = s3_stream_hash(old_client, old_bucket, key)
         except Exception as e:
             errors.append(f"old Spaces missing/unreadable {key}: {e}")
-            if old_tmp:
-                try: os.unlink(old_tmp)
-                except FileNotFoundError: pass
             continue
-        if old_tmp:
-            try: os.unlink(old_tmp)
-            except FileNotFoundError: pass
         if old_size != new_size or old_sha != new_sha:
             errors.append(f"object mismatch both ways {key}: new {new_size}/{new_sha} old {old_size}/{old_sha}")
         obj_report.append({"key": key, "size": new_size, "sha256": new_sha})

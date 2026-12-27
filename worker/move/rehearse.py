@@ -627,6 +627,54 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
                 conn.execute("DROP DATABASE IF EXISTS vchat_badcol")
                 conn.execute("DROP DATABASE IF EXISTS vchat_badtable")
 
+    def private_exports(self, state):
+        """M19: the old database in plain text only in a private folder, never left behind half-written."""
+        def files(folder):
+            return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*") if p.is_file())
+        def stopped(state, how, *args):
+            """Start the tool, hold it halfway through reading the old database, then stop it."""
+            admin = psycopg.connect(self.db_url, autocommit=True)
+            lock = psycopg.connect(self.db_url)
+            lock.execute("LOCK TABLE push_notice IN ACCESS EXCLUSIVE MODE")
+            waiting = lambda: admin.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = 'vchat'").fetchone()[0]
+            proc = subprocess.Popen([sys.executable, str(MOVE), args[0], "--state", str(state), *args[1:]], env=self.move_env(self.worker_a, state),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                end = time.time() + 60
+                while not waiting() and proc.poll() is None and time.time() < end:
+                    time.sleep(0.05)
+                assert waiting() and proc.poll() is None, "the tool was not held halfway"
+                if how == signal.SIGINT:
+                    os.killpg(proc.pid, how)  # Ctrl-C reaches the whole group
+                else:
+                    proc.send_signal(how)
+                time.sleep(0.5)
+            finally:
+                lock.rollback(); lock.close()
+                proc.wait(timeout=60)
+                time.sleep(0.5)  # a child that outlives a killed tool ends here
+                admin.close()
+        modes = {oct(p.stat().st_mode & 0o777) for p in [Path(state), *Path(state).rglob("*")]}
+        assert modes <= {"0o700", "0o600"}, f"the move's folder is readable by others: {modes}"
+        for how in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+            half = self.tmp / f"half-{how.name}"
+            stopped(half, how, "export")
+            assert files(half) == [], f"export stopped by {how.name} left {files(half)[:5]}"
+        self.checks.append("M19: the export folder is 0700; export stopped by kill, Ctrl-C and kill -9 leaves nothing")
+
+    def private_way_back(self, state):
+        """M19: the dump of the old database that `back` saves first."""
+        import resource
+        temp = self.tmp / "watched-temp"
+        temp.mkdir()
+        env = {**self.move_env(self.worker_a, state), "TMPDIR": str(temp)}
+        res = subprocess.run([sys.executable, str(MOVE), "back", "--state", str(state)], env=env, capture_output=True, text=True, timeout=120,
+                             preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (200_000, 200_000)))
+        assert res.returncode != 0, res.stdout
+        left = [p for p in (Path(state) / "backups").glob("*") ] + list(temp.iterdir()) + [p for g in ("copy-*", "back-*") for p in Path(state).glob(g)]
+        assert left == [], f"a dump that failed halfway was left behind: {left}"
+        self.checks.append("M19: a failed dump during back leaves nothing")
+
     def move_env(self, worker, state):
         env = os.environ.copy()
         env.update({
@@ -809,7 +857,10 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
             after_dry_counts = conn.execute("SELECT (SELECT count(*) FROM mls_envelope), (SELECT count(*) FROM users_user), (SELECT count(*) FROM mls_group)").fetchone()
         assert after_dry_counts == before_counts
         self.checks.append("back dry-run changed no old DB rows or Spaces keys; listed newbie as post-move account")
+        self.private_way_back(state)
         self.run_move(self.worker_a, state, "back")
+        modes = {oct(p.stat().st_mode & 0o777) for p in (Path(state) / "backups").rglob("*")}
+        assert modes == {"0o600"}, modes
         report = json.loads((Path(state) / "back.json").read_text())
         assert Path(report["dump"]).exists() and Path(report["dump"]).stat().st_size > 0
         assert any(a["username"] == "newbie" for a in report["accounts"]["added_accounts"]), report["accounts"]
@@ -947,6 +998,7 @@ def main():
         r.step("start new Worker A (closed until finalize)", lambda: setattr(r, "worker_a", r.start_harness("a")))
         state = r.tmp / "state-a"
         r.step("move export (live)", lambda: r.run_move(r.worker_a, state, "export"))
+        r.step("exports are private and never left behind", lambda: r.private_exports(state))
         r.step("move copy --phase live", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "live"))
         r.step("move load of the live export (given up later)", lambda: r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path)))
         r.step("live source changes", r.live_mutation)
