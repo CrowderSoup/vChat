@@ -6,6 +6,11 @@ export default defineConfig({
 		compatibilityDate: "2026-12-22",
 		entrypoint: "./worker.js",
 		exports: { Store: exports.durableObject({ storage: "sqlite" }) },
+		// Every minute: fallback dispatch/alarm. Nightly 03:00 UTC: prune, R2 clean-up and export.
+		triggers: [
+			{ type: "scheduled", schedule: "* * * * *" },
+			{ type: "scheduled", schedule: "0 3 * * *" },
+		],
 		env: {
 			WEB_ORIGIN: bindings.text(process.env.VCHAT_WEB_ORIGIN ?? "http://localhost:5175"),
 			TEST_MODE: bindings.text(process.env.VCHAT_TEST_MODE ?? "0"),

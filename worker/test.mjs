@@ -2404,6 +2404,13 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 });
 
 // ---------------------------------------------------------------------------
+section("FIX8 scheduled trigger exists for pruning and cleanup", async () => {
+	const cfg = read("cloudflare.config.ts");
+	assert.match(cfg, /type:\s*"scheduled"/, "cloudflare.config.ts must declare a scheduled trigger");
+	assert.match(cfg, /schedule:\s*"0 3 \* \* \*"/, "nightly prune/cleanup/export schedule missing");
+});
+
+// ---------------------------------------------------------------------------
 section("FIX7 wake retry stops at 600s, succeeded devices not resent, finished rows/timers and expired sessions removed", async () => {
 	let failToken = "tok-fail";
 	const calls = [];
