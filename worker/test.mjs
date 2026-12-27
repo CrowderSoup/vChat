@@ -3763,6 +3763,57 @@ section("REL-2 immutable release uploads, idempotent complete, bad second upload
 });
 
 // ---------------------------------------------------------------------------
+section("FILE-1 signed photo PUT only creates absent key; identical repeat 200; existing bytes never overwritten", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice");
+		const A = await newDevice(call, "alice");
+		const bucket = await mf.getR2Bucket("FILES");
+		const want = Buffer.from("original-photo-bytes");
+		let r = await call("POST", "/api/blobs", { size: want.length }, { token: A.token });
+		assert.equal(r.status, 201, r.text);
+		const id = r.json.id;
+		const putUrl = r.json.put_url;
+		let res = await mf.dispatchFetch(putUrl, { method: "PUT", body: want });
+		assert.equal(res.status, 200, await res.text());
+		const key = `blobs/${id}`;
+		const first = await bucket.get(key);
+		assert.deepEqual(Buffer.from(await first.arrayBuffer()), want);
+		const firstUploaded = first.uploaded?.getTime?.() ?? first.uploaded;
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		// Identical repeat still answers 200 without overwriting the object.
+		res = await mf.dispatchFetch(putUrl, { method: "PUT", body: want });
+		assert.equal(res.status, 200, await res.text());
+		const repeat = await bucket.get(key);
+		assert.deepEqual(Buffer.from(await repeat.arrayBuffer()), want);
+		const repeatUploaded = repeat.uploaded?.getTime?.() ?? repeat.uploaded;
+		assert.equal(repeatUploaded, firstUploaded, "identical repeat must not rewrite R2 object");
+		// Different bytes of the same length are refused and existing bytes stay intact.
+		res = await mf.dispatchFetch(putUrl, { method: "PUT", body: Buffer.from("tampered-photo-bytes") });
+		assert.equal(res.status, 409, await res.text());
+		const after = await bucket.get(key);
+		assert.deepEqual(Buffer.from(await after.arrayBuffer()), want);
+		const getUrl = (await call("GET", `/api/blobs/${id}`, undefined, { token: A.token })).json.get_url;
+		res = await mf.dispatchFetch(getUrl);
+		assert.equal(res.status, 200);
+		assert.deepEqual(Buffer.from(await res.arrayBuffer()), want);
+		// Concurrent different PUTs: one wins, the other gets 409; stored bytes are the winner's.
+		r = await call("POST", "/api/blobs", { size: 12 }, { token: A.token });
+		const raceId = r.json.id;
+		const a = Buffer.from("aaaaaaaaaaaa");
+		const b = Buffer.from("bbbbbbbbbbbb");
+		const [ra, rb] = await Promise.all([
+			mf.dispatchFetch(r.json.put_url, { method: "PUT", body: a }),
+			mf.dispatchFetch(r.json.put_url, { method: "PUT", body: b }),
+		]);
+		const statuses = [ra.status, rb.status].sort((x, y) => x - y);
+		assert.deepEqual(statuses, [200, 409]);
+		const stored = Buffer.from(await (await bucket.get(`blobs/${raceId}`)).arrayBuffer());
+		assert.ok(stored.equals(a) || stored.equals(b), "stored bytes must be one complete winner");
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 build();
 let failed = 0;
 for (const [name, fn] of sections) {

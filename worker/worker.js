@@ -107,6 +107,33 @@ async function verifyFileToken(env, token) {
 	return payload;
 }
 
+function sameBytes(a, b) {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+async function putFixedFileOnce(env, key, bytes) {
+	const want = new Uint8Array(bytes);
+	const compareExisting = async () => {
+		const existing = await env.FILES.get(key);
+		if (!existing) return 409;
+		const got = new Uint8Array(await existing.arrayBuffer());
+		return sameBytes(got, want) ? 200 : 409;
+	};
+	if (await env.FILES.head(key)) return compareExisting();
+	try {
+		await env.FILES.put(key, bytes, {
+			httpMetadata: { contentType: "application/octet-stream" },
+			onlyIf: { etagDoesNotMatch: "*" },
+		});
+		return 200;
+	} catch (error) {
+		const status = error?.status ?? error?.statusCode;
+		if (status === 412 || /precondition/i.test(String(error?.message ?? error))) return compareExisting();
+		throw error;
+	}
+}
+
 function serveStatic(request, url) {
 	const rel = decodeURIComponent(url.pathname.slice("/static/".length));
 	const asset = Object.prototype.hasOwnProperty.call(staticAssets, rel) ? staticAssets[rel] : null;
@@ -138,8 +165,9 @@ async function serveFile(request, env, url) {
 		if (payload.size !== undefined && bytes.byteLength !== payload.size) {
 			return new Response("Bad Request\n", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
 		}
-		await env.FILES.put(payload.key, bytes, { httpMetadata: { contentType: "application/octet-stream" } });
-		return new Response("", { status: 200 });
+		const putStatus = await putFixedFileOnce(env, payload.key, bytes);
+		if (putStatus === 200) return new Response("", { status: 200 });
+		return new Response("Conflict\n", { status: 409, headers: { "content-type": "text/plain; charset=utf-8" } });
 	}
 	if (payload.op === "get") {
 		if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "GET" } });
