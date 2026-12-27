@@ -2209,8 +2209,20 @@ section("EXPORT-1 nightly export (including sequences) reloads into an empty obj
 		assert.match(seqEntry.sha256, /^[0-9a-f]{64}$/);
 		// Load every table into the empty object from the export files and verify/finalize.
 		for (const entry of manifest.tables) {
-			const obj = await dstBucket.get(entry.key);
-			const text = obj ? await obj.text() : "";
+			let text = "";
+			assert.ok(Array.isArray(entry.pieces), `pieces missing for ${entry.table}`);
+			let pieceRows = 0;
+			for (const piece of entry.pieces) {
+				const obj = await dstBucket.get(piece.key);
+				assert.ok(obj, `missing piece ${piece.key}`);
+				const buf = Buffer.from(await obj.arrayBuffer());
+				assert.equal(buf.length, piece.bytes, `piece bytes ${piece.key}`);
+				assert.equal(crypto.createHash("sha256").update(buf).digest("hex"), piece.sha256, `piece sha ${piece.key}`);
+				const t = buf.toString("utf8");
+				pieceRows += t.split("\n").filter(Boolean).length;
+				text += t;
+			}
+			assert.equal(pieceRows, entry.rows, `piece rows for ${entry.table}`);
 			const rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
 			const lr = await loadCall(dst.call, "/api/_load/step", { table: entry.table, after: "", rows, source_rows: entry.rows, digest: entry.sha256 });
 			assert.equal(lr.status, 200, `${entry.table}: ${lr.text}`);
@@ -3470,6 +3482,76 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			assert.ok(await bucket.get("exports/latest.json"), "latest pointer kept");
 		} finally { await mf.dispose(); }
 	}
+});
+
+// ---------------------------------------------------------------------------
+section("EXPORT-2 bounded consistent snapshot, 60 MB envelopes, many pieces, failures stop", async () => {
+	const { mf, call } = await start();
+	try {
+		const bucket = await mf.getR2Bucket("FILES");
+		await seedUser(call, "alice", "Alice", "alice@example.com");
+		const A = await newDevice(call, "alice");
+		const B = await newDevice(call, "alice", "Phone B");
+		const { gid } = await setupGroup(call, A, "export-big", [B]);
+		let r = await call("POST", "/api/_test/exec", { sql: "DELETE FROM mls_envelope" });
+		assert.equal(r.status, 200, r.text);
+		// 120 * 512 KiB = 60 MiB of envelope bytes inserted inside SQLite.
+		r = await call("POST", "/api/_test/exec", {
+			sql: `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 120)
+				INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at)
+				SELECT '${B.id}', '${gid}', 'application', 1, '${A.id}', randomblob(524288), NULL, '2026-01-01T00:00:00.000000+00:00' FROM cnt`,
+		});
+		assert.equal(r.status, 200, r.text);
+		const sizeRows = await query(call, "SELECT count(*) AS n, sum(length(data)) AS bytes FROM mls_envelope");
+		assert.deepEqual(sizeRows[0], { n: 120, bytes: 62914560 });
+		const memBefore = process.memoryUsage();
+		const t0 = performance.now();
+		const fixedNow = 1800000000000;
+		// A write happens after the snapshot is taken and before any piece is exported.
+		r = await call("POST", "/api/_cron", {
+			action: "export", testNowMs: fixedNow,
+			test_after_snapshot_sql: "UPDATE accounts SET display_name='changed-during-export' WHERE username='alice'",
+		}, { headers: { "x-cron-key": "test-cron-key" } });
+		const elapsedMs = Math.round(performance.now() - t0);
+		const memAfter = process.memoryUsage();
+		assert.equal(r.status, 200, r.text);
+		const run = r.json.run;
+		assert.ok(r.json.objects >= 120, `expected many bounded objects, got ${r.json.objects}`);
+		const manifest = JSON.parse(await (await bucket.get(`exports/${run}/manifest.json`)).text());
+		const envEntry = manifest.tables.find((t) => t.table === "mls_envelope");
+		assert.equal(envEntry.rows, 120);
+		assert.equal(envEntry.pieces.length, 120, "each large row goes in its own bounded piece");
+		let maxBytes = 0;
+		for (const pc of envEntry.pieces) {
+			maxBytes = Math.max(maxBytes, pc.bytes);
+			assert.ok(pc.bytes <= 1048576, `piece ${pc.bytes} over bound`);
+		}
+		// Interleaved write is in the live database, not in the snapshot export.
+		const liveName = await query(call, "SELECT display_name FROM accounts WHERE username='alice'");
+		assert.equal(liveName[0].display_name, "changed-during-export");
+		const acctEntry = manifest.tables.find((t) => t.table === "accounts");
+		let acctText = "";
+		for (const pc of acctEntry.pieces) acctText += Buffer.from(await (await bucket.get(pc.key)).arrayBuffer()).toString("utf8");
+		const exportedAlice = acctText.split("\n").filter(Boolean).map(JSON.parse).find((a) => a.username === "alice");
+		assert.equal(exportedAlice.display_name, "Alice", "snapshot must not see interleaved write");
+		const snapLeft = await query(call, "SELECT name FROM sqlite_master WHERE name LIKE 'export_snap_%' AND name != 'export_snapshots'");
+		assert.deepEqual(snapLeft.map((x) => x.name), [], "snapshot tables left behind");
+		const snapRowsLeft = await query(call, "SELECT run, table_name FROM export_snapshots");
+		assert.deepEqual(snapRowsLeft, [], "snapshot rows left behind");
+		const latestGood = await (await bucket.get("exports/latest.json")).text();
+		// Page-2 failure during the big table stops the run, leaves latest untouched and cleans snapshots/partial pieces.
+		const failed = await cron(call, "export", { testNowMs: fixedNow + 1000, fault: "fail:page2" });
+		assert.ok(failed.status >= 500, `${failed.status} ${failed.text}`);
+		assert.ok(failed.text.includes("snapshot page"), failed.text);
+		assert.equal(await (await bucket.get("exports/latest.json")).text(), latestGood);
+		const listed = await bucket.list();
+		const manifests = listed.objects.filter((o) => o.key.startsWith("exports/") && o.key.endsWith("/manifest.json"));
+		assert.equal(manifests.length, 1, "failed run must not leave a manifest");
+		assert.ok(!listed.objects.some((o) => o.key.startsWith(`exports/${run + "x"}`)));
+		assert.equal((await query(call, "SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'export_snap_%' AND name != 'export_snapshots'"))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM export_snapshots"))[0].n, 0);
+		console.log(`EXPORT-2 measured: ${elapsedMs}ms, pieces=${envEntry.pieces.length}, totalObjects=${r.json.objects}, maxPieceBytes=${maxBytes}, rssDeltaMB=${((memAfter.rss - memBefore.rss) / 1048576).toFixed(1)}, heapDeltaMB=${((memAfter.heapUsed - memBefore.heapUsed) / 1048576).toFixed(1)}`);
+	} finally { await mf.dispose(); }
 });
 
 // ---------------------------------------------------------------------------
