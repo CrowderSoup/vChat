@@ -395,8 +395,9 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
         let v = Core_body_object(body.clone())
         let table = Core_text_at(v, "table") ?? ""
-        let (hash, count) = Core_load_digest(table.clone(), now_s, now_sec, now_ms, origin)?
-        return artery.Response.json(200, Core_spaced_json("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(hash)}}"))
+        let extra = "\"table\":${Core_quote(table)}"
+        let args = Core_make_args(token_hash.clone(), now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        return Core_call("load_digest", args, origin, now_ms)?
     }
     if path.starts_with("/api/_test/") {
         if !Core_test_mode() { return Core_not_found() }

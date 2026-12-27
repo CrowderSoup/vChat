@@ -123,7 +123,7 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
             Blobs_store(o, op, args)?
         } else if op == "release_upsert" || op == "dl_index" || op == "dl_file" {
             Releases_store(o, op, args)?
-        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_rows" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" {
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_rows" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
             Ops_store(o, op, args)?
         } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
             Web_store(o, op, args)?

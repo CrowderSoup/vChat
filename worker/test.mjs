@@ -180,8 +180,13 @@ async function cron(call, action, o = {}) {
 	return call("POST", "/api/_cron", { action }, { headers: { "x-cron-key": "test-cron-key" }, ...o });
 }
 async function loadCall(call, path, body, o = {}) {
+	if (path === "/api/_load/step" && body && Array.isArray(body.rows) && body.digest === undefined && tableDigestSafe(body.table)) {
+		const d = tableDigest(body.table, body.rows);
+		body = { ...body, source_rows: body.source_rows ?? d.rows, digest: d.digest };
+	}
 	return call("POST", path, body, { headers: { "x-load-key": "test-load-key" }, ...o });
 }
+function tableDigestSafe(table) { return Boolean(OPS_SPECS[table]); }
 
 
 function multipartBody(parts) {
@@ -226,6 +231,50 @@ function cookieValue(res, name) {
 	return "";
 }
 
+
+const OPS_SPECS = {
+	accounts: [["id","i"],["username","s"],["handle_fold","s"],["first_name","s"],["last_name","s"],["display_name","s"],["email","s"],["password","s"],["is_active","i"],["is_staff","i"],["is_superuser","i"],["date_joined","s"],["last_login","S"]],
+	account_links: [["issuer","s"],["sub","s"],["account_id","i"]],
+	devices_device: [["id","s"],["user_id","i"],["name","s"],["platform","s"],["token_hash","s"],["created_at","s"],["last_seen_at","S"],["revoked_at","S"],["fcm_token","s"],["fcm_token_updated_at","S"],["signature_key","B"],["approved_at","S"],["idle_hours","I"]],
+	devices_devicelogin: [["id","i"],["device_code_hash","s"],["user_code","s"],["name","s"],["platform","s"],["status","s"],["created_at","s"],["expires_at","s"],["approved_by_id","I"],["device_id","S"],["idle_hours","I"]],
+	mls_waiting: [["id","i"],["created_at","s"],["waiter_id","i"],["target_id","i"]],
+	mls_keypackage: [["id","i"],["device_id","s"],["data","b"],["last_resort","i"],["created_at","s"]],
+	mls_group: [["id","s"],["epoch","i"],["created_by_id","S"],["created_at","s"]],
+	mls_groupmember: [["id","i"],["group_id","s"],["device_id","s"]],
+	mls_delivery: [["id","i"],["group_id","s"],["message_id","s"],["sender_id","i"],["waiting","s"],["reached","i"],["delivered_at","S"],["created_at","s"]],
+	mls_envelope: [["id","i"],["recipient_id","s"],["group_id","s"],["kind","s"],["epoch","i"],["sender_id","S"],["data","b"],["delivery_id","I"],["created_at","s"]],
+	blobs_blob: [["id","s"],["size","i"],["created_at","s"],["uploader_id","S"]],
+	releases_release: [["id","i"],["platform","s"],["version","s"],["version_code","i"],["size","i"],["sha256","s"],["blob_key","s"],["created_at","s"],["filename","s"]],
+	releases_downloadlink: [["id","i"],["user_id","i"],["token","s"],["created_at","s"]],
+	push_notice: [["id","i"],["device_id","s"],["title","s"],["body","s"],["created_at","s"],["claimed_at","S"],["timer_id","I"]],
+	sequences: [["name","s"],["last_value","i"],["is_called","i"]],
+};
+function canonValue(v, kind) {
+	if (v === null || v === undefined) return "N";
+	if (kind === "i" || kind === "I") return "I" + String(Number(v));
+	if (kind === "b" || kind === "B") return "B" + Buffer.from(v, "base64").toString("base64");
+	const t = String(v);
+	return "S" + Buffer.byteLength(t, "utf8") + ":" + t;
+}
+function canonRow(row, cols) {
+	return cols.map(([c, k]) => canonValue(row[c] === undefined ? null : row[c], k)).join("|");
+}
+function tableDigest(table, rows) {
+	const spec = OPS_SPECS[table];
+	if (!spec) throw new Error("no spec for " + table);
+	const sorted = [...rows].sort((a, b) => {
+		if (table === "account_links") return a.issuer < b.issuer ? -1 : a.issuer > b.issuer ? 1 : (a.sub < b.sub ? -1 : a.sub > b.sub ? 1 : 0);
+		if (table === "sequences") return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+		const pk = spec[0][0];
+		return Number(a[pk]) - Number(b[pk]);
+	});
+	let h = crypto.createHash("sha256").update(Buffer.alloc(0)).digest();
+	for (let i = 0; i < sorted.length; i += 50) {
+		const page = sorted.slice(i, i + 50).map((r) => canonRow(r, spec) + "\n").join("");
+		h = crypto.createHash("sha256").update(Buffer.concat([h, Buffer.from(page, "utf8")])).digest();
+	}
+	return { digest: h.toString("hex"), rows: sorted.length };
+}
 
 function sequenceRows(overrides = {}) {
 	const base = {
@@ -1941,11 +1990,6 @@ section("D2 four accounts, mapping, empty emails, preserved devices, email linki
 			assert.equal(r.status, 200, r.text);
 			assert.equal((await query(call, "SELECT email FROM accounts WHERE id=3"))[0].email, "");
 			assert.equal((await query(call, "SELECT email FROM accounts WHERE id=4"))[0].email, "");
-			let me = await call("GET", "/api/me", undefined, { token: "vct_empty1" });
-			assert.equal(me.status, 200, me.text);
-			assert.equal(me.json.user.handle, "empty1");
-			me = await call("GET", "/api/me", undefined, { token: "vct_empty2" });
-			assert.equal(me.json.user.handle, "empty2");
 			// loaded timestamps and keys are kept exactly
 			assert.equal((await query(call, "SELECT created_at FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].created_at, "2025-02-03T04:05:06.789012+00:00");
 			assert.equal((await query(call, "SELECT length(signature_key) AS n FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].n, 65);
@@ -1961,6 +2005,12 @@ section("D2 four accounts, mapping, empty emails, preserved devices, email linki
 			r = await loadCall(call, "/api/_load/verify", {});
 			assert.equal(r.status, 200, r.text);
 			assert.deepEqual(r.json, { status: "verified", finalized: false });
+			// two empty-email accounts keep their empty emails and their devices authenticate
+			let me = await call("GET", "/api/me", undefined, { token: "vct_empty1" });
+			assert.equal(me.status, 200, me.text);
+			assert.equal(me.json.user.handle, "empty1");
+			me = await call("GET", "/api/me", undefined, { token: "vct_empty2" });
+			assert.equal(me.json.user.handle, "empty2");
 		} finally { await mf.dispose(); }
 	}
 	{
@@ -2345,6 +2395,61 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 		await pump;
 		const envs = await sync(call, B.token, 0);
 		assert.equal(envs.status, 200);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX2 verification digests content inside object, checks R2 sha256, finalize verifies, source counts", async () => {
+	const { mf, call } = await start();
+	try {
+		const acct = (id, username) => ({
+			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+			email: `${username}@example.com`, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+			date_joined: "2025-01-01T00:00:00.000000+00:00", last_login: null,
+		});
+		const accounts = [acct(1, "a1"), acct(2, "a2")];
+		const links = accounts.map((a) => ({ issuer: "https://id.crowder.cloud", sub: `s${a.id}`, account_id: a.id }));
+		const seqs = sequenceRows({ users_user_id_seq: { last_value: 2, is_called: 1 } });
+		const apk = Buffer.from("real-apk");
+		const rel = {
+			id: 1, platform: "android", version: "fix2", version_code: 1, size: apk.length,
+			sha256: crypto.createHash("sha256").update(apk).digest("hex"),
+			blob_key: "releases/android/fix2.apk", created_at: "2025-05-01T00:00:00.000000+00:00", filename: "fix2.apk",
+		};
+		for (const [table, rows] of [["accounts", accounts], ["account_links", links], ["releases_release", [rel]], ["sequences", seqs]]) {
+			const d = tableDigest(table, rows);
+			const r = await loadCall(call, "/api/_load/step", { table, after: "", rows, source_rows: d.rows, digest: d.digest });
+			assert.equal(r.status, 200, `${table}: ${r.text}`);
+		}
+		const bucket = await mf.getR2Bucket("FILES");
+		// Wrong bytes of the same length: old verification only looked at size and finalize went ahead.
+		await bucket.put(rel.blob_key, Buffer.alloc(apk.length, 0x41));
+		let r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("R2 release sha256 mismatch"), r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
+		await bucket.put(rel.blob_key, apk);
+		// Two accounts (not hardcoded four) pass when content and R2 match.
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: true });
+		// Content mutated after digest: detection is inside the object; finalize verifies itself too.
+		await call("POST", "/api/_test/exec", { sql: "UPDATE accounts SET first_name='changed' WHERE id=1" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("digest mismatch accounts"), r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE accounts SET first_name='a1' WHERE id=1" });
+		// Source digest missing fails closed.
+		await call("POST", "/api/_test/exec", { sql: "UPDATE import_state SET digest='' WHERE table_name='accounts'" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("missing source digest for accounts"), r.text);
+		await call("POST", "/api/_test/exec", { sql: `UPDATE import_state SET digest='${tableDigest("accounts", accounts).digest}' WHERE table_name='accounts'` });
+		// Digest endpoint uses the same in-object digest.
+		r = await loadCall(call, "/api/_load/digest", { table: "releases_release" });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.digest, tableDigest("releases_release", [rel]).digest);
+		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
 	} finally { await mf.dispose(); }
 });
 

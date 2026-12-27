@@ -174,11 +174,12 @@ pub fn Ops_read_table_page(o: artery.Durable, args: Core_Args) -> str needs { ar
     let after = Core_arg_text(args, "after")
     let lim = Core_arg_i64(args, "limit")
     let limit: u64 = if lim <= 0 { 50 } else if lim > 100 { 100 } else { lim.to_u64() }
+    let real_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
     let cols = Ops_cols_names(spec.clone())
     let sql = if table == "account_links" {
-        "SELECT $cols FROM $table WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?"
+        "SELECT $cols FROM account_links WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?"
     } else {
-        "SELECT $cols FROM $table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
+        "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
     }
     let rows: Vec<artery.Row> = if table == "account_links" {
         let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
@@ -225,7 +226,111 @@ pub fn Ops_value_json(v: artery.Value) -> str {
     }
 }
 
+pub fn Core_sha256_raw(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let h = std.crypto.sha256(data)
+    for i in 0..32 { out.push(h[i]) }
+    out
+}
+
+pub fn Ops_canon_value(v: artery.Value, kind: str) -> str {
+    match v {
+        artery.Value.Null => "N".clone(),
+        artery.Value.Int { value } => "I$value",
+        artery.Value.Real { value } => "R$value",
+        artery.Value.Blob { value } => {
+            let _ = kind
+            "B${Core_b64(value)}"
+        },
+        artery.Value.Text { value } => {
+            if kind == "b" || kind == "B" { "B$value" } else { "S${value.len()}:$value" }
+        },
+    }
+}
+
+pub fn Ops_canon_row(r: artery.Row, spec: str) -> str {
+    let out: str = ""
+    let first = true
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        let col = part[0..colon].clone()
+        let kind = if colon < part.len() { part[colon + 1..].clone() } else { "" }
+        if !first { out.push("|") }
+        first = false
+        out.push(Ops_canon_value(r.get(col), kind))
+    }
+    out
+}
+
+pub fn Ops_row_last_key(r: artery.Row, table: str, spec: str, pkspec: str) -> str {
+    if table == "account_links" {
+        return "${r.text("issuer")}|${r.text("sub")}"
+    }
+    let first_part = spec.split(",")[0].clone()
+    let colon = first_part.find(":") ?? first_part.len()
+    let first_col = first_part[0..colon].clone()
+    let _ = pkspec
+    Ops_value_key(r.get(first_col))
+}
+
+pub fn Ops_fetch_page(o: artery.Durable, table: str, after: str, limit: i64) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    let (spec, pkspec) = Ops_spec(table.clone())
+    let real_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
+    let cols = Ops_cols_names(spec.clone())
+    if table == "account_links" {
+        let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
+        let after_sub = if after.len() == 0 { "" } else { after.split("|")[1].clone() }
+        return o.sql("SELECT $cols FROM account_links WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?", [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit)])?
+    }
+    let first_part = spec.split(",")[0].clone()
+    let colon = first_part.find(":") ?? first_part.len()
+    let pktype = first_part[colon + 1..].clone()
+    let sql = "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
+    if pktype == "i" {
+        let start: i64 = if after.len() == 0 { -9223372036854775807 } else { (try std.num.parse_i64(after.clone())).ok() ?? -9223372036854775807 }
+        o.sql(sql, [Core_i(start), Core_i(limit)])?
+    } else {
+        o.sql(sql, [Core_t(after.clone()), Core_i(limit)])?
+    }
+}
+
+/// Chain of SHA-256 over pages of 50 rows in primary-key order; matches move/export_postgres.py.
+pub fn Ops_table_digest(o: artery.Durable, table: str) -> (str, i64) needs { artery.Storage } fails { artery.BindingError } {
+    let (spec, pkspec) = Ops_spec(table.clone())
+    if spec.len() == 0 { return ("", 0) }
+    let empty: Vec<u8> = []
+    let mut_acc = Core_sha256_raw(empty)
+    let after = ""
+    let count: i64 = 0
+    while true {
+        let rows = Ops_fetch_page(o, table.clone(), after.clone(), 50)?
+        if rows.len() == 0 { break }
+        let page = ""
+        let last = after.clone()
+        for r in rows {
+            page.push(Ops_canon_row(r.clone(), spec.clone()))
+            page.push("\n")
+            last = Ops_row_last_key(r, table.clone(), spec.clone(), pkspec.clone())
+            count += 1
+        }
+        let combined: Vec<u8> = []
+        for b in mut_acc { combined.push(b) }
+        for b in std.bytes.of_str(page) { combined.push(b) }
+        mut_acc = Core_sha256_raw(combined)
+        if page.len() == 0 || last == after { break }
+        after = last
+    }
+    (Core_hex(mut_acc), count)
+}
+
 pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "load_digest" {
+        let table = Core_arg_text(args, "table")
+        let (spec, _) = Ops_spec(table.clone())
+        if spec.len() == 0 { return Core_json_err(404, "unknown table") }
+        let (digest, count) = Ops_table_digest(o, table.clone())?
+        return Core_ok("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(digest)}}")
+    }
     if op == "ops_prune" { return Ops_prune(o, args)? }
     if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
@@ -528,7 +633,7 @@ pub fn Load_link_email(o: artery.Durable, args: Core_Args) -> str needs { artery
     Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(mut_names[0].clone())}}")
 }
 
-pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
     let failures: Vec<str> = []
     let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
     let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
@@ -541,7 +646,6 @@ pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { arter
         failures.push("unmapped accounts: ${std.text.join(parts, ", ")}")
     }
     let states = o.sql("SELECT table_name, source_rows, digest, done FROM import_state ORDER BY table_name", [])?
-    let digests: Vec<str> = []
     for s in states {
         let t = s.text("table_name")
         let (spec, _) = Ops_spec(t.clone())
@@ -553,7 +657,12 @@ pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { arter
             failures.push("$t count $actual != ${s.int("source_rows")}")
         }
         if s.int("done") != 1 { failures.push("$t checkpoint not done") }
-        if s.text("digest").len() > 0 { digests.push("{\"table\":${Core_quote(t)},\"digest\":${Core_quote(s.text("digest"))}}") }
+        let expected = Core_trim(s.text("digest"))
+        if expected.len() == 0 { failures.push("missing source digest for $t") }
+        else {
+            let (actual_digest, _) = Ops_table_digest(o, t.clone())?
+            if actual_digest != expected { failures.push("digest mismatch $t") }
+        }
     }
     let orphans = o.sql("SELECT (SELECT count(*) FROM devices_device d LEFT JOIN accounts a ON a.id = d.user_id WHERE a.id IS NULL) + (SELECT count(*) FROM account_links l LEFT JOIN accounts a ON a.id = l.account_id WHERE a.id IS NULL) + (SELECT count(*) FROM mls_group g LEFT JOIN devices_device d ON d.id = g.created_by_id WHERE g.created_by_id IS NOT NULL AND d.id IS NULL) + (SELECT count(*) FROM mls_groupmember gm LEFT JOIN mls_group g ON g.id = gm.group_id LEFT JOIN devices_device d ON d.id = gm.device_id WHERE g.id IS NULL OR d.id IS NULL) + (SELECT count(*) FROM mls_keypackage k LEFT JOIN devices_device d ON d.id = k.device_id WHERE d.id IS NULL) + (SELECT count(*) FROM mls_envelope e LEFT JOIN devices_device r ON r.id = e.recipient_id LEFT JOIN mls_group g ON g.id = e.group_id WHERE r.id IS NULL OR g.id IS NULL) + (SELECT count(*) FROM mls_delivery dl LEFT JOIN mls_group g ON g.id = dl.group_id LEFT JOIN accounts a ON a.id = dl.sender_id WHERE g.id IS NULL OR a.id IS NULL) + (SELECT count(*) FROM mls_waiting w LEFT JOIN accounts a ON a.id = w.waiter_id LEFT JOIN accounts b ON b.id = w.target_id WHERE a.id IS NULL OR b.id IS NULL) + (SELECT count(*) FROM blobs_blob b LEFT JOIN devices_device d ON d.id = b.uploader_id WHERE b.uploader_id IS NOT NULL AND d.id IS NULL) + (SELECT count(*) FROM releases_downloadlink l LEFT JOIN accounts a ON a.id = l.user_id WHERE a.id IS NULL) AS n", [])?
     if orphans.len() > 0 && orphans[0].int("n") > 0 { failures.push("orphan foreign keys: ${orphans[0].int("n")}") }
@@ -587,10 +696,19 @@ pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { arter
     for r in rels {
         rel_json.push("{\"blob_key\":${Core_quote(r.text("blob_key"))},\"size\":${r.int("size")},\"sha256\":${Core_quote(r.text("sha256"))}}")
     }
-    Core_ok("{\"failures\":${Core_json_str_list(failures)},\"digests\":[${std.text.join(digests, ",")}],\"releases\":[${std.text.join(rel_json, ",")}]}")
+    (failures, rel_json)
+}
+
+pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (failures, rel_json) = Load_verify_parts(o, args)?
+    Core_ok("{\"failures\":${Core_json_str_list(failures)},\"releases\":[${std.text.join(rel_json, ",")}]}")
 }
 
 pub fn Load_finalize(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (failures, _) = Load_verify_parts(o, args)?
+    if failures.len() > 0 {
+        return Core_env(409, "{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}")
+    }
     let now_s = Core_arg_text(args, "now")
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_phase', 'done') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_finalized', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?

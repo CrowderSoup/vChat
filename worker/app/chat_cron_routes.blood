@@ -141,24 +141,20 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
                 }
             }
         }
-        if Core_list_at(v.clone(), "digests") is .Some(items) {
-            for x in items {
-                if Core_is_obj(x.clone()) {
-                    let table = Core_text_at(x.clone(), "table") ?? ""
-                    let expected = Core_text_at(x.clone(), "digest") ?? ""
-                    let (got, _) = Core_load_digest(table.clone(), now_s.clone(), now_sec, now_ms, origin.clone())?
-                    if got != expected { failures.push("digest mismatch $table") }
-                }
-            }
-        }
+
         if Core_list_at(v.clone(), "releases") is .Some(items) {
             for x in items {
                 if Core_is_obj(x.clone()) {
                     let key = Core_text_at(x.clone(), "blob_key") ?? ""
                     let size = Core_int_at(x.clone(), "size") ?? 0
-                    match Files.head(key.clone())? {
+                    let want_sha = Core_text_at(x, "sha256") ?? ""
+                    match Files.get(key.clone())? {
                         .None => failures.push("missing R2 release $key"),
-                        .Some(info) => if info.size.to_i64() != size { failures.push("R2 release size mismatch $key") },
+                        .Some(obj) => {
+                            if obj.size.to_i64() != size { failures.push("R2 release size mismatch $key") }
+                            let got_sha = Core_hex(artery.sha256_of(obj.body.clone())?)
+                            if got_sha != want_sha { failures.push("R2 release sha256 mismatch $key") }
+                        },
                     }
                 }
             }
@@ -170,7 +166,9 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
     let finalized = false
     if finalize {
         let fargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
-        let _ = Store.write(Store.named("global"), "load_finalize", fargs)?
+        let fenv = Store.write(Store.named("global"), "load_finalize", fargs)?
+        let (fst, fb) = Core_env_split(fenv)
+        if fst != 200 { return artery.Response.json(fst, Core_spaced_json(fb)) }
         Store.arm(Store.named("global"))?
         finalized = true
     }

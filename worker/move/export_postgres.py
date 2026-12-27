@@ -30,7 +30,56 @@ SPECS = {
     "releases_downloadlink": ("id,user_id,token,created_at", "id", set()),
     "push_notice": ("id,device_id,title,body,created_at,claimed_at,timer_id", "id", set()),
 }
+COL_TYPES = {
+    "accounts": "i,s,s,s,s,s,s,s,i,i,i,s,S",
+    "account_links": "s,s,i",
+    "devices_device": "s,i,s,s,s,s,S,S,s,S,B,S,I",
+    "devices_devicelogin": "i,s,s,s,s,s,s,s,I,S,I",
+    "mls_waiting": "i,s,i,i",
+    "mls_keypackage": "i,s,b,i,s",
+    "mls_group": "s,i,S,s",
+    "mls_groupmember": "i,s,s",
+    "mls_delivery": "i,s,s,i,s,i,S,s",
+    "mls_envelope": "i,s,s,s,i,S,b,I,s",
+    "blobs_blob": "s,i,s,S",
+    "releases_release": "i,s,s,i,i,s,s,s,s",
+    "releases_downloadlink": "i,i,s,s",
+    "push_notice": "i,s,s,s,s,S,I",
+    "sequences": "s,i,i",
+}
+
+
+def spec_pairs(table):
+    cols = SPECS[table][0].split(",") if table in SPECS else ["name", "last_value", "is_called"]
+    kinds = COL_TYPES[table].split(",")
+    return list(zip(cols, kinds))
+
+
 ORDER = ["accounts", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice"]
+
+
+def canon_value(v, kind):
+    if v is None:
+        return "N"
+    if kind in ("i", "I"):
+        return f"I{int(v)}"
+    if kind in ("b", "B"):
+        raw = bytes(v) if not isinstance(v, str) else bytes.fromhex(v)
+        return "B" + base64.b64encode(raw).decode("ascii")
+    text = str(v)
+    return f"S{len(text.encode('utf-8'))}:{text}"
+
+
+def canon_row(rowd, spec_cols):
+    return "|".join(canon_value(rowd.get(c), k) for c, k in spec_cols)
+
+
+def table_digest(rows, spec_cols):
+    h = hashlib.sha256(b"").digest()
+    for i in range(0, len(rows), 50):
+        page = "".join(canon_row(r, spec_cols) + "\n" for r in rows[i:i + 50])
+        h = hashlib.sha256(h + page.encode("utf-8")).digest()
+    return h.hexdigest()
 
 
 def value_json(v, col, blobs):
@@ -71,8 +120,10 @@ def main():
             seq_path = out / "sequences.ndjson"
             seq_text = "\n".join(seq_lines) + ("\n" if seq_lines else "")
             seq_path.write_text(seq_text)
-            manifest["sequences"] = hashlib.sha256(seq_text.encode()).hexdigest()
+            seq_digest = table_digest(valid, spec_pairs("sequences"))
+            manifest["sequences"] = seq_digest
             manifest["sequence_rows"] = len(valid)
+            manifest["tables"]["sequences"] = {"rows": len(valid), "sha256": seq_digest}
             for table in ORDER:
                 cols, pk, blobs = SPECS[table]
                 colnames = cols.split(",")
@@ -81,15 +132,17 @@ def main():
                 have = {r[0] for r in cur.fetchall()}
                 present = [c for c in colnames if c in have]
                 if not present:
-                    manifest["tables"][table] = {"rows": 0, "sha256": hashlib.sha256(b"").hexdigest(), "missing": True}
+                    manifest["tables"][table] = {"rows": 0, "sha256": table_digest([], spec_pairs(table)), "missing": True}
                     (out / f"{table}.ndjson").write_text("")
                     continue
                 pkcols = [c.strip() for c in pk.split(",") if c.strip() in have]
                 order = ", ".join(f'"{c}"' for c in pkcols) if pkcols else "1"
                 cur.execute(f'SELECT {", ".join(chr(34)+c+chr(34) for c in present)} FROM "{table}" ORDER BY {order}')
                 lines = []
+                canon_rows = []
                 for dbrow in cur:
                     rowd = dict(zip(present, dbrow))
+                    canon_rows.append({c: rowd.get(c) for c, _ in spec_pairs(table)})
                     # Missing source columns become null so rows fit the object's expected columns.
                     pairs = []
                     for c in colnames:
@@ -98,7 +151,7 @@ def main():
                     lines.append("{" + ",".join(pairs) + "}")
                 text = "\n".join(lines) + ("\n" if lines else "")
                 (out / f"{table}.ndjson").write_text(text)
-                manifest["tables"][table] = {"rows": len(lines), "sha256": hashlib.sha256(text.encode()).hexdigest()}
+                manifest["tables"][table] = {"rows": len(lines), "sha256": table_digest(canon_rows, spec_pairs(table))}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"exported {len(manifest['tables'])} tables and sequences to {out}")
 
