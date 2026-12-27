@@ -1256,6 +1256,7 @@ section("FIX2 receipts: reads excluded, op-scoped, 10-minute alarm", async () =>
 		const { gid } = await setupGroup(call, A, "fix2-g", [B]);
 		// Reads must not create receipts.
 		const beforeIds = (await query(call, "SELECT id FROM receipts ORDER BY id")).map((r) => r.id);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM vsuite_receipts"))[0].n, beforeIds.length, "receipts must use vendored vsuite_receipts");
 		const reads = [
 			await call("GET", "/api/me", undefined, { token: A.token }),
 			await sync(call, A.token, 0),
