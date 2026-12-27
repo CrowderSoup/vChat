@@ -1,321 +1,367 @@
-# vChat Blood build plan (slices)
+# vChat Blood build plan (Blood + Artery)
 
-This is a plan for the Workers port in `worker/` (not built in this phase). Each slice is independently
-buildable and testable, and lists the files it owns so slices marked parallel do not edit the same
-files. Paths are proposals; keep server contract behavior in `port/CONTRACT.md` and storage/schema in
-`port/DATA.md` as the acceptance reference.
+Server code is Blood in one Artery package under `worker/`, not TypeScript: `worker/app/*.blood`,
+`worker/migrations/*.sql`, `worker/cloudflare.config.ts`, and a small `worker/worker.js` (plus small
+`worker/edge/*.mjs` helpers) only for what Artery cannot do yet. `core/` and `app/` stay clients; the
+browser app is static assets served on its own origin as in CONTRACT §7. This follows the layout of
+`vPages-blood-mcp/worker` (read-only example) and Artery's `DESIGN.md`/`CHANGELOG.md`/examples.
 
-## Baseline: the existing Django server test suite
+## Baseline: existing Django server test suite
 
-Run once on this laptop, following `.forgejo/workflows/server.yml:41-49` (the workflow uses
-`postgres:18`; only `postgres:16-alpine` was cached locally, so the throwaway container used that
-minor-version difference; no production connection, made-up data only).
+Run once on this laptop, following `.forgejo/workflows/server.yml:41-49` (workflow uses
+`postgres:18`; only cached `postgres:16-alpine` was available; throwaway DB, made-up data only):
 
 ```sh
-# unique throwaway Postgres (workflow uses postgres:18; cached image was 16-alpine):
 docker run -d --name vchat-port-test-$$ -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=vchat \
   -p 127.0.0.1:55539:5432 postgres:16-alpine
-# wait for pg_isready, then from vChat-blood/server:
-cd server
-uv sync --locked
-DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat \
-  uv run python manage.py makemigrations --check --dry-run
-DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat \
-  uv run pytest -q -p no:xdist
-# afterwards:
-docker rm -f vchat-port-test-...   # removed; no container left behind
+cd server && uv sync --locked
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat uv run python manage.py makemigrations --check --dry-run
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat uv run pytest -q -p no:xdist
+docker rm -f vchat-port-test-...   # removed afterwards
 ```
 
-Result (verified): `makemigrations --check --dry-run` -> **No changes detected**;
-`pytest -q` -> **83 passed, 23 skipped in 5.16s**. The 23 skips are `tests/test_contract.py` because
-`VCHAT_CLI` was unset (no Rust build was run, per laptop memory constraints; no parallel workers, no
-browsers). `uv` created `server/.venv/`, which is gitignored and was not committed. To run the full
-contract later on a larger machine:
+Result (verified): `makemigrations --check --dry-run` -> **No changes detected**; `pytest -q` ->
+**83 passed, 23 skipped in 5.16s**. Skips are `tests/test_contract.py` because `VCHAT_CLI` was not
+built (no Rust build on this laptop; no parallel workers, no browsers). Only `port/` is committed.
+
+## Layout and file ownership
+
+```text
+worker/
+  workspace.blood          # Workspace { members: ["app", ".artery/artery", ".artery/artery_host", ".artery/worker"] }
+  package.json             # artery config: {"package":"vchat","app":"vchat.App","layer":"vchat.App.Live"}, scripts
+  cloudflare.config.ts     # bindings: DB (D1), FILES (R2), DEVICES/GROUPS (DO exports), vars/secrets, cron trigger
+  worker.js                # small JS entry: imports ./build/worker.js, fixed hooks into ./edge/*.mjs
+  edge/core.mjs            # CORS/preflight/headers/static/route wrapper hooks (what Artery routes lack)
+  edge/events.mjs          # SSE bridge from hibernated DeviceDO WebSocket (owned Live)
+  edge/r2.mjs              # streaming R2 PUT/GET signed URLs (owned Blob)
+  edge/release.mjs         # CI direct-to-R2 release upload hook (owned Release)
+  edge/push.mjs            # FCM JWT/WebCrypto hook if not vendored patch (owned Push)
+  edge/web-static.mjs      # API static assets hook (owned Pages)
+  edge/cron.mjs            # scheduled handler -> Artery internal route (owned Ops)
+  app/package.blood        # Package { name: "vchat" deps: [Dep { name: "artery" }] }
+  app/app.blood            # one @derive(artery.Routes) service App, catch-all GET/POST/PUT/PATCH/DELETE
+  app/routes.blood         # fixed chain calling each prefix's <Prefix>_route(req, path) stub
+  app/core_*.blood         # shared helpers (JSON, b64, errors, auth token hash, time), prefix Core
+  app/auth_*.blood         # owned Auth
+  app/device_*.blood       # owned Device (device_do.blood + helpers; later slices fill helper files)
+  app/group_*.blood        # owned Group (group_do.blood + helpers; later slices fill helper files)
+  app/sync_*.blood         # owned Sync
+  app/live_*.blood         # owned Live
+  app/push_*.blood         # owned Push
+  app/blob_*.blood         # owned Blob
+  app/release_*.blood      # owned Release
+  app/pages_*.blood        # owned Pages
+  app/apppage_*.blood      # owned AppPage
+  app/sso_*.blood          # owned Sso
+  app/admin_*.blood        # owned Admin (conditional)
+  app/ops_*.blood          # owned Ops
+  migrations/0001_auth.sql, 0002_devices.sql, 0003_blobs.sql, 0004_releases.sql, ...
+  dev/check_*.py, dev/local.py, dev/oidc.py, ...   # Python test scripts (not Worker app code), as vPages
+  move/                    # migration scripts from Postgres/Spaces to D1/DO/R2 (Ops slice)
+  web-static/              # separate static deployment for chat.crowdersoup.com (Web slice)
+```
+
+Blood files in this one package share namespace `vchat`, so **every slice uses a name prefix** on
+all its public types/functions/services (file names and symbols), and every slice owns only files
+with its prefix. Example prefixes: `Core`, `Auth`, `Device`, `Group`, `Sync`, `Live`, `Push`, `Blob`,
+`Release`, `Pages`, `AppPage`, `Sso`, `Admin`, `Ops`, `Check`; the static web worker slice owns `web-static/`
+only. `Route` files are `app/<prefix>_route.blood`; slice 0 creates one stub per prefix so
+`app/routes.blood` never changes after slice 0. DO service files (`device_do.blood`, `group_do.blood`)
+are landed once by their owning slice with the full operation list and calls into per-slice helper
+files; later slices replace only their own helper file, never the DO service file. Preassigned
+migration numbers prevent concurrent migration collisions.
+
+`worker.js` never needs edits after slice 0: it imports fixed `edge/*.mjs` stubs and calls fixed hook
+names; each edge feature slice replaces only its own edge module. Artery route `app/app.blood` has
+one catch-all per method (Artery routes have no middleware and no OPTIONS attribute); all internal
+path dispatch happens in `routes.blood` and the prefix route files.
+
+## What Artery can do today and what needs `worker.js`/`edge/`
+
+**Artery can do now (no worker.js):**
+
+* Routes (`@derive(artery.Routes)`): declaration-order literal paths, one `{name}` segment typed
+  `str`/`u64`/`i64`, final `{*rest}`, GET/POST/PUT/PATCH/DELETE, HEAD via GET, 404/405 + `Allow`.
+  No regex path converters (validate UUID/base64 in Blood), no OPTIONS/middleware, no custom 404 HTML
+  (Artery default is plain; return JSON/HTML from explicit handlers where the contract needs it).
+* Inputs: query, urlencoded form, multipart **text fields**, JSON via `@artery.from(...)`; typed
+  validation returns 400; multipart file parts are read as text (invalid UTF-8 replaced), no file
+  names, no streaming; bodies are buffered whole.
+* Templates: compile-time checked `@artery.html` templates and escaping, `#each`/`#if`; no `Option`
+  holes, no bool holes (use `#if`), no enum holes; pages only need visual equality (owner decision).
+* Bindings: D1 with `query`/`rows`/`run` (typed `artery.Rows`, `@derive(artery.FromRow)`), R2
+  `get`/`put`/`head`/`delete`/`list`/`serve` (`serve` streams R2→client through the shim), outgoing
+  `artery.Fetch`, `artery.Vars`, KV. **Stock Artery D1 has no `batch`**; multi-statement atomicity is
+  by single SQL statement, trigger, or DO. R2 `get`/`put` take whole `Vec<u8>`.
+* Durable Objects (`@derive(artery.DurableObject)`): SQLite-key/value storage, `room.sql/exec/rows`,
+  `@artery.atomic` single transaction with `rollback()` (cannot wait on D1/R2/fetch/another object/
+  alarm inside atomic), alarms (`alarm`, `set_alarm*`), **hibernatable WebSockets** with routes
+  returning `artery.websocket(room)`, `on_connect`/`on_message`/`on_close`, `broadcast`/tagged sends;
+  typed stubs and JSON-line object RPC. Cross-**class** object stubs are provided automatically in
+  the generated object entry; same-class cross-object calls need `provide { Class.Stub }` +
+  `needs { artery.ObjectHost }`; all calls wait, args/results must derive `std.Json`, and calls cannot
+  run inside `@artery.atomic`. No `newUniqueId` (use `named` or `id(hex)`).
+* Tests: `blood test app`/`artery test` with in-memory bindings (`artery.Testing`), `artery dev`/`cf dev`
+  on local workerd with real SQL/R2/DO and local R2 for dev/tests (no file-system route).
+
+**Needs small `worker.js` + `edge/` JS (Artery can't do today):**
+
+* **CORS/OPTIONS and header wrapping.** Artery has no OPTIONS route attribute or middleware. `edge/core.mjs`
+  handles `OPTIONS` preflight for `/api/*` exactly as `config/cors.py` (allow `WEB_ORIGIN`, methods
+  GET/POST/PUT, headers Authorization/Content-Type, max-age 7200, no credentials), adds `Vary:
+  Origin` and `Access-Control-Allow-Origin` on allowed API responses (including 400/401/404/405),
+  and security headers (nosniff, referrer policy, frame options, HSTS in production) consistently.
+* **Existing SSE `/api/events` from a hibernated WebSocket.** Artery cannot stream a Response (open
+  problem: no streaming bodies) and has no SSE. `worker.js`/`edge/events.mjs` bridges: (1) receives
+  GET `/api/events` with bearer; (2) calls an internal Artery route (e.g. `POST
+  /_inside/events-auth` with the original Authorization header, trusted only from worker.js) which
+  authenticates via D1 and returns device id or the exact 401 JSON plus CORS headers; (3) opens an
+  outbound WebSocket to the DeviceDO class using the DO binding/namespace (`stub.fetch` with
+  `Upgrade: websocket` and the Artery `x-artery-name` header; Artery accepts it with
+  `ctx.acceptWebSocket`, hibernation holds it while idle); (4) returns a streaming SSE Response
+  whose ReadableStream sends the exact initial `event: wake\ndata: {}\n\n`, translates DO messages
+  (`wake`, `delivered`, `typing`) to exact `event: <name>\ndata: <json>\n\n` frames with
+  `separators=(",",":")`, sends `: ping\n\n` every 25 s and closes after 300 s; on client abort/cancel
+  closes the WebSocket so DO `on_close` removes presence. Idle DO is hibernated (no DO duration
+  billing); the Worker stream is billed requests/CPU, not idle wall time. Existing clients keep
+  using GET SSE unchanged. Tests: Blood native tests for DO socket ops + a `cf dev` Python/Node
+  check that reads SSE frames from an HTTP stream (no browser needed).
+* **Binary streaming, signed R2 URLs and release uploads.** Photo PUT/GET capability URLs (or R2 S3
+  presigned URLs generated in edge JS) stream `request.body` to/from R2 without copying through Blood;
+  release CI uploads go straight to R2 (owner decision) via a signed URL from an Artery route; 302
+  download links and `Content-Disposition` handled by R2/edge; R2 serves normal reads with
+  `R2.serve` where no signing is needed. `edge/r2.mjs` also rejects wrong Content-Length/Content-Type
+  and handles expiry. Stock Artery has no WebCrypto/HMAC/`put_all` (vPages has patches for these);
+  either vendor the minimal vPages patches or keep JWT/URL signing in `edge/` modules.
+* **Cron trigger.** Artery has no cron; `cloudflare.config.ts` declares a scheduled trigger and
+  `worker.js.scheduled` calls an internal Artery route (like vPages `_inside/tidy`) to run 30-day
+  pruning via D1/DO calls. Local checks trigger `/cdn-cgi/local/scheduled`.
+* **Static web dashboard and bundled API static assets.** `worker/web-static/` (or a Workers static
+  asset config if `cf` supports it) serves `app/ui/build-web` with the exact headers/CSP from
+  `web/nginx.conf`/`web/csp.mjs`, `/healthz` plain `ok`, and 404 behaviour; `edge/web-static.mjs`
+  serves `worker/static/` assets for server-rendered pages the same way vPages serves `static/`.
+* **FCM JWT signing / OIDC crypto** if not using the vPages `artery.Crypto`/HMAC patch; otherwise
+  Artery Fetch handles outbound OIDC/FCM HTTP (reads whole response; fine for small JSON).
+* **Custom 404 HTML** if strict HTML parity is required for unmatched routes; otherwise route
+  handlers return exact HTML/JSON for matched error cases.
+
+Calls between objects need no JS: routes declare `needs { Device, Group }` and use generated stubs;
+a GroupDO calls DeviceDO via its generated stub (cross-class automatically); same-class object calls
+need the `provide` rule above. Group→Device fanout and Device→Group acks are the only object graph
+edges; no callback loops inside atomic operations.
+
+## Slices (each small enough for one agent in one session)
+
+Each slice lists files it owns (no other slice edits them), its tests, and dependencies. Tests use
+`artery test`/`blood test` native with fake bindings plus `python3 dev/check_<slice>.py` against local
+`cf dev` (real D1/R2/DO; use made-up data; no production, no browser). Slice 0 creates stubs for
+every later route/helper so parallel slices never edit shared files.
+
+**Slice 0 — `Core`: scaffold, entry, edge hooks, route chain, shared helpers**
+- Files: `worker/workspace.blood`, `worker/package.json`, `worker/cloudflare.config.ts` (bindings
+  `DB`, `FILES`, DO exports `Device`/`Group`, env vars/secrets, cron trigger), `worker/worker.js`,
+  `worker/edge/{core,events,r2,web-static,cron}.mjs` stubs, `worker/app/package.blood`,
+  `worker/app/app.blood`, `worker/app/routes.blood`, `worker/app/core_*.blood`, every
+  `worker/app/<prefix>_route.blood` stub, `worker/dev/local.py`, `worker/dev/check_core.py`.
+- Deliverables: build (`artery build`), `GET /healthz` 200 `text/plain ok` (ASGI semantics),
+  CORS/preflight/security header wrapper, exact catch-all dispatch hook chain, static web build
+  helper entry, helper functions for JSON errors/base64/token SHA-256/ISO timestamps.
+- Tests: `artery test` helper/route tests; `cf dev` check for `/healthz`, CORS matrix (web test port),
+  unknown paths; `artery build` succeeds.
+- Parallel: must finish first (all later slices depend on layout/stubs).
+
+**Slice 1 — `Auth`: device sign-in and token authentication**
+- Files: `app/auth_*.blood`, `app/auth_route.blood`, `migrations/0001_auth.sql` (users_user, devices_device, devices_devicelogin, revoke events, auth triggers), `dev/check_auth.py`.
+- Deliverables: `POST /api/login/start`, `POST /api/login/poll` (one-time token via single SQL +
+  trigger or Auth DO, no D1 batch), `GET /api/me`, `POST /api/devices/current/sign-out` (D1 update
+  + revoke event trigger), auth helper used by all routes (bearer hash lookup, idle revoke,
+  last_seen throttle, 401 JSON). `/link` page session/HTML waits for Pages/Sso; expose `Auth_approve`
+  helper + tests seed/approve via SQL or operator hook.
+- Depends: Core. Tests: port `test_device_login.py` API cases, one-time poll, token hash, idle browser
+  behavior, CORS errors. Parallel: after Core, with Blob/Release if they only need Auth helpers
+  (or Blob after Slice 1 merges).
+
+**Slice 2 — `Device`: DeviceDO keys/users/approval, key packages**
+- Files: `app/device_do.blood` (Device DO service + full op list and delegates into helper stubs),
+  `app/device_keys.blood`, `app/device_inbox.blood` stub (Sync owns implementation later),
+  `app/device_notices.blood` stub (Push owns later), `app/device_live.blood` stub (Live owns later),
+  `app/device_route.blood`, other `app/device_*.blood`, `migrations/0002_devices.sql` (mls_waiting,
+  key packages triggers if any), `dev/check_device.py`.
+- Deliverables: `POST /api/devices/current/mls` (atomic set-once D1 conditional UPDATE),
+  `GET/POST /api/keypackages`, `POST /api/keypackages/claim` (DeviceDO `@artery.atomic` pop/delete or
+  last-resort), `GET /api/users/<handle>`, `POST /api/devices/<id>/approve` (fix BUGS 4),
+  `POST /api/devices/<id>/revoke` (revoke event trigger), `POST /api/users/<handle>/wait`; DeviceDO
+  `init` tables (`key_packages`, `envelopes`, `notices`, `device_groups`, outbox helpers). Key
+  package claim stop-state/retry per HARD-PARTS §0.5. First-upload waiting wake via DeviceDO durable
+  flag processed by Worker (D1 delete-returning) repaired on retry.
+- Depends: Auth (token/device rows). Parallel: with Blob/Release after Auth.
+
+**Slice 3 — `Group`: GroupDO, group mutations and group outbox**
+- Files: `app/group_do.blood` (full op list + delegates; helpers include outbox/live/typing stub),
+  `app/group_state.blood`, `app/group_outbox.blood`, `app/group_route.blood`, `app/group_*.blood`
+  (except helpers owned by later slices), `dev/check_group.py`.
+- Deliverables: GroupDO SQLite init (group_state, members, deliveries, outbox, typing_rate);
+  `POST /api/groups`, `/api/groups/commit`, `/api/groups/leave` (BUGS 3 validation), `/api/groups/messages`
+  implementing exact atomic order/response/409 from HARD-PARTS §0.5; outbox pump operation calling
+  DeviceDO `deliver`/`wake` idempotently with retry alarm/cron; membership outbox events to DeviceDO;
+  `Device.Inbox` deliver helper? Pump calls a DeviceDO op declared in Slice 2 stub; Slice 3 can call
+  it and Sync implements storage later; for Group tests use fake Device stub/row tests.
+- Depends: Device (DeviceDO service/stub). Parallel: with Pages/Blob/Release/Push once Device lands;
+  Group is the critical path for Sync/Live.
+
+**Slice 4 — `Sync`: sync, ack, delivered, inbox helpers**
+- Files: `app/sync_*.blood`, `app/sync_route.blood`, `app/device_inbox.blood` (replaces Slice 2
+  stub), `dev/check_sync.py`; may add `migrations/0003_...` only if D1 index required.
+- Deliverables: `GET /api/sync?after=` page 100 exact JSON/order/cursor; DeviceDO `deliver` atomic
+  insert-or-ignore + `wake`, `list_envelopes`; `POST /api/ack` local atomic delete + `delivery_acks`
+  outbox; flush acks to GroupDO `acked` idempotently; `POST /api/delivered` query; 30-day prune
+  helpers called by Ops cron; legacy envelope id/cursor seeding.
+- Depends: Device + Group. Parallel: with Live/Push/Pages; distinct helper file.
+
+**Slice 5 — `Live`: SSE bridge, hibernatable sockets, typing**
+- Files: `app/live_*.blood`, `app/live_route.blood`, `app/device_live.blood` (on_connect/on_close/
+  socket ops), `app/group_live.blood` (typing rate/membership/fanout helper), `worker/edge/events.mjs`
+  (SSE <-> DO WebSocket bridge), `dev/check_live.py`.
+- Deliverables: DeviceDO WebSocket presence using Artery hibernation (`on_connect` sends initial
+  wake semantics or bridge sends first wake, `on_message`, `on_close`), `device.wake` broadcasts;
+  `/api/events` GET in worker.js/edge exact headers/frames/heartbeat/300s/401/close-on-abort;
+  `POST /api/typing` membership/3s rate in GroupDO + ephemeral fanout to other users' DeviceDO
+  sockets, never stored/pushed; wake FCM fallback hook for Push.
+- Depends: Device + Group (GroupDO helper stub). Parallel: with Sync, Push, Pages.
+
+**Slice 6 — `Push`: FCM, notices, delayed test push**
+- Files: `app/push_*.blood`, `app/push_route.blood`, `app/device_notices.blood` (replaces stub),
+  `worker/edge/push.mjs` (or vendored vPages Crypto/HMAC patch), `dev/check_push.py`.
+- Deliverables: `POST /api/devices/current/push`, `/api/push/test` (clamped delay; DeviceDO alarm
+  creates notice and wakes; inline for 0), `/api/notices/claim` atomic DeviceDO claim up to 20;
+  FCM service-account JWT RS256 via WebCrypto/edge or patched Artery Crypto, token cache in DO/KV,
+  exact v1 payload `{"t":"wake"}` body, error classification/clearing; send_test_push operator helper.
+- Depends: Device (notices/device row). Parallel with Sync/Live/Pages.
+
+**Slice 7 — `Blob`: encrypted photo R2 flow**
+- Files: `migrations/0003_blobs.sql`, `app/blob_*.blood`, `app/blob_route.blood`, `worker/edge/r2.mjs`
+  (shared streaming/signing helper; Release imports functions from it without editing), `dev/check_blobs.py`.
+- Deliverables: `POST /api/blobs` (size validation, atomic single-statement daily quota or DeviceDO
+  quota, insert blob row), capability PUT/GET URL streaming to/from R2 via edge (300 s expiry, exact
+  size/Content-Type, no auth on capability, no filesystem route), `GET /api/blobs/<uuid>` 30-day
+  check, R2 lifecycle config for `blobs/`, cron cleanup metadata hook.
+- Depends: Auth (device auth). Parallel with Device/Release after Auth.
+
+**Slice 8 — `Release`: releases, download URLs, Obtainium data**
+- Files: `migrations/0004_releases.sql`, `app/release_*.blood`, `app/release_route.blood`,
+  `worker/edge/release.mjs` (CI upload hook if not in r2.mjs; fixed hook), `dev/check_releases.py`.
+- Deliverables: `POST /api/releases` with `X-Release-Key` auth and CI direct-to-R2 upload per owner
+  decision (keep contract metadata/response; support multipart via edge streaming or presigned
+  direct URL for CI workflow), filename/key/sha256/upsert rules, D1 Release/DownloadLink rows;
+  download URL generation for `/app/latest*` and `/dl/<token>/<filename>` 302 with attachment;
+  Obtainium index HTML data; 200 MiB limit/size checks as decided.
+- Depends: Auth for DownloadLink/Release route; page routes in AppPage call Release helpers. Can run
+  parallel with Device/Blob after Auth.
+
+**Slice 9 — `Pages`: account pages, `/link`, sessions, static assets**
+- Files: `app/pages_*.blood`, `app/pages_route.blood`, `migrations/0005_pages.sql` (django_session),
+  `worker/edge/web-static.mjs` (API static files: vchat logo/css/fonts), `worker/static/...` (copied
+  theme/static assets), `dev/check_pages.py`.
+- Deliverables: `/` home, `/login/`, `/logout/`, `/link` GET/POST approve/deny (uses Auth login
+  helpers + session/CSRF), session cookie/CSRF parity with D1 sessions; HTML visual equality enough
+  (Artery templates + existing CSS/fonts); static asset serving with correct types/cache.
+- Depends: Auth; parallel with Sync/Live/Push; no Release dependency.
+
+**Slice 10 — `AppPage`: app download pages and Obtainium pages**
+- Files: `app/apppage_*.blood`, `app/apppage_route.blood`, `dev/check_apppage.py`.
+- Deliverables: `/app`, `/app/latest.apk`, `/app/latest/<platform>`, `/dl/<token>/`,
+  `/dl/<token>/<filename>` HTML/redirect actions using Release helpers and Pages templates/session.
+- Depends: Pages + Release; small and parallel with Sso/Ops.
+
+**Slice 11 — `Sso`: Pocket ID OIDC sign-in**
+- Files: `app/sso_*.blood`, `app/sso_route.blood`, `migrations/0006_sso.sql` (account_emailaddress,
+  account_emailconfirmation, socialaccount_socialaccount/socialapp/socialtoken), `dev/oidc.py`
+  (fake IdP), `dev/check_sso.py`; optional crypto patch/edge module for PKCE/RS256 id_token
+  verification.
+- Deliverables: `/accounts/oidc/<provider>/login/` redirect with discovery/PKCE/state, callback
+  token exchange/userinfo/id_token create/update user/socialaccount mapping via adapters rules,
+  logout/callback/backchannel semantics as chosen in QUESTIONS, legacy redirects/error/cancel/inactive
+  pages; session rotation; CSRF/state. Tests with fake OIDC; no live production calls.
+- Depends: Pages (session/templates) + Auth. Parallel with Sync/Live/Push/Ops.
+
+**Slice 12 — `Admin`: Django admin parity (conditional on QUESTIONS 1)**
+- Files: `app/admin_*.blood`, `app/admin_route.blood`, `migrations/0007_admin.sql` (auth_group,
+  auth_permission, django_content_type, django_admin_log, users_user_groups,
+  users_user_user_permissions, auth_group_permissions), `dev/check_admin.py`; if full parity approved,
+  split into two sessions (`Admin` models/log/action + `AdminStaff` login/logout/password/index/
+  autocomplete/jsi18n) with separate prefixes; keep within one session each. If owner chooses small
+  replacement admin, implement only those routes/UI.
+- Deliverables: routes from CONTRACT §6 for models/actions/admin auth/admin log per owner decision;
+  PBKDF2 verification if Django staff passwords retained (Crypto/edge).
+- Depends: Auth/Pages (nullable; not on core client path except existing admin users).
+
+**Slice 13 — `Ops`: cron pruning, operator commands/API, migration tooling**
+- Files: `app/ops_*.blood`, `app/ops_route.blood`, `worker/edge/cron.mjs` (scheduled hook),
+  `cloudflare.config.ts` cron trigger (coordinate with Core; declared in Core),
+  `worker/dev/check_ops.py`, `worker/move/*` (export/copy/verify scripts).
+- Deliverables: 30-day prune via cron (D1 blobs/deliveries, GroupDO deliveries, DeviceDO envelopes/
+  acks, R2 lifecycle; never drop pending outbox), operator authenticated endpoint/CLI replacing
+  `create_device`, `approve_device_login`, `send_test_push`; Postgres→D1/DO/R2 migration scripts
+  preserving ids/tokens/keys/groups/envelopes/cursors/releases per DATA §5 with verification and
+  rollback; no production credentials.
+- Depends: all schemas/DOs; can start migration scripts after slices 0–3; pruning/ops after Sync/Push.
+- Parallel: migration scripts with Wave later; cron/ops after device/group DOs.
+
+**Slice 14 — `Web`: static browser app on Workers**
+- Files: `worker/web-static/` (static assets deployment/config + `tools/build-headers.mjs` invoking
+  existing `web/csp.mjs`), `worker/dev/check_web_static.py`; no `worker/app/*.blood` edits.
+- Deliverables: serve `app/ui/build-web` for chat.crowdersoup.com with exact headers from
+  `web/nginx.conf` (CSP per-build hash, HSTS, nosniff, referrer-policy no-referrer, COOP/CORP,
+  Permissions-Policy, cache immutable/no-cache), `/healthz` 200 text/plain `ok`, gzip/br, 404 and
+  path routing parity; verify no localhost in production build; local R2/extras irrelevant.
+- Depends: none on Blood app; can run on a separate worker from Core (parallel early). Tests HTTP
+  headers/body without browser.
+
+**Slice 15 — `Check`: contract, integration and cutover verification**
+- Files: `worker/dev/check_all.py` (runs per-slice checks in order), `worker/dev/check_contract.py`
+  (CLI contract harness), `worker/dev/check_static.py`; `worker/app/check_tests.blood` only for
+  shared native test helpers if needed.
+- Deliverables: run all `check_*.py` with fresh local workerd, cross-check full API JSON/status/headers
+  against CONTRACT, concurrency checks (two commits, stale retry, claim race, outbox crash/retry
+  simulated), SSE stream check, upgrade/downgrade migration check; cutover runbook.
+
+### Pointing the existing contract test / vchat-cli at the new server
+
+`vchat-cli` is URL/token driven: `--server URL --token TOKEN` or `VCHAT_SERVER`/`VCHAT_TOKEN`
+(`core/crates/vchat-cli/src/main.rs:125-137`; README.md:45-49), and core uses `VCHAT_SERVER` as the
+base for every API route (`core/crates/vchat-core/src/api.rs:114-145`). Against a running new Worker:
 
 ```sh
 cd core && cargo build -p vchat-cli
-cd ../server && VCHAT_CLI=$PWD/../core/target/debug/vchat uv run pytest tests/test_contract.py
+# mint a test device token via the Ops test helper (or worker/dev/local seed), then:
+VCHAT_SERVER=http://localhost:8787 VCHAT_TOKEN='vct_...' core/target/debug/vchat --state /tmp/vchat-aaron whoami
+VCHAT_SERVER=http://localhost:8787 VCHAT_TOKEN='vct_...' core/target/debug/vchat --state /tmp/vchat-aaron dm AveryQuinn
 ```
 
-The contract tests also run with `DATABASE_URL` set to Postgres. The reference server and all tests
-remain untouched on branch `blood`; only `port/` is committed.
+The existing `server/tests/test_contract.py` itself is tied to Django `live_server`, ORM token
+creation, `settings.PUBLIC_URL`, and `Envelope/Delivery/Group` ORM assertions
+(`tests/test_contract.py:26-31,74-78,186-203,367-369,457-459,498-509`), so it cannot simply have its
+URL swapped. Put an adapted harness in `worker/dev/check_contract.py`: keep the same CLI command
+sequences and assertions, replace `Device_` with a helper that creates a device through the new
+Worker's local test/operator route (or inserts D1 rows in local `cf dev`) and sets `VCHAT_SERVER`
+to the local Worker URL, and replace ORM assertions with HTTP/API checks (sync/ack/delivered) or
+local D1 reads in the check script. For `web/e2e/run.mjs` (browser, run later on a larger machine),
+point `VITE_VCHAT_SERVER`, CLI `VCHAT_SERVER`, and the e2e static server at the new Worker/local
+static site; replace `manage.py` calls with the Ops helper. Do not modify the reference Django server
+or tests to add hooks.
 
-## Shared interface freeze (before parallel work)
+### Parallelism summary
 
-Slice 0 lands a tiny shared contract that later slices import without edits:
-
-* `worker/src/types.ts` — request/response types, auth context, error helper JSON shapes, headers.
-* `worker/src/router.ts` — route registry mapping method/path to handlers; modules register in
-  separate route files from slice 1 onward (only slice 0 edits `router.ts`; later slices add modules
-  listed in a fixed `worker/src/routes/index.ts` that slice 0 creates with all module filenames).
-* `worker/src/db.ts` — D1 helper conventions, timestamp/UUID formatting, token hash (SHA-256),
-  D1 batch helpers.
-* `worker/src/durable/ids.ts` — deterministic DO id naming (`group:<base64>`, `device:<uuid>`).
-* `worker/wrangler.toml` — bindings names (`DB`, `BLOBS`, `GROUP_DO`, `DEVICE_DO`, optional `PUSH_DO`
-  / `QUEUE`), migrations dir, cron placeholder; `worker/migrations/0001_init.sql`.
-* `worker/src/routes/index.ts` — imports each slice's route module; each slice edits only its own
-  module file (slice 0 creates empty stubs? Better: create files with placeholder exports in slice 0
-  so no later edit to `index.ts` is needed; each slice replaces its stub file only).
-* Test harness: `worker/test/helpers.ts` (auth lib, test DB reset, test DO helpers) and
-  `worker/test/contract/` directory scaffold; separate files per suite.
-
-Rule for parallel waves: no two slices edit the same file; every slice edits only its route module,
-its DO module, its tests, and its own migration file (migrations numbered in advance in slice 0
-stubs? or assign migration filenames to slices in order to avoid conflicts). Tests do not edit
-`port/` docs.
-
-## Slice 0 — scaffold, health, static web origin, CI
-
-**Deliverables:** Worker skeleton with `fetch` router, request ID/logging (no secrets), D1/R2/DO
-bindings declared, `GET /healthz` returning 200 `text/plain` body `ok` with no DB access (match
-`server/config/asgi.py:26-29` for API host), CORS middleware port of `config/cors.py` with exact
-`Origin` check/headers on `/api/` and `/_local_blobs/`, security headers/error JSON helper, static
-assets worker for `chat.crowdersoup.com` serving `app/ui/build-web` with generated `_headers`
-(CSP/security/cache policy from `web/nginx.conf`/`web/csp.mjs`), `/healthz` on web origin, gzip/asset
-routing and 404 behavior. CI script `scripts/build-web-csp.mjs` runs at build/deploy time to compute
-the CSP hash and write `_headers`.
-
-**Files:** `worker/wrangler.toml`, `worker/src/index.ts`, `router.ts`, `types.ts`, `db.ts`,
-`durable/ids.ts`, `cors.ts`, `routes/web-static.ts` (or `web/worker/` separate worker config; if
-separate, both configs land in slice 0), `migrations/0001_init.sql` (D1 tables from DATA §2 minus
-per-slice optional tables if needed; safer to land all D1 schema here), `_headers` generator,
-`worker/test/health.test.ts`, `web-static.test.ts`.
-
-**Tests:** health endpoints on both origins; CORS matrix from `tests/test_web.py`; static headers
-match nginx/csp.mjs; 404 behavior; no auth/DB yet; deploy dry-run (`wrangler deploy --dry-run`).
-
-**Parallel:** none (foundation); slice 0 must finish before wave 1. Static web worker can alternatively
-be a separate parallel worker config after slice 0 if split into `web-worker/`, owned by one slice.
-
-## Slice 1 — device sign-in, accounts/web tables, D1 auth
-
-**Deliverables:** D1 users/devices/devicelogin queries, token auth `device_from_request` equivalent
-(`401` JSON, idle revoke, last_seen throttle), `POST /api/login/start` (D1 insert + pending count),
-`POST /api/login/poll` (D1 batch consume+create device, one-time token), `GET /api/me`,
-`POST /api/devices/current/sign-out`, `GET/POST /link` (session placeholder? link needs Pocket ID
-session; can implement with session cookie/D1 session table and CSRF parity as part of this slice if
-sessions retained; or stub `/login`/allauth in slice 6), `POST /logout/`, `GET /login/`,
-`GET /accounts/login/` redirect, `/app`? Release pages belong slice 5; split `/link` into slice 1
-because it's needed for sign-in tests. Password hashing not needed for device login; admin/allauth in
-slice 6.
-
-**Files:** `worker/src/routes/devices.ts`, `worker/src/routes/accounts.ts`, `worker/src/auth.ts`,
-`worker/src/session.ts` (only if sessions here; coordinate with slice 6 to avoid file conflict — give
-Session/CSRF helper to slice 6 and have slice 1 depend on it? Better: slice 1 implements device-only
-API + `/link` logic but slice 6 owns HTML templates/session; split: slice 1 owns `api/devices.ts` and
-`/api/*`, slice 6 owns `/link` page/session. However `/link` modifies DeviceLogin via D1; slice 6 can
-call shared helper in `devices-logic.ts` owned by slice 1. To keep slices separately testable, include
-a system operator/test endpoint or D1 seeding for approval in slice 1 tests; slice 6 integrates actual
-session UI.)
-`api/devices.ts`, `device-logic.ts`, `worker/test/login.test.ts`.
-
-**Tests:** port `tests/test_device_login.py` non-HTML tests (login start/poll/deny/expiry/token hash/
-one-time/me/signout/session-not-enough/bad requests/unambiguous codes), CORS errors on `/api/*`,
-expired login cleanup, idle browser behavior (`tests/test_web.py` API parts) once auth supports it.
-
-**Parallel wave 1:** can run with Slice 2b (D1 release metadata/static web? see below) and Slice 6
-(web pages/allauth/admin) if files disjoint; Slice 1 must precede MLS/blobs/push API tests.
-
-## Slice 2 — DeviceDO foundations, user/device endpoints, keys and key packages
-
-**Deliverables:** DeviceDO class with SQLite schema from DATA §3 (key_packages, envelope/notices
-tables created now; methods stubbed for later), `POST /api/devices/current/mls` (atomic set-once),
-`GET/POST /api/keypackages` (upload cap/last-resort/first flag/waiting wake outbox), `POST
-/api/keypackages/claim` (per-device DO atomic pop/fallback), `GET /api/users/<handle>` (devices,
-signature keys, own extras, idle revoke side effect), `POST /api/devices/<id>/approve` (fix BUGS 4),
-`POST /api/devices/<id>/revoke`, `POST /api/users/<handle>/wait`; deterministic DO id helper; wake
-hook interface to DeviceDO (FCM/SSE later, can record pending wake in tests). Include BUGS fixes
-(claim type validation, atomic register/key packages) and exact JSON/error shapes.
-
-**Files:** `worker/src/routes/mls-keys.ts` (or split `users-devices.ts`/`keypackages.ts`),
-`worker/src/durable/device.ts`, `worker/src/device-logic.ts`, `worker/test/keys.test.ts`,
-`worker/test/users.test.ts`, `worker/migrations/0002_waiting_indexes.sql` only if not in 0001.
-
-**Depends:** Slice 0 + D1 auth from Slice 1 (token lookup helper). **Parallel:** after Slice 1, this
-can run alongside Slice 5 (blobs/releases) and Slice 6 (web pages) and Slice 7 (static web) because
-files disjoint; cannot share `device.ts` with Slice 4 (live/notices) and Slice 3 (envelope inbox) —
-either sequence those or split `device.ts` into `device-do.ts` skeleton in Slice 2 with separate method
-modules included in one class owned by Slice 2; subsequent DO slices edit separate files
-`durable/device-envelopes.ts`, `durable/device-live.ts`, `durable/device-push.ts` imported by
-`device.ts` (skeleton methods emit 501 until slices land). Assign only those separate files to avoid
-conflicts.
-
-**Tests:** port `tests/test_mls.py` key/user/device tests (signature key once/race, key packages
-need key, claim one-time then last-resort, own device exclusion, cap 200, revoke/approve, waiting,
-idle browser test), plus BUGS repros now expecting 400/404.
-
-## Slice 3 — GroupDO, MLS delivery, sync/ack/delivered
-
-**Deliverables:** GroupDO with schema from DATA §3, transactional create/commit/message/leave,
-epoch conflict 409 exact body, membership changes, delivery record/cross-off/departed, durable
-outbox/fanout to DeviceDO inbox (idempotent envelope keys), `POST /api/groups`, `POST
-/api/groups/commit`, `POST /api/groups/messages`, `POST /api/groups/leave` (fix BUGS 3 validation),
-`GET /api/sync` (100/page, exact fields, id > after), `POST /api/ack` (DeviceDO delete + durable
-delivery ack flush), `POST /api/delivered`, DeviceDO envelope storage + `envelopes` ordering/seed from
-legacy max; GroupDO<->DeviceDO RPC/outbox retries; register routes. No typing/SSE/push yet (wake
-callbacks can be no-op/pending outbox).
-
-**Files:** `worker/src/routes/groups.ts`, `sync.ts`, `worker/src/durable/group.ts`,
-`worker/src/durable/device-envelopes.ts`, `worker/src/group-logic.ts`, `worker/test/groups.test.ts`,
-`worker/test/delivery.test.ts`, `worker/test/sync-ack.test.ts`, optional `migrations/0002_delivery_indexes.sql`.
-
-**Depends:** Slice 2 DeviceDO interface + Slice 1 auth. **Parallel:** can run in parallel with Slice
-5 (blobs/releases), Slice 6 (web pages/allauth/admin), Slice 7 (static web) if disjoint files; not
-with Slice 4 edits to GroupDO/DeviceDO live methods unless interfaces frozen and separate files
-(`group-live.ts` / `device-live.ts` owned by Slice 4).
-
-**Tests:** port `tests/test_mls.py` group/ordering/delivery tests (stale commit/epoch, messages require
-current epoch, outsiders, unique groups, remove, pagination/ack, prune, delivered marks, someone
-leaving, signing out/removing counts, resend, etc.) plus concurrency tests with real DO (two commits,
-message during commit, ack race) and migration ID/cursor compatibility test. Core contract DM tests
-(Slice 8) gate this slice.
-
-## Slice 4 — live SSE via hibernatable DO, typing, push/FCM and delayed notices
-
-**Deliverables:** DeviceDO hibernatable WebSocket subscriber + Worker `/api/events` SSE bridge
-(exact frames, heartbeat 25s, 300s close, 401, content-type/cache headers, CORS), multi-listener
-support, presence detection for FCM suppression; `POST /api/typing` with GroupDO membership/rate
-limit and ephemeral fanout; `POST /api/devices/current/push`, `POST /api/push/test` (DeviceDO alarm
-timer), `POST /api/notices/claim` (atomic claim), FCM sender implementing service-account JWT RS256
-via WebCrypto, token cache, exact payload, unregistered clearing, error handling; wake hook from
-Slice 3/2 now routes through DeviceDO (SSE or FCM). Include exact tests for FCM body/JWT mock.
-
-**Files:** `worker/src/routes/live.ts`, `push.ts`, `worker/src/durable/device-live.ts`,
-`worker/src/durable/device-push.ts`, `worker/src/durable/group-live.ts`,
-`worker/src/push-jwt.ts`, `worker/src/fcm.ts`, `worker/test/events.test.ts`, `worker/test/typing.test.ts`,
-`worker/test/push.test.ts`, `worker/test/fcm.test.ts`, optional `migrations/0003_push.sql` (notices in DO).
-
-**Depends:** Slice 2/3 interfaces. **Parallel:** can run concurrently with Slice 5 and Slice 6/7 if
-file ownership is kept; coordinate edits to `device.ts`/`group.ts` via separate imported modules
-frozen in Slice 0. Needs Slices 2/3 landed for full wake tests, but can build SSE/typing/push unit
-tests with stubs earlier only on a branch after interface freeze.
-
-**Tests:** port `test_live_hub_wakes_open_streams`, `test_typing_*`, `test_sse_frames`, `test_push.py`
-(except real timers; use DO alarm test hook + fake FCM), `test_new_envelopes_wake_the_recipient` with
-mock DO; test 401 stream; FCM JWT signing mocked; no idle DO duration assertion (manual/plan check).
-
-## Slice 5 — blobs and releases on R2, download pages
-
-**Deliverables:** R2 adapter, shared signed URL issuer/Worker routes (or R2 S3 presign), `POST
-/api/blobs` with atomic quota, `GET /api/blobs/<uuid>` (30-day check), object PUT/GET behavior exact
-(300s expiry, size/content-type, no auth on signed URL), `POST /api/releases` streaming multipart
-upload with X-Release-Key, sha256, filename/key rules, `Release` D1 upsert, `GET /app`, `GET
-/app/latest.apk`, `GET /app/latest/<platform>`, `GET /dl/<token>/`, `GET /dl/<token>/<filename>`, HTML
-templates for `/app` (exact content/links/filenames); prune D1 Blob metadata via cron; R2 lifecycle
-config. Fix `/_local_blobs` only if dev mode kept (use safe R2/local binding). Note `/app` needs
-session/CSRF from Slice 6; can implement route module with shared session interface and test via seeded
-session/admin, or coordinate with Slice 6.
-
-**Files:** `worker/src/routes/blobs.ts`, `releases.ts`, `worker/src/storage-r2.ts`,
-`worker/src/upload.ts` (streaming multipart), `worker/src/templates/app.ts`,
-`worker/test/blobs.test.ts`, `worker/test/releases.test.ts`, `worker/test/downloads.test.ts`,
-optional `worker/migrations/0002_release_indexes.sql`.
-
-**Depends:** Slice 1 auth/session interface for `/app`; can run in parallel with Slices 2/3/4/6/7
-after Slice 0/1 because separate files. **Tests:** port `tests/test_blobs.py` and
-`tests/test_releases.py` (including 15MiB/500MiB limits using smaller test overrides or R2 mock,
-30-day expiry, expired/unknown, needs device, publish/auth/platform/desktop/Obtainium redirects/case
-sensitivity); test R2 object bytes and path traversal absence; test quota concurrency (single SQL/DO).
-
-## Slice 6 — server-rendered pages, sessions, Pocket ID allauth, admin
-
-**Deliverables:** exact HTML/CSS/static for `/`, `/login/`, `/logout/`, `/link`, `/app` (from slice
-5 integration), allauth OIDC login/callback/logout/legacy redirects/error/cancel/inactive pages,
-Pocket ID discovery/PKCE/token/userinfo/id_token validation, adapter user creation/update preserving
-ids/username rules, session cookie/CSRF cookie parity, `django_session` D1 backend, password hash
-verification if admin retained, Django admin replacement or explicit decision route set; 65 admin
-patterns parity per CONTRACT §6 (if owner chooses full admin, implement D1-backed admin routes/forms/
-actions; otherwise document approved divergence). Internet access from Worker to Pocket ID and
-session/CSRF signing with SECRET_KEY. Static `/static/...` assets copy (vChat logo/css/fonts/tokens)
-served with correct content types/cache headers from API origin.
-
-**Files:** `worker/src/routes/accounts-web.ts`, `allauth.ts`, `admin.ts`, `worker/src/session.ts`,
-`worker/src/csrf.ts`, `worker/src/oauth.ts`, `worker/src/templates/*`, `worker/static/...`,
-`worker/test/web-pages.test.ts`, `worker/test/oauth.test.ts` (mock OIDC), `worker/test/admin.test.ts`.
-
-**Depends:** Slice 1 device login helpers for `/link`; slice 5 `/app` HTML; can run in parallel with
-Slices 2/3/4/5/7 only if file ownership respected; likely last big wave after Slices 1/5 route stubs.
-No live Pocket ID calls in tests; fake OIDC endpoints/signed tokens with made-up data only.
-
-## Slice 7 — migration/backfill tooling and ops
-
-**Deliverables:** scripts to export Postgres (read-only snapshot/copy, never production creds in
-repo) to D1 SQL/DO bulk load per DATA §5 (preserve ids/tokens/key packages/envelopes/cursors/
-deliveries/waiting/download tokens/sessions if chosen), copy Spaces objects to R2 with checksum/size
-verification, seed DO sequences above legacy max envelope id, verification/report script (counts,
-checksums, token hash sample, no plaintext logging), rollback plan; operator replacement for
-`create_device`/`approve_device_login`/`send_test_push`/`prune_envelopes` (Cloudflare Access Worker
-admin API or `wrangler` script); Cron Trigger wiring.
-
-**Files:** `worker/scripts/export-postgres.py` (or SQL), `worker/scripts/copy-r2.mjs`,
-`worker/scripts/verify-migration.mjs`, `worker/src/routes/ops.ts` (protected), `worker/wrangler.toml`
-cron trigger (coordinate with slice 0 owner), `worker/test/migration.test.ts`.
-
-**Depends:** schemas finalized (could start after slices 0/2/3/5 schemas). **Parallel:** independent
-of slice 6 and slice 4 implementation details; coordinate wrangler/cron edits with slice 0/5. Test
-with synthetic Postgres fixture containing edge cases (last-resort only, partial deliveries, old
-envelope cursor, pending waits, revoked device, expired logins).
-
-## Slice 8 — contract/e2e verification and cutover
-
-**Deliverables:** run existing `vchat-cli` against new Worker contract; browser app e2e against new
-server/static assets (when a larger machine available); load/race tests for group concurrency, SSE
-idle/disconnect, FCM mocked; cutover runbook (freeze old writes, copy DB/R2, verify, switch DNS/
-worker routes, smoke test, rollback).
-
-**Files:** `worker/test/contract/` (adapt/copy of `server/tests/test_contract.py` behavior; do not
-modify reference server), `port/CUTOVER.md` maybe later (not this phase), CI workflows for worker
-(separate files; owner approval before deploy).
-
-### Pointing the existing contract test / vchat-cli at a new server
-
-`vchat-cli` is already URL/token driven: it accepts `--server URL --token TOKEN` or env
-`VCHAT_SERVER`/`VCHAT_TOKEN` (`core/crates/vchat-cli/src/main.rs:125-137`; README.md:45-49).
-The core `Api` uses `VCHAT_SERVER` base for every route (`core/crates/vchat-core/src/api.rs:114-145`).
-To smoke-test a new Worker with unchanged CLI:
-
-```sh
-cd core && cargo build -p vchat-cli
-cd ..
-# create/mint a device token through the new server's operator/test command, then:
-VCHAT_SERVER=https://vchat-new.example VCHAT_TOKEN='vct_...' \
-  core/target/debug/vchat --state /tmp/vchat-aaron whoami
-VCHAT_SERVER=... VCHAT_TOKEN=... core/target/debug/vchat --state /tmp/vchat-aaron dm AveryQuinn
-```
-
-The existing `server/tests/test_contract.py` itself is **not** purely URL-driven: it starts Django's
-`live_server`, creates its `Device` rows and tokens via Django ORM (`tests/test_contract.py:26-31`),
-sets `settings.PUBLIC_URL` for local blob URLs (`line 188`), and asserts `Envelope.objects`,
-`Delivery.objects`, `Group.objects`, `GroupMember.objects` (lines 74-78, 367-369, 457-459, 498-509).
-Pointing that pytest file at a remote Worker requires either:
-1. a **thin adapter/harness** (recommended, in `worker/test/contract/`): keep the same CLI command
-   sequences and assertions, but replace `Device_` token minting with a call to a test-only/new-server
-   admin endpoint (or `wrangler d1 execute`/DO seed for local test) and replace ORM assertions with
-   HTTP/API or a debug endpoint; set `self.server = VCHAT_SERVER` and spawn the CLI with
-   `VCHAT_SERVER`/`VCHAT_TOKEN` exactly as `Device_.run` does (`lines 33-43`); or
-2. temporarily monkeypatch `live_server` / `Device_` and run against a Worker staging with a test-only
-   route that creates devices and reports envelope/group counts; this requires exposing test hooks
-   (disable in production) and is bigger than (1). Do not change the reference Django server to add
-   test hooks; copy the test behaviors into the Worker harness. `web/e2e/run.mjs` similarly uses
-   `manage.py create_device`, CLI, `approve_device_login` and local nginx `http.createServer`; for
-   staging, point `VITE_VCHAT_SERVER` and the CLI at the new Worker/static origin and replace those
-   manage calls with the new operator/test token flow.
-
-## Parallelism summary
-
-* Wave 0: Slice 0 only.
-* Wave 1 (after 0): Slice 1 (auth API); Slice 6 can start HTML/templates/static/allauth in parallel
-  from slice 0 plus a session helper interface, but `/link` integration waits for Slice 1's helper;
-  Slice 7 export scripts can start once DATA schemas are agreed.
-* Wave 2 (after 1): Slices 2 (DeviceDO keys/users), 5 (blobs/releases), 6 (web/admin) can run in
-  parallel with disjoint files. Slice 3 (groups/sync) needs Slice 2 DO interface; can start against
-  frozen `device-envelopes.ts` interface while Slice 2 finishes keys, or start right after.
-* Wave 3: Slice 3 and Slice 5 and Slice 6 can run in parallel; Slice 4 (live/typing/push) can run in
-  parallel only in its own DO modules (`device-live.ts`, `device-push.ts`, `group-live.ts`) and
-  route files, integrating after Slices 2/3 merge. Slice 7 migration can run parallel after schemas.
-* Wave 4: Slice 8 contract/e2e/cutover, after 1–7; only one writer on wrangler/route index.
-* Conflict guards: split `device.ts` and `group.ts` into a small shell owned by Slices 2/3 plus
-  per-feature modules owned by Slices 4/5/6/7; never edit another slice's test files; migrations have
-  preassigned filenames. Every slice must keep any subset of routes already implemented working and
-  include tests that run solo (`wrangler dev`/Vitest + Miniflare or equivalent; no parallel test
-  workers on this laptop).
+* Wave 0: Slice 0 Core. Web static slice 14 may run in parallel from the start (separate `web-static/`).
+* Wave 1: Slice 1 Auth.
+* Wave 2: Slice 2 Device, Slice 7 Blob, Slice 8 Release (all after Auth, separate prefixes/files).
+* Wave 3: Slice 3 Group (after Device); Slice 6 Push (after Device); Slice 9 Pages (after Auth);
+  Slice 10 AppPage (after Pages+Release, small). Group is the critical path.
+* Wave 4: Slice 4 Sync, Slice 5 Live (after Device+Group; separate helper files); Slice 11 Sso (after
+  Pages); Slice 13 Ops migration scripts can start after schemas.
+* Wave 5: Slice 12 Admin (conditional, after Auth/Pages), Slice 13 cron/operators, Slice 15 Check.
+* Concurrency rules: no slice edits another's prefix files; DO service files and `routes.blood` are
+  landed once with stubs; edge modules and migrations are preassigned; no parallel test workers,
+  Rust builds or browsers on this laptop; each slice's native tests and its own local check script
+  run on its own port with a fresh temp state like vPages `dev/local.py`.

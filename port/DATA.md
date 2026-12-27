@@ -296,6 +296,18 @@ CREATE TABLE devices_device (
 CREATE INDEX devices_device_user_id ON devices_device(user_id);
 CREATE INDEX devices_device_fcm_token ON devices_device(fcm_token) WHERE fcm_token <> '';
 CREATE INDEX devices_device_approved ON devices_device(user_id, approved_at) WHERE revoked_at IS NULL;
+-- Revocation outbox written in the same single UPDATE as revoked_at/fcm_token (D1 has no batch):
+CREATE TABLE device_revoked_events (
+  device_id TEXT PRIMARY KEY REFERENCES devices_device(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+  done_at TEXT
+);
+CREATE INDEX device_revoked_events_pending ON device_revoked_events(created_at) WHERE done_at IS NULL;
+CREATE TRIGGER devices_device_revoked AFTER UPDATE OF revoked_at ON devices_device
+  WHEN OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO device_revoked_events (device_id,user_id,created_at)
+    VALUES (NEW.id,NEW.user_id,NEW.revoked_at);
+  END;
 
 CREATE TABLE devices_devicelogin (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,7 +319,10 @@ CREATE TABLE devices_devicelogin (
   created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
   approved_by_id INTEGER REFERENCES users_user(id) ON DELETE CASCADE,
   device_id TEXT UNIQUE REFERENCES devices_device(id) ON DELETE SET NULL,
-  idle_hours INTEGER CHECK (idle_hours IS NULL OR idle_hours >= 0)
+  idle_hours INTEGER CHECK (idle_hours IS NULL OR idle_hours >= 0),
+  -- internal for the one-statement login_poll consume+create trigger (§2 note)
+  issued_token_hash TEXT NOT NULL DEFAULT '',
+  consumed_at TEXT
 );
 CREATE INDEX devices_devicelogin_approved_by_id ON devices_devicelogin(approved_by_id);
 CREATE INDEX devices_devicelogin_pending_expires ON devices_devicelogin(status, expires_at);
@@ -348,23 +363,28 @@ CREATE TABLE blobs_blob (
 CREATE INDEX blobs_blob_uploader_id ON blobs_blob(uploader_id);
 CREATE INDEX blobs_blob_uploader_created ON blobs_blob(uploader_id, created_at);
 
--- D1 has no interactive transactions. login_start's pending-count check is a soft limit; enforce
--- it in one INSERT ... SELECT with a subquery count if needed:
+-- D1 has no interactive transactions. Artery's stock D1 service exposes query/rows/run (single
+-- statements) and no batch. login_start's pending-count check is a soft limit; enforce it in one
+-- INSERT ... SELECT with a subquery count if needed:
 --   INSERT INTO devices_devicelogin (...) SELECT ... WHERE
 --     (SELECT count(*) FROM devices_devicelogin WHERE status='pending' AND expires_at>?) < 50;
--- login_poll must consume + create Device atomically in one D1 batch (two statements):
---   [1] INSERT INTO devices_device (id,user_id,name,platform,token_hash,created_at,
---         fcm_token,signature_key,approved_at,idle_hours)
---       SELECT ?new_id, approved_by_id, name, platform, ?token_hash, ?now,
---              '', NULL, NULL, idle_hours
---       FROM devices_devicelogin
---       WHERE device_code_hash=?hash AND status='approved' AND expires_at>?now;
---   [2] UPDATE devices_devicelogin SET status='consumed', device_id=?new_id
---       WHERE device_code_hash=?hash AND status='approved' AND expires_at>?now
---         AND EXISTS (SELECT 1 FROM devices_device WHERE id=?new_id);
--- If statement [1] inserted 0 rows the batch changed nothing; inspect batch results and then fetch
--- the login row to return pending/denied/expired. The token is generated in the Worker, only its
--- SHA-256 hash is inserted; the plaintext token is returned in the HTTP response, never stored.
+-- login_poll must consume + create Device atomically. With no batch, use one conditional UPDATE
+-- plus an AFTER UPDATE trigger that inserts the Device row, or a small Auth DO. A trigger shape:
+--   UPDATE devices_devicelogin SET status='consumed', device_id=?new_id,
+--         consumed_at=?now, issued_token_hash=?token_hash
+--     WHERE device_code_hash=?hash AND status='approved' AND expires_at>?now;
+--   CREATE TRIGGER device_from_login AFTER UPDATE OF status ON devices_devicelogin
+--     WHEN OLD.status='approved' AND NEW.status='consumed' AND NEW.device_id IS NOT NULL BEGIN
+--       INSERT INTO devices_device (id,user_id,name,platform,token_hash,created_at,fcm_token,
+--         signature_key,approved_at,idle_hours)
+--       VALUES (NEW.device_id,NEW.approved_by_id,NEW.name,NEW.platform,NEW.issued_token_hash,
+--         NEW.consumed_at,'',NULL,NULL,NEW.idle_hours);
+--     END;
+-- Only the UPDATE winner has OLD.status='approved'; a second poll updates 0 rows and inserts no
+-- Device. The token is generated in the Worker, only its SHA-256 hash is written, and the plaintext
+-- token is returned in the HTTP response, never stored. If the UPDATE changed 0 rows, fetch the
+-- login row to return pending/denied/expired. (The added consumed_at/issued_token_hash columns are
+-- internal; they do not change API output.)
 ```
 
 `django_migrations` has no runtime D1 table: it is replaced by Wrangler's D1 migration ledger; all

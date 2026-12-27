@@ -16,9 +16,13 @@ requires concurrency to show.
   `/_local_blobs//etc/hostname` returned `200 application/octet-stream` with the file contents
   (`monster\n` in the reproduction); PUT writes the request body to that absolute path
   (`config/urls.py:30-33`). Any HTTP method other than PUT also returns file contents if it exists
-  (`config/urls.py:34-36`). No auth. In production `storage.configured()` is true so the guard returns
-  404, but if bucket env is misconfigured/empty (development, tests, misdeployment) this is an
-  arbitrary file read/write on the server.
+  (`config/urls.py:34-36`); no auth.
+* **Reachability**: this route is **not reachable when the bucket is configured**, which is how the
+  deploy config runs: `server/config/deploy.yml:55-56` sets `BLOB_BUCKET: crowdersoup-vchat` and a
+  non-empty `BLOB_ACCESS_KEY_ID` secret is required (`deploy.yml:68`), so `storage.configured()` is
+  true (`server/apps/blobs/storage.py:35-36`) and line 27 raises 404 before reading `key`. It is
+  reachable only when the bucket settings are absent/empty: local development, tests, or a
+  misconfigured deploy (and it is used by local presigned URLs in storage.py when unconfigured).
 * **How shown (verified)**: pytest/Django test script with `DJANGO_SETTINGS_MODULE=config.test_settings`,
   `Client(raise_request_exception=False)`, `call_command('migrate')`, then
   `client.get('/_local_blobs//etc/hostname')`; response 200 and body of `/etc/hostname`.
@@ -132,7 +136,7 @@ requires concurrency to show.
   when no row inserted. Keep 500 MiB rolling 24 h and per-device uploader scope (`uploader_id` may be
   null after device deletion; original filter excludes null rows).
 
-## 8. `prune_envelopes` has no scheduler in this repository (operational gap; verify owner)
+## 8. `prune_envelopes` has no scheduler in this repository (operational gap)
 
 * **Where**: command exists at `server/apps/mls/management/commands/prune_envelopes.py:8-25` and is
   documented in README.md:30-33; `server/Dockerfile:27` runs only `migrate` then uvicorn; no cron
@@ -144,14 +148,5 @@ requires concurrency to show.
   accumulate indefinitely; Blob objects still expire via Spaces lifecycle but their DB rows and old
   envelopes/deliveries do not. This is not a request-handler bug, but the port needs a definitely
   scheduled Worker cron trigger.
-* **Right behaviour**: schedule the Worker Cron Trigger (see HARD-PARTS §3) and list the schedule in
-  deploy config; confirm whether an external job exists today (QUESTIONS.md), and if so keep/retire
-  it during cutover.
-
-## 9. `/_local_blobs` accepts non-PUT methods as reads (minor, included with #1)
-
-* **Where**: `server/config/urls.py:30-36`.
-* **What happens**: any method other than PUT falls through to the file-exists check and returns the
-  file body (e.g. POST/DELETE/OPTIONS return file bytes). In configured production the route 404s
-  first, so only dev/test/misconfigured expose it. Fix in the same path-resolution/method guard as
-  #1.
+* **Right behaviour**: the port schedules a Worker Cron Trigger at 30 days (decided: pruning becomes a
+  cron trigger; see HARD-PARTS §3 and SLICES); if an external job exists today, retire it at cutover.
