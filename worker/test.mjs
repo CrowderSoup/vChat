@@ -1246,6 +1246,71 @@ section("FIX1 large backlog sync in bounded pages", async () => {
 });
 
 // ---------------------------------------------------------------------------
+section("FIX2 receipts: reads excluded, op-scoped, 10-minute alarm", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice", "Alice"); await seedUser(call, "bob", "Bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "fix2-g", [B]);
+		// Reads must not create receipts.
+		const beforeIds = (await query(call, "SELECT id FROM receipts ORDER BY id")).map((r) => r.id);
+		const reads = [
+			await call("GET", "/api/me", undefined, { token: A.token }),
+			await sync(call, A.token, 0),
+			await delivered(call, A.token, []),
+			await call("GET", "/api/keypackages", undefined, { token: A.token }),
+			await call("GET", "/api/events", undefined, { token: A.token }),
+			await call("POST", "/api/_test/query", { sql: "SELECT 1 AS one" }),
+		];
+		for (const r of reads) assert.equal(r.status, 200, `${r.status} ${r.text}`);
+		const userRead = await call("GET", "/api/users/alice", undefined, { token: A.token });
+		assert.ok(userRead.status === 200 || userRead.status === 404);
+		const afterIds = (await query(call, "SELECT id FROM receipts ORDER BY id")).map((r) => r.id);
+		assert.deepEqual(afterIds, beforeIds, "a read wrote a receipt");
+		// Same request id only answers the same operation (and keeps per-op receipts).
+		const sent = await message(call, A.token, gid, 1, "scope", "fix2-scope", { requestId: "same-request-id" });
+		assert.equal(sent.status, 200, sent.text);
+		assert.deepEqual(sent.json, { status: "sent" });
+		const typed = await call("POST", "/api/typing", { group_id: gid }, { token: A.token, requestId: "same-request-id" });
+		assert.equal(typed.status, 200, typed.text);
+		assert.deepEqual(typed.json, { status: "ok" });
+		const sentAgain = await message(call, A.token, gid, 1, "scope", "fix2-scope", { requestId: "same-request-id" });
+		assert.deepEqual(sentAgain.json, { status: "sent" });
+		const readAgain = await sync(call, A.token, 0, { requestId: "same-request-id" });
+		assert.equal(readAgain.status, 200);
+		assert.ok(Array.isArray(readAgain.json.envelopes));
+		const rows = await query(call, "SELECT id, op, answer FROM receipts WHERE id='same-request-id' ORDER BY op");
+		assert.deepEqual(rows.map((r) => r.op).sort(), ["message", "typing"]);
+		// Ten-minute expiry by alarm even when nobody writes; token must disappear.
+		const realNow = Math.floor(Date.now() / 1000);
+		const oldNow = realNow - 597;
+		const st = await loginStart(call, { platform: "android", name: "Leak Phone" }, { testNow: oldNow });
+		assert.equal(st.status, 200, st.text);
+		const ap = await call("POST", "/api/_test/approve-login", { user_code: st.json.user_code, username: "alice" }, { testNow: oldNow });
+		assert.equal(ap.status, 200, ap.text);
+		const poll = await call("POST", "/api/login/poll", { device_code: st.json.device_code }, { testNow: oldNow });
+		assert.equal(poll.status, 200, poll.text);
+		assert.equal(poll.json.status, "approved");
+		const token = poll.json.token;
+		const leakBefore = await query(call, `SELECT count(*) AS n FROM receipts WHERE instr(answer, '${token}') > 0`);
+		assert.equal(leakBefore[0].n, 1, "login_poll receipt should hold the token before ten minutes");
+		assert.equal((await query(call, `SELECT count(*) AS n FROM devices_device WHERE instr(token_hash, '${token}') > 0`))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM devices_device WHERE token_hash = '" + sha(token) + "'"))[0].n, 1);
+		// No writes from here: alarm fires at oldNow+600 s and deletes the old receipt.
+		let gone = false;
+		const deadline = Date.now() + 9000;
+		while (Date.now() < deadline) {
+			const left = await query(call, `SELECT count(*) AS n FROM receipts WHERE instr(answer, '${token}') > 0`);
+			if (left[0].n === 0) { gone = true; break; }
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		assert.ok(gone, "alarm did not delete the ten-minute-old login_poll receipt");
+		assert.equal((await query(call, `SELECT count(*) AS n FROM receipts WHERE instr(answer, '${token}') > 0`))[0].n, 0);
+		assert.ok((await query(call, "SELECT count(*) AS n FROM receipts WHERE id='same-request-id'"))[0].n >= 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 build();
 let failed = 0;
 for (const [name, fn] of sections) {

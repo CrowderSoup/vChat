@@ -371,3 +371,9 @@ pub fn Core_coerce_py_str(v: Option<std.json.Value>) -> str {
         .Some(.Object { .. }) => "{...}".clone(),
     }
 }
+
+/// Read-only operations (and test helpers) never store a request receipt.
+pub fn Core_op_skips_receipt(op: str) -> bool {
+    if op == "sync" || op == "me" || op == "user" || op == "delivered" || op == "keypackages_get" || op == "events_hello" { return true }
+    op.starts_with("test_")
+}

@@ -4,6 +4,8 @@ namespace vchat
 @derive(artery.DurableObject) @artery.binding("STORE")
 pub service Store {
     fn init(o: artery.Durable) fails { artery.BindingError };
+    fn arm(o: artery.Durable) fails { artery.BindingError };
+    fn alarm(o: artery.Durable) fails { artery.BindingError };
 
     @artery.atomic
     fn write(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
@@ -38,7 +40,7 @@ pub layer Store.Live: Store needs { artery.Storage } {
         let _ = o.exec("CREATE TABLE IF NOT EXISTS releases_downloadlink (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE, token TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS work_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL CHECK (json_valid(payload)), created_at TEXT NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, done_at TEXT, last_error TEXT NOT NULL DEFAULT '')", [])?
         let _ = o.exec("CREATE INDEX IF NOT EXISTS work_pending ON work_outbox(done_at, due_at_ms, id)", [])?
-        let _ = o.exec("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, answer TEXT NOT NULL, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS receipts (id TEXT NOT NULL, op TEXT NOT NULL, answer TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (op, id))", [])?
         let _ = o.exec("CREATE INDEX IF NOT EXISTS receipts_created ON receipts(created_at)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS typing_rate (device_id TEXT NOT NULL, group_id TEXT NOT NULL, last_ms INTEGER NOT NULL, PRIMARY KEY (device_id, group_id))", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", [])?
@@ -48,10 +50,35 @@ pub layer Store.Live: Store needs { artery.Storage } {
         let _ = o.exec("UPDATE meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'boot'", [])?
     }
 
+    fn arm(o: artery.Durable) fails { artery.BindingError } {
+        let rows = o.sql("SELECT CAST(strftime('%s', MIN(created_at)) AS INTEGER) AS sec FROM receipts", [])?
+        if rows.len() > 0 && !rows[0].is_null("sec") {
+            let due = ((rows[0].int("sec") + 600) * 1000).to_u64()
+            let current = o.alarm_at()?
+            let need = match current {
+                .None => true,
+                .Some(t) => t > due,
+            }
+            if need { o.set_alarm(due)? }
+        } else {
+            if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+        }
+    }
+
+    fn alarm(o: artery.Durable) fails { artery.BindingError } {
+        let _ = o.exec("DELETE FROM receipts WHERE created_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00','now','-600 seconds')", [])?
+        let rows = o.sql("SELECT CAST(strftime('%s', MIN(created_at)) AS INTEGER) AS sec FROM receipts", [])?
+        if rows.len() > 0 && !rows[0].is_null("sec") {
+            let due = ((rows[0].int("sec") + 600) * 1000).to_u64()
+            o.set_alarm(due)?
+        }
+    }
+
     fn write(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
         let rid = Core_arg_text(args, "request_id")
-        if rid.len() > 0 {
-            let prior = o.sql("SELECT answer FROM receipts WHERE id = ? LIMIT 1", [Core_t(rid.clone())])?
+        let save_receipt = rid.len() > 0 && !Core_op_skips_receipt(op)
+        if save_receipt {
+            let prior = o.sql("SELECT answer FROM receipts WHERE op = ? AND id = ? LIMIT 1", [Core_t(op.clone()), Core_t(rid.clone())])?
             if prior.len() > 0 { return prior[0].text("answer") }
         }
         Core_fault_at(args, "check")?
@@ -65,10 +92,10 @@ pub layer Store.Live: Store needs { artery.Storage } {
             Core_json_err(404, "not found")
         }
         Core_fault_at(args, "after")?
-        if rid.len() > 0 {
+        if save_receipt {
             let now_s = Core_arg_text(args, "now")
-            let _ = o.exec("INSERT OR REPLACE INTO receipts (id, answer, created_at) VALUES (?, ?, ?)", [Core_t(rid.clone()), Core_t(env.clone()), Core_t(now_s.clone())])?
-            let cutoff = Core_iso(Core_arg_i64(args, "now_sec") - 86400)
+            let _ = o.exec("INSERT OR REPLACE INTO receipts (op, id, answer, created_at) VALUES (?, ?, ?, ?)", [Core_t(op.clone()), Core_t(rid.clone()), Core_t(env.clone()), Core_t(now_s.clone())])?
+            let cutoff = Core_iso(Core_arg_i64(args, "now_sec") - 600)
             let _ = o.exec("DELETE FROM receipts WHERE created_at < ?", [Core_t(cutoff)])?
         }
         env

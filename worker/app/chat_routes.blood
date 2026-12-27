@@ -76,6 +76,7 @@ pub fn Core_405(allow: str) -> artery.Response {
 
 pub fn Core_call(op: str, args: str) -> artery.Response needs { Store } fails { artery.BindingError } {
     let env = Store.write(Store.named("global"), op, args)?
+    if !Core_op_skips_receipt(op) { Store.arm(Store.named("global"))? }
     let (status, body) = Core_env_split(env)
     artery.Response.json(status, Core_spaced_json(body))
 }
