@@ -252,28 +252,100 @@ function validReleaseMeta(m) {
 		return { error: "apk, version and version_code are required" };
 	}
 	const filename = releaseFilename(platform, version, m?.filename);
-	return { platform, version, version_code, size, filename, key: `releases/${platform}/${filename}` };
+	return { platform, version, version_code, size, filename };
+}
+function requestNowMs(request, env) {
+	const test = env.TEST_MODE === "1";
+	const raw = test ? request.headers.get("x-vchat-test-now-ms") : null;
+	if (raw) {
+		const n = Number(raw);
+		if (Number.isFinite(n) && n > 0) return n;
+	}
+	return Date.now();
+}
+async function releaseUploadCall(env, ctx, nowMs, body) {
+	const headers = {
+		"content-type": "application/json",
+		"x-vchat-inside": env.SIGNING_KEY ?? "",
+		"x-vchat-now": String(Math.floor(nowMs / 1000)),
+		"x-vchat-now-ms": String(nowMs),
+		"x-vchat-request-id": crypto.randomUUID(),
+	};
+	const request = new Request("http://vchat/api/_inside/release-upload", { method: "POST", headers, body: JSON.stringify(body) });
+	const res = await app.fetch(request, env, ctx);
+	const text = await res.text();
+	let json = null;
+	try { json = JSON.parse(text); } catch {}
+	return { status: res.status, text, json };
+}
+async function abortStaleUploads(env, ctx, nowMs) {
+	const listed = await releaseUploadCall(env, ctx, nowMs, { action: "abortable" });
+	if (listed.status !== 200 || !listed.json || !Array.isArray(listed.json.uploads)) {
+		throw new Error(`could not list stale uploads (status ${listed.status})`);
+	}
+	const errors = [];
+	let aborted = 0;
+	for (const item of listed.json.uploads) {
+		if (!item || typeof item.upload_id !== "string" || typeof item.key !== "string") {
+			errors.push("malformed stale upload entry");
+			continue;
+		}
+		try {
+			const upload = env.FILES.resumeMultipartUpload(item.key, item.upload_id);
+			await upload.abort();
+			const marked = await releaseUploadCall(env, ctx, nowMs, { action: "mark_aborted", upload_id: item.upload_id, error: "aborted after a day" });
+			if (marked.status !== 200) errors.push(`${item.upload_id}: mark aborted status ${marked.status}`);
+			else aborted++;
+		} catch (error) {
+			errors.push(`${item.upload_id}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (errors.length) throw new Error(`abort stale uploads failed: ${errors.join("; ")}`);
+	return { aborted };
 }
 async function handleDirectRelease(request, env, ctx, url) {
 	if (!releaseKeyOk(env, request)) return jsonResponse(401, { error: "unauthorized" });
 	if (!env.FILES) return jsonResponse(503, { error: "files unavailable" });
 	const path = url.pathname;
+	const now = requestNowMs(request, env);
 	if (path === "/api/releases/direct/init" && request.method === "POST") {
 		let m;
 		try { m = await request.json(); } catch { return jsonResponse(400, { error: "invalid JSON" }); }
 		const meta = validReleaseMeta(m);
 		if (meta.error) return jsonResponse(400, { error: meta.error });
-		const upload = await env.FILES.createMultipartUpload(meta.key, {
+		let key = "";
+		for (let i = 0; i < 5; i++) {
+			const candidate = `releases/${meta.platform}/${crypto.randomUUID()}-${meta.filename}`;
+			if (!(await env.FILES.head(candidate))) { key = candidate; break; }
+		}
+		if (!key) return jsonResponse(503, { error: "could not allocate release key" });
+		const upload = await env.FILES.createMultipartUpload(key, {
 			httpMetadata: { contentType: "application/octet-stream" },
 			customMetadata: { platform: meta.platform, version: meta.version, version_code: String(meta.version_code), filename: meta.filename, size: String(meta.size) },
 		});
-		return jsonResponse(201, { upload_id: upload.uploadId, key: meta.key, part_size: RELEASE_PART_SIZE });
+		const begun = await releaseUploadCall(env, ctx, now, {
+			action: "begin", upload_id: upload.uploadId, key,
+			platform: meta.platform, version: meta.version, version_code: meta.version_code, size: meta.size, filename: meta.filename,
+		});
+		if (begun.status !== 201) {
+			try { await upload.abort(); } catch {}
+			if (begun.json) return jsonResponse(begun.status, begun.json);
+			return jsonResponse(begun.status || 503, { error: "upload init failed" });
+		}
+		return jsonResponse(201, { upload_id: upload.uploadId, key, part_size: RELEASE_PART_SIZE });
 	}
 	if (path === "/api/releases/direct/part" && request.method === "PUT") {
 		const key = url.searchParams.get("key") ?? "";
 		const uploadId = url.searchParams.get("upload_id") ?? "";
 		const partNo = Number(url.searchParams.get("part"));
 		if (!key.startsWith("releases/") || key.includes("..") || !uploadId || !Number.isInteger(partNo) || partNo < 1 || partNo > 10000) return jsonResponse(400, { error: "bad part" });
+		const lookup = await releaseUploadCall(env, ctx, now, { action: "lookup", upload_id: uploadId });
+		if (lookup.status === 404) return jsonResponse(404, { error: "unknown upload" });
+		if (lookup.status !== 200 || !lookup.json) return jsonResponse(503, { error: "upload lookup failed" });
+		const intent = lookup.json;
+		if (intent.key !== key) return jsonResponse(409, { error: "upload key mismatch" });
+		if (intent.status !== "pending") return jsonResponse(410, { error: `upload ${intent.status}` });
+		if (intent.expired) return jsonResponse(410, { error: "upload expired" });
 		const bytes = await request.arrayBuffer();
 		if (bytes.byteLength === 0 || bytes.byteLength > RELEASE_PART_MAX) return jsonResponse(400, { error: "bad part size" });
 		const upload = env.FILES.resumeMultipartUpload(key, uploadId);
@@ -288,20 +360,40 @@ async function handleDirectRelease(request, env, ctx, url) {
 		const uploadId = String(m?.upload_id ?? "");
 		const parts = Array.isArray(m?.parts) ? m.parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })) : [];
 		if (!uploadId || parts.length === 0 || parts.some((p) => !Number.isInteger(p.partNumber) || p.partNumber < 1 || !p.etag)) return jsonResponse(400, { error: "bad parts" });
-		const upload = env.FILES.resumeMultipartUpload(meta.key, uploadId);
-		const obj = await upload.complete(parts);
+		const lookup = await releaseUploadCall(env, ctx, now, { action: "lookup", upload_id: uploadId });
+		if (lookup.status === 404) return jsonResponse(404, { error: "unknown upload" });
+		if (lookup.status !== 200 || !lookup.json) return jsonResponse(503, { error: "upload lookup failed" });
+		const intent = lookup.json;
+		if (intent.platform !== meta.platform || intent.version !== meta.version || Number(intent.version_code) !== meta.version_code || intent.filename !== meta.filename) {
+			return jsonResponse(409, { error: "upload metadata mismatch" });
+		}
+		if (Number(intent.size) !== meta.size) return jsonResponse(400, { error: "size mismatch" });
+		if (typeof m?.key === "string" && m.key !== intent.key) return jsonResponse(409, { error: "upload key mismatch" });
+		if (intent.status === "completed") {
+			let stored = null;
+			try { stored = JSON.parse(intent.response || ""); } catch {}
+			if (stored && typeof stored === "object") return jsonResponse(201, stored);
+			return jsonResponse(201, { version: intent.version, sha256: "" });
+		}
+		if (intent.status !== "pending") return jsonResponse(410, { error: `upload ${intent.status}` });
+		if (intent.expired) return jsonResponse(410, { error: "upload expired" });
+		const upload = env.FILES.resumeMultipartUpload(intent.key, uploadId);
+		let obj;
+		try { obj = await upload.complete(parts); } catch { return jsonResponse(400, { error: "complete failed" }); }
 		if (obj.size !== meta.size) {
-			try { await env.FILES.delete(meta.key); } catch {}
+			await releaseUploadCall(env, ctx, now, { action: "fail", upload_id: uploadId, error: "size mismatch" });
 			return jsonResponse(400, { error: "size mismatch" });
 		}
-		const got = await env.FILES.get(meta.key);
-		if (!got) return jsonResponse(500, { error: "upload lost" });
+		const got = await env.FILES.get(intent.key);
+		if (!got) {
+			await releaseUploadCall(env, ctx, now, { action: "fail", upload_id: uploadId, error: "upload lost" });
+			return jsonResponse(500, { error: "upload lost" });
+		}
 		const { sha256, size } = await streamSha256(got.body);
 		if (size !== meta.size) {
-			try { await env.FILES.delete(meta.key); } catch {}
+			await releaseUploadCall(env, ctx, now, { action: "fail", upload_id: uploadId, error: "size mismatch" });
 			return jsonResponse(400, { error: "size mismatch" });
 		}
-		const now = Date.now();
 		const headers = {
 			"content-type": "application/json",
 			"x-vchat-inside": env.SIGNING_KEY ?? "",
@@ -311,11 +403,14 @@ async function handleDirectRelease(request, env, ctx, url) {
 		};
 		const record = new Request("http://vchat/api/_inside/release", {
 			method: "POST", headers,
-			body: JSON.stringify({ platform: meta.platform, version: meta.version, version_code: meta.version_code, size: meta.size, sha256, blob_key: meta.key, filename: meta.filename }),
+			body: JSON.stringify({ platform: intent.platform, version: intent.version, version_code: intent.version_code, size: meta.size, sha256, blob_key: intent.key, filename: intent.filename, upload_id: uploadId }),
 		});
 		const res = await app.fetch(record, env, ctx);
 		const text = await res.text();
-		if (res.status < 200 || res.status >= 300) return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
+		if (res.status < 200 || res.status >= 300) {
+			await releaseUploadCall(env, ctx, now, { action: "fail", upload_id: uploadId, error: `release record status ${res.status}` });
+			return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
+		}
 		return new Response(text, { status: 201, headers: { "content-type": "application/json" } });
 	}
 	return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -497,6 +592,20 @@ async function runScheduled(event, env, ctx, opts = {}) {
 			if (!ok) err = `status ${status}`;
 		} catch (error) {
 			err = error instanceof Error ? error.message : String(error);
+		}
+		if (action === "cleanup") {
+			try {
+				await abortStaleUploads(env, ctx, nowMs);
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				if (ok) {
+					ok = false;
+					status = 500;
+					err = msg;
+				} else {
+					err = err ? `${err}; ${msg}` : msg;
+				}
+			}
 		}
 		await recordScheduledJob(env, ctx, nowMs, action, ok, status, err);
 		if (!ok) {

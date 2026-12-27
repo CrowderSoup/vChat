@@ -175,10 +175,32 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let raw_name = if platform == "android" { "vchat-$version.apk" } else { apk.filename.clone() }
         let filename = Core_release_filename_safe(raw_name)
         if filename.len() == 0 { filename = "vchat-$version" }
-        let blob_key = "releases/$platform/$filename"
+        let blob_key = ""
+        let tries: i64 = 0
+        while blob_key.len() == 0 && tries < 5 {
+            let uid = Core_new_id()?
+            let candidate = "releases/$platform/$uid-$filename"
+            match Files.head(candidate.clone())? {
+                .None => { blob_key = candidate },
+                .Some(_) => {},
+            }
+            tries += 1
+        }
+        if blob_key.len() == 0 { return artery.Response.json(503, Core_spaced_json("{\"error\":\"could not allocate release key\"}")) }
         let sha = Core_hex(artery.sha256_of(apk.body.clone())?)
         let _ = Files.put(blob_key.clone(), apk.body.clone(), "application/octet-stream")?
-        let extra = "\"platform\":${Core_quote(platform)},\"version\":${Core_quote(version)},\"version_code\":$code_i,\"size\":${apk.body.len()},\"sha256\":${Core_quote(sha)},\"blob_key\":${Core_quote(blob_key)},\"filename\":${Core_quote(filename)}"
+        let verified = false
+        match Files.get(blob_key.clone())? {
+            .None => {},
+            .Some(obj) => {
+                if obj.size.to_i64() == apk.body.len().to_i64() {
+                    let got_sha = Core_hex(artery.sha256_of(obj.body.clone())?)
+                    if got_sha == sha { verified = true }
+                }
+            },
+        }
+        if !verified { return artery.Response.json(503, Core_spaced_json("{\"error\":\"release readback failed\"}")) }
+        let extra = "\"platform\":${Core_quote(platform)},\"version\":${Core_quote(version)},\"version_code\":$code_i,\"size\":${apk.body.len()},\"sha256\":${Core_quote(sha)},\"blob_key\":${Core_quote(blob_key)},\"filename\":${Core_quote(filename)},\"upload_id\":\"\""
         let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, "", origin, extra)
         return Core_call("release_upsert", args, origin, now_ms)?
     }
@@ -204,9 +226,18 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
         if method != "POST" { return Core_405("POST") }
         let v = Core_body_object(body.clone())
-        let extra = "\"platform\":${Core_quote(Core_text_at(v.clone(), "platform") ?? "")},\"version\":${Core_quote(Core_text_at(v.clone(), "version") ?? "")},\"version_code\":${Core_int_at(v.clone(), "version_code") ?? 0},\"size\":${Core_int_at(v.clone(), "size") ?? 0},\"sha256\":${Core_quote(Core_text_at(v.clone(), "sha256") ?? "")},\"blob_key\":${Core_quote(Core_text_at(v.clone(), "blob_key") ?? "")},\"filename\":${Core_quote(Core_text_at(v, "filename") ?? "")}"
+        let extra = "\"platform\":${Core_quote(Core_text_at(v.clone(), "platform") ?? "")},\"version\":${Core_quote(Core_text_at(v.clone(), "version") ?? "")},\"version_code\":${Core_int_at(v.clone(), "version_code") ?? 0},\"size\":${Core_int_at(v.clone(), "size") ?? 0},\"sha256\":${Core_quote(Core_text_at(v.clone(), "sha256") ?? "")},\"blob_key\":${Core_quote(Core_text_at(v.clone(), "blob_key") ?? "")},\"filename\":${Core_quote(Core_text_at(v.clone(), "filename") ?? "")},\"upload_id\":${Core_quote(Core_text_at(v, "upload_id") ?? "")}"
         let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, "", origin, extra)
         return Core_call("release_upsert", args, origin, now_ms)?
+    }
+    if path == "/api/_inside/release-upload" {
+        if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
+        if method != "POST" { return Core_405("POST") }
+        let v = Core_body_object(body.clone())
+        let err = Core_truncate_chars(Core_text_at(v.clone(), "error") ?? "", 300)
+        let extra = "\"action\":${Core_quote(Core_text_at(v.clone(), "action") ?? "")},\"upload_id\":${Core_quote(Core_text_at(v.clone(), "upload_id") ?? "")},\"key\":${Core_quote(Core_text_at(v.clone(), "key") ?? "")},\"platform\":${Core_quote(Core_text_at(v.clone(), "platform") ?? "")},\"version\":${Core_quote(Core_text_at(v.clone(), "version") ?? "")},\"version_code\":${Core_int_at(v.clone(), "version_code") ?? 0},\"size\":${Core_int_at(v.clone(), "size") ?? 0},\"filename\":${Core_quote(Core_text_at(v.clone(), "filename") ?? "")},\"error\":${Core_quote(err)}"
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, "", origin, extra)
+        return Core_call("release_upload_admin", args, origin, now_ms)?
     }
     if path == "/api/_inside/events" {
         if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }

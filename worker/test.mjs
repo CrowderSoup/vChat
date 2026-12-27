@@ -1909,7 +1909,7 @@ section("REL-1 direct multipart release upload streams around Blood memory up to
 		r = await call("POST", "/api/releases/direct/init", { platform: "android", version: "0.2.0", version_code: 200, size: bytes.length }, { headers: keyH });
 		assert.equal(r.status, 201, r.text);
 		const { upload_id, key, part_size } = r.json;
-		assert.equal(key, "releases/android/vchat-0.2.0.apk");
+		assert.match(key, /^releases\/android\/[0-9a-f-]{36}-vchat-0\.2\.0\.apk$/);
 		assert.equal(part_size, 16 * 1024 * 1024);
 		const parts = [];
 		const chunks = [firstPart, bytes.subarray(firstPart.length)];
@@ -2014,25 +2014,36 @@ section("C5 blobs and releases on R2 with signed URLs and crash windows", async 
 		r = await uploadRelease(call, { version: "0.1.30", version_code: 30, data: apkBytes });
 		assert.equal(r.status, 201, r.text);
 		assert.deepEqual(r.json, { version: "0.1.30", sha256: crypto.createHash("sha256").update(apkBytes).digest("hex") });
-		stored = await bucket.get("releases/android/vchat-0.1.30.apk");
+		const relKey130 = (await query(call, "SELECT blob_key FROM releases_release WHERE platform='android' AND version='0.1.30'"))[0].blob_key;
+		assert.match(relKey130, /^releases\/android\/[0-9a-f-]{36}-vchat-0\.1\.30\.apk$/);
+		stored = await bucket.get(relKey130);
 		assert.ok(stored);
 		assert.deepEqual(Buffer.from(await stored.arrayBuffer()), apkBytes);
-		// repeat upload is idempotent (single row)
+		// repeat upload is idempotent (single row, original key and bytes kept)
 		r = await uploadRelease(call, { version: "0.1.30", version_code: 31, data: apkBytes });
 		assert.equal(r.status, 201);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE platform='android' AND version='0.1.30'"))[0].n, 1);
-		// metadata upsert fails after R2 PUT: orphan bytes remain, retry succeeds
+		assert.equal((await query(call, "SELECT blob_key FROM releases_release WHERE platform='android' AND version='0.1.30'"))[0].blob_key, relKey130);
+		assert.deepEqual(Buffer.from(await (await bucket.get(relKey130)).arrayBuffer()), apkBytes);
+		// metadata upsert fails after R2 PUT: orphan bytes remain at a fresh unique key, retry succeeds
 		const bad = await uploadRelease(call, { version: "0.1.31", version_code: 31, data: Buffer.from("next-apk"), fault: "trap:after" });
 		assert.equal(bad.status, 500, bad.text);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.31'"))[0].n, 0);
-		assert.ok(await bucket.get("releases/android/vchat-0.1.31.apk"));
+		const orphan131 = (await bucket.list()).objects.filter((o) => o.key.startsWith("releases/android/") && o.key.endsWith("-vchat-0.1.31.apk"));
+		assert.ok(orphan131.length >= 1, "failed upload left at least one unreferenced unique key");
 		const good = await uploadRelease(call, { version: "0.1.31", version_code: 31, data: Buffer.from("next-apk") });
 		assert.equal(good.status, 201, good.text);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.31'"))[0].n, 1);
+		const relKey131 = (await query(call, "SELECT blob_key FROM releases_release WHERE version='0.1.31'"))[0].blob_key;
+		assert.ok(!orphan131.some((o) => o.key === relKey131), "release row must name a new key");
+		assert.match(relKey131, /^releases\/android\/[0-9a-f-]{36}-vchat-0\.1\.31\.apk$/);
+		assert.ok(await bucket.get(relKey131));
 		// desktop release filename sanitize
 		r = await uploadRelease(call, { version: "0.1.50", version_code: 50, platform: "macos", filename: "vChat-0.1.50-arm64.dmg", data: Buffer.from("dmg") });
 		assert.equal(r.status, 201, r.text);
-		assert.ok(await bucket.get("releases/macos/vChat-0.1.50-arm64.dmg"));
+		const relKey150 = (await query(call, "SELECT blob_key FROM releases_release WHERE version='0.1.50'"))[0].blob_key;
+		assert.match(relKey150, /^releases\/macos\/[0-9a-f-]{36}-vChat-0\.1\.50-arm64\.dmg$/);
+		assert.ok(await bucket.get(relKey150));
 		// download link pages
 		assert.equal((await call("GET", "/dl/tok/")).status, 404);
 		await call("POST", "/api/_test/exec", { sql: "INSERT INTO releases_downloadlink (user_id, token, created_at) VALUES (1, 'tok', '2026-01-01T00:00:00.000000+00:00')" });
@@ -2052,10 +2063,9 @@ section("C5 blobs and releases on R2 with signed URLs and crash windows", async 
 		assert.equal((await call("GET", "/dl/tok/missing.apk")).status, 404);
 		// R2 orphan cleanup: young objects are kept, referenced kept, >1 day orphans removed
 		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
-		for (let i = 0; i < 20; i++) {
-			await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2026-01-01T00:00:00.000000+00:00',NULL)` });
-			await bucket.put(`blobs/keep-${i}`, Buffer.from("keep"));
-		}
+		const keepValues = Array.from({ length: 120 }, (_, i) => `('keep-${i}',1,'2026-01-01T00:00:00.000000+00:00',NULL)`).join(",");
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ${keepValues}` });
+		for (let i = 0; i < 120; i++) await bucket.put(`blobs/keep-${i}`, Buffer.from("keep"));
 		await bucket.put("blobs/young-orphan", Buffer.from("orphan"));
 		await bucket.put("releases/android/orphan.apk", Buffer.from("orphan"));
 		let c = await cron(call, "cleanup");
@@ -2068,7 +2078,7 @@ section("C5 blobs and releases on R2 with signed URLs and crash windows", async 
 		assert.ok(!(await bucket.get("blobs/young-orphan")), "old orphan blob should be deleted");
 		assert.ok(!(await bucket.get("releases/android/orphan.apk")), "old orphan release object should be deleted");
 		assert.ok(await bucket.get("blobs/" + blobId), "referenced blob must remain");
-		assert.ok(await bucket.get("releases/android/vchat-0.1.30.apk"), "referenced release must remain");
+		assert.ok(await bucket.get(relKey130), "referenced release must remain");
 		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.30'"))[0].n, 1);
 	} finally { await mf.dispose(); }
 });
@@ -2233,7 +2243,8 @@ section("EXPORT-1 nightly export (including sequences) reloads into an empty obj
 		let q = await dst.call("POST", "/api/_test/query", { sql: "SELECT (SELECT count(*) FROM accounts) AS accts, (SELECT count(*) FROM account_links) AS links, (SELECT count(*) FROM account_no_link) AS nolinks, (SELECT count(*) FROM devices_device) AS devices, (SELECT count(*) FROM mls_envelope) AS envs, (SELECT count(*) FROM releases_release) AS rels" });
 		assert.equal(q.status, 200, q.text);
 		assert.deepEqual(q.json[0], { accts: 3, links: 2, nolinks: 1, devices: 2, envs: 2, rels: 1 });
-		const relObj = await dstBucket.get("releases/android/vchat-0.1.99.apk");
+		const relRow = await query(src.call, "SELECT blob_key FROM releases_release WHERE version='0.1.99'");
+		const relObj = await dstBucket.get(relRow[0].blob_key);
 		assert.ok(relObj, "release bytes not present");
 		assert.deepEqual(Buffer.from(await relObj.arrayBuffer()), Buffer.from("apk-export"));
 		// Loaded device token works and new envelopes continue above the source id.
@@ -3645,6 +3656,109 @@ section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record l
 		assert.match(cli, /action: "job_status"/);
 		const cfg = read("cloudflare.config.ts");
 		assert.match(cfg, /SENTRY_DSN: bindings\.secret\(\)/);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("REL-2 immutable release uploads, idempotent complete, bad second upload keeps release, stale abort", async () => {
+	const { mf, call } = await start();
+	try {
+		const keyH = { "x-release-key": "test-release-key" };
+		const bucket = await mf.getR2Bucket("FILES");
+		const shaOf = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+		// Old small endpoint: unique key, verified object matches row, bad second content refused without touching first.
+		let r = await uploadRelease(call, { version: "9.0.1", version_code: 901, data: Buffer.from("first-small") });
+		assert.equal(r.status, 201, r.text);
+		let row = await query(call, "SELECT blob_key, sha256, size FROM releases_release WHERE version='9.0.1'");
+		assert.equal(row.length, 1);
+		const keySmall = row[0].blob_key;
+		assert.match(keySmall, /^releases\/android\/[0-9a-f-]{36}-vchat-9\.0\.1\.apk$/);
+		assert.deepEqual(Buffer.from(await (await bucket.get(keySmall)).arrayBuffer()), Buffer.from("first-small"));
+		// Repeat identical upload is idempotent (same row/key, new key stays unreferenced).
+		r = await uploadRelease(call, { version: "9.0.1", version_code: 902, data: Buffer.from("first-small") });
+		assert.equal(r.status, 201, r.text);
+		assert.equal((await query(call, "SELECT blob_key FROM releases_release WHERE version='9.0.1'"))[0].blob_key, keySmall);
+		// Bad second upload with different bytes for same version must not destroy the existing release.
+		r = await uploadRelease(call, { version: "9.0.1", version_code: 903, data: Buffer.from("second-small") });
+		assert.equal(r.status, 409, r.text);
+		row = await query(call, "SELECT blob_key, sha256, size FROM releases_release WHERE version='9.0.1'");
+		assert.equal(row[0].blob_key, keySmall);
+		assert.equal(row[0].sha256, shaOf(Buffer.from("first-small")));
+		assert.deepEqual(Buffer.from(await (await bucket.get(keySmall)).arrayBuffer()), Buffer.from("first-small"));
+		// Direct upload: two intents for one version; completing second bad upload cannot replace first.
+		const bytesA = Buffer.from("good-direct-release");
+		const bytesB = Buffer.from("evil-direct-release");
+		const initA = await call("POST", "/api/releases/direct/init", { platform: "android", version: "9.0.2", version_code: 910, size: bytesA.length }, { headers: keyH });
+		assert.equal(initA.status, 201, initA.text);
+		const initB = await call("POST", "/api/releases/direct/init", { platform: "android", version: "9.0.2", version_code: 911, size: bytesB.length }, { headers: keyH });
+		assert.equal(initB.status, 201, initB.text);
+		assert.notEqual(initA.json.key, initB.json.key);
+		assert.match(initA.json.key, /^releases\/android\/[0-9a-f-]{36}-vchat-9\.0\.2\.apk$/);
+		const putPart = async (u, data) => {
+			const pr = await call("PUT", `/api/releases/direct/part?key=${encodeURIComponent(u.key)}&upload_id=${encodeURIComponent(u.upload_id)}&part=1`, undefined, { raw: data, headers: { ...keyH, "content-type": "application/octet-stream" } });
+			assert.equal(pr.status, 200, pr.text);
+			return [{ partNumber: 1, etag: pr.json.etag }];
+		};
+		const partsA = await putPart(initA.json, bytesA);
+		const partsB = await putPart(initB.json, bytesB);
+		const completeA = { platform: "android", version: "9.0.2", version_code: 910, size: bytesA.length, upload_id: initA.json.upload_id, parts: partsA };
+		r = await call("POST", "/api/releases/direct/complete", completeA, { headers: keyH });
+		assert.equal(r.status, 201, r.text);
+		assert.deepEqual(r.json, { version: "9.0.2", sha256: shaOf(bytesA) });
+		const completeB = { platform: "android", version: "9.0.2", version_code: 911, size: bytesB.length, upload_id: initB.json.upload_id, parts: partsB };
+		r = await call("POST", "/api/releases/direct/complete", completeB, { headers: keyH });
+		assert.equal(r.status, 409, r.text);
+		const rowDirect = await query(call, "SELECT blob_key, sha256, size FROM releases_release WHERE version='9.0.2'");
+		assert.equal(rowDirect.length, 1);
+		assert.equal(rowDirect[0].blob_key, initA.json.key);
+		assert.equal(rowDirect[0].sha256, shaOf(bytesA));
+		assert.deepEqual(Buffer.from(await (await bucket.get(initA.json.key)).arrayBuffer()), bytesA);
+		assert.equal((await query(call, `SELECT status FROM release_uploads WHERE upload_id='${initB.json.upload_id}'`))[0].status, "failed");
+		// Repeat complete is idempotent: same 201 answer, no R2 or row change.
+		r = await call("POST", "/api/releases/direct/complete", completeA, { headers: keyH });
+		assert.equal(r.status, 201, r.text);
+		assert.deepEqual(r.json, { version: "9.0.2", sha256: shaOf(bytesA) });
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='9.0.2'"))[0].n, 1);
+		assert.deepEqual(Buffer.from(await (await bucket.get(initA.json.key)).arrayBuffer()), bytesA);
+		// A new direct init for an already released version is refused and its R2 upload aborted.
+		r = await call("POST", "/api/releases/direct/init", { platform: "android", version: "9.0.2", version_code: 912, size: 4 }, { headers: keyH });
+		assert.equal(r.status, 409, r.text);
+		// Incomplete uploads: younger than a day stays, older than a day is aborted by scheduled cleanup.
+		const baseNow = Date.now();
+		const staleInit = await call("POST", "/api/releases/direct/init", { platform: "android", version: "9.0.3", version_code: 920, size: 10 }, { headers: keyH, testNowMs: baseNow });
+		assert.equal(staleInit.status, 201, staleInit.text);
+		const stale = staleInit.json;
+		const stalePart = await call("PUT", `/api/releases/direct/part?key=${encodeURIComponent(stale.key)}&upload_id=${encodeURIComponent(stale.upload_id)}&part=1`, undefined, { raw: Buffer.alloc(1024, 3), headers: { ...keyH, "content-type": "application/octet-stream" }, testNowMs: baseNow });
+		assert.equal(stalePart.status, 200, stalePart.text);
+		// Make cleanup's orphan threshold happy without affecting this upload.
+		const keepValues = Array.from({ length: 120 }, (_, i) => `('r2-keep-${i}',1,'${isoAt(baseNow)}',NULL)`).join(",");
+		r = await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ${keepValues}` });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM blobs_blob WHERE id LIKE 'r2-keep-%'"))[0].n, 120);
+		for (let i = 0; i < 120; i++) await bucket.put(`blobs/r2-keep-${i}`, Buffer.from("k"));
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: baseNow + 12 * 3600 * 1000 });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, `SELECT status FROM release_uploads WHERE upload_id='${stale.upload_id}'`))[0].status, "pending");
+		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: baseNow + 25 * 3600 * 1000 });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, `SELECT status FROM release_uploads WHERE upload_id='${stale.upload_id}'`))[0].status, "aborted");
+		r = await call("POST", "/api/releases/direct/part", undefined, { headers: keyH });
+		r = await call("PUT", `/api/releases/direct/part?key=${encodeURIComponent(stale.key)}&upload_id=${encodeURIComponent(stale.upload_id)}&part=2`, undefined, { raw: Buffer.from("x"), headers: { ...keyH, "content-type": "application/octet-stream" }, testNowMs: baseNow + 25 * 3600 * 1000 });
+		assert.equal(r.status, 410, r.text);
+		r = await call("POST", "/api/releases/direct/complete", { platform: "android", version: "9.0.3", version_code: 920, size: 10, upload_id: stale.upload_id, parts: [{ partNumber: 1, etag: stalePart.json.etag }] }, { headers: keyH, testNowMs: baseNow + 25 * 3600 * 1000 });
+		assert.equal(r.status, 410, r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='9.0.3'"))[0].n, 0);
+		// Aborted multipart upload no longer accepts parts in R2.
+		let r2Aborted = false;
+		try {
+			const up = bucket.resumeMultipartUpload(stale.key, stale.upload_id);
+			await up.uploadPart(2, Buffer.from("x"));
+		} catch { r2Aborted = true; }
+		assert.ok(r2Aborted, "R2 multipart upload should be aborted");
+		// Unknown upload id is rejected.
+		r = await call("POST", "/api/releases/direct/complete", { platform: "android", version: "9.0.4", version_code: 930, size: 1, upload_id: "nope", parts: [{ partNumber: 1, etag: "x" }] }, { headers: keyH });
+		assert.equal(r.status, 404, r.text);
 	} finally { await mf.dispose(); }
 });
 

@@ -69,6 +69,56 @@ pub fn Blobs_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { a
 
 pub fn Releases_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let now_s = Core_arg_text(args, "now")
+    let now_ms = Core_arg_now_ms(args)
+    if op == "release_upload_admin" {
+        let action = Core_arg_text(args, "action")
+        let upload_id = Core_arg_text(args, "upload_id")
+        let key = Core_arg_text(args, "key")
+        let cutoff = Core_timestamp(now_ms - 86400000)
+        if action == "begin" {
+            let platform = Core_arg_text(args, "platform")
+            let version = Core_arg_text(args, "version")
+            let version_code = Core_arg_i64(args, "version_code")
+            let size = Core_arg_i64(args, "size")
+            let filename = Core_arg_text(args, "filename")
+            if upload_id.len() == 0 || key.len() == 0 || !key.starts_with("releases/") { return Core_bad("upload_id and release key are required") }
+            if platform.len() == 0 || version.len() == 0 || version_code < 0 || size <= 0 || filename.len() == 0 { return Core_bad("bad upload metadata") }
+            let existing_rel = o.sql("SELECT id FROM releases_release WHERE platform = ? AND version = ? LIMIT 1", [Core_t(platform.clone()), Core_t(version.clone())])?
+            if existing_rel.len() > 0 { return Core_json_err(409, "release version already exists") }
+            let dup = o.sql("SELECT upload_id FROM release_uploads WHERE upload_id = ? OR key = ? LIMIT 1", [Core_t(upload_id.clone()), Core_t(key.clone())])?
+            if dup.len() > 0 { return Core_json_err(409, "upload already exists") }
+            let _ = o.exec("INSERT INTO release_uploads (upload_id, key, platform, version, version_code, size, filename, created_at, status, response, completed_at, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', NULL, '')", [Core_t(upload_id.clone()), Core_t(key), Core_t(platform), Core_t(version), Core_i(version_code), Core_i(size), Core_t(filename), Core_t(now_s)])?
+            Core_fault_at(args, "mid")?
+            return Core_env(201, "{\"status\":\"pending\",\"created_at\":${Core_quote(now_s)}}")
+        }
+        if action == "lookup" {
+            let rows = o.sql("SELECT upload_id, key, platform, version, version_code, size, filename, created_at, status, response, error FROM release_uploads WHERE upload_id = ? LIMIT 1", [Core_t(upload_id.clone())])?
+            if rows.len() == 0 { return Core_json_err(404, "unknown upload") }
+            let r = rows[0]
+            let created = r.text("created_at")
+            let expired = created <= cutoff
+            return Core_ok("{\"upload_id\":${Core_quote(r.text("upload_id"))},\"key\":${Core_quote(r.text("key"))},\"platform\":${Core_quote(r.text("platform"))},\"version\":${Core_quote(r.text("version"))},\"version_code\":${r.int("version_code")},\"size\":${r.int("size")},\"filename\":${Core_quote(r.text("filename"))},\"created_at\":${Core_quote(created)},\"status\":${Core_quote(r.text("status"))},\"response\":${Core_quote(r.text("response"))},\"error\":${Core_quote(r.text("error"))},\"expired\":${if expired { "true" } else { "false" }}}")
+        }
+        if action == "fail" {
+            let err = Core_truncate_chars(Core_arg_text(args, "error"), 300)
+            let run = o.exec("UPDATE release_uploads SET status = 'failed', error = ?, completed_at = ? WHERE upload_id = ? AND status = 'pending'", [Core_t(err), Core_t(now_s.clone()), Core_t(upload_id.clone())])?
+            return Core_ok("{\"changes\":${run.changes}}")
+        }
+        if action == "abortable" {
+            let rows = o.sql("SELECT upload_id, key, created_at FROM release_uploads WHERE status = 'pending' AND created_at <= ? ORDER BY created_at, key LIMIT 100", [Core_t(cutoff.clone())])?
+            let parts: Vec<str> = []
+            for r in rows {
+                parts.push("{\"upload_id\":${Core_quote(r.text("upload_id"))},\"key\":${Core_quote(r.text("key"))},\"created_at\":${Core_quote(r.text("created_at"))}}")
+            }
+            return Core_ok("{\"uploads\":[${std.text.join(parts, ",")}]}")
+        }
+        if action == "mark_aborted" {
+            let err = Core_truncate_chars(Core_arg_text(args, "error"), 300)
+            let run = o.exec("UPDATE release_uploads SET status = 'aborted', error = ?, completed_at = ? WHERE upload_id = ? AND status = 'pending'", [Core_t(err), Core_t(now_s.clone()), Core_t(upload_id.clone())])?
+            return Core_ok("{\"changes\":${run.changes}}")
+        }
+        return Core_json_err(400, "unknown upload action")
+    }
     if op == "release_upsert" {
         let platform = Core_arg_text(args, "platform")
         let version = Core_arg_text(args, "version")
@@ -77,9 +127,48 @@ pub fn Releases_store(o: artery.Durable, op: str, args: Core_Args) -> str needs 
         let sha256 = Core_arg_text(args, "sha256")
         let blob_key = Core_arg_text(args, "blob_key")
         let filename = Core_arg_text(args, "filename")
-        let _ = o.exec("INSERT INTO releases_release (platform, version, version_code, size, sha256, blob_key, created_at, filename) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(platform, version) DO UPDATE SET version_code = excluded.version_code, size = excluded.size, sha256 = excluded.sha256, blob_key = excluded.blob_key, filename = excluded.filename", [Core_t(platform.clone()), Core_t(version.clone()), Core_i(version_code), Core_i(size), Core_t(sha256.clone()), Core_t(blob_key), Core_t(now_s), Core_t(filename)])?
+        let upload_id = Core_arg_text(args, "upload_id")
+        if blob_key.len() == 0 { return Core_bad("blob_key is required") }
+        let response_body = "{\"version\":${Core_quote(version.clone())},\"sha256\":${Core_quote(sha256.clone())}}"
+        if upload_id.len() > 0 {
+            let irows = o.sql("SELECT key, platform, version, version_code, size, filename, status, response FROM release_uploads WHERE upload_id = ? LIMIT 1", [Core_t(upload_id.clone())])?
+            if irows.len() == 0 { return Core_json_err(404, "unknown upload") }
+            let ir = irows[0]
+            if ir.text("status") == "completed" {
+                let stored = ir.text("response")
+                return Core_env(201, if stored.len() > 0 { stored } else { response_body })
+            }
+            if ir.text("status") != "pending" { return Core_json_err(409, "upload is not pending") }
+            if ir.text("key") != blob_key || ir.text("platform") != platform || ir.text("version") != version || ir.int("version_code") != version_code || ir.int("size") != size || ir.text("filename") != filename {
+                return Core_json_err(409, "upload metadata mismatch")
+            }
+        }
+        let existing = o.sql("SELECT id, blob_key, size, sha256 FROM releases_release WHERE platform = ? AND version = ? LIMIT 1", [Core_t(platform.clone()), Core_t(version.clone())])?
+        if existing.len() > 0 {
+            let er = existing[0]
+            let old_key = er.text("blob_key")
+            let old_sha = er.text("sha256")
+            let old_size = er.int("size")
+            let same_content = old_sha == sha256 && old_size == size
+            if old_key == blob_key && same_content {
+                if upload_id.len() > 0 {
+                    let _ = o.exec("UPDATE release_uploads SET status = 'completed', response = ?, completed_at = ? WHERE upload_id = ? AND status = 'pending'", [Core_t(response_body.clone()), Core_t(now_s.clone()), Core_t(upload_id)])?
+                }
+                Core_fault_at(args, "mid")?
+                return Core_env(201, response_body)
+            }
+            if upload_id.len() == 0 && same_content {
+                Core_fault_at(args, "mid")?
+                return Core_env(201, response_body)
+            }
+            return Core_json_err(409, "release already exists with different content")
+        }
+        let _ = o.exec("INSERT INTO releases_release (platform, version, version_code, size, sha256, blob_key, created_at, filename) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [Core_t(platform), Core_t(version), Core_i(version_code), Core_i(size), Core_t(sha256.clone()), Core_t(blob_key), Core_t(now_s.clone()), Core_t(filename)])?
+        if upload_id.len() > 0 {
+            let _ = o.exec("UPDATE release_uploads SET status = 'completed', response = ?, completed_at = ? WHERE upload_id = ? AND status = 'pending'", [Core_t(response_body.clone()), Core_t(now_s), Core_t(upload_id)])?
+        }
         Core_fault_at(args, "mid")?
-        return Core_env(201, "{\"version\":${Core_quote(version)},\"sha256\":${Core_quote(sha256)}}")
+        return Core_env(201, response_body)
     }
     if op == "dl_index" {
         let token = Core_arg_text(args, "token")
