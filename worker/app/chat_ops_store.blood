@@ -515,6 +515,7 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
         let (digest, count) = Ops_table_digest(o, table.clone())?
         return Core_ok("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(digest)}}")
     }
+    if op == "ops_job_record" { return Ops_job_record(o, args)? }
     if op == "ops_prune" { return Ops_prune(o, args)? }
     if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
     if op == "ops_read_import_status" {
@@ -528,6 +529,23 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "load_read_verify" { return Load_read_verify(o, args)? }
     if op == "load_finalize" { return Load_finalize(o, args)? }
     Core_json_err(404, "not found")
+}
+
+pub fn Ops_job_record(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let job = Core_text_at(v.clone(), "job") ?? ""
+    if job.len() == 0 { return Core_bad("job is required") }
+    let ok = Core_bool_at(v.clone(), "ok") ?? false
+    let status = Core_int_at(v.clone(), "status") ?? 0
+    let error = Core_truncate_chars(Core_text_at(v, "error") ?? "", 500)
+    let now_s = Core_arg_text(args, "now")
+    if ok {
+        let _ = o.exec("INSERT INTO job_state (job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures) VALUES (?, ?, ?, NULL, ?, '', 0) ON CONFLICT(job) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at, last_status = excluded.last_status, last_error = '', consecutive_failures = 0", [Core_t(job.clone()), Core_t(now_s.clone()), Core_t(now_s.clone()), Core_i(status)])?
+    } else {
+        let _ = o.exec("INSERT INTO job_state (job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures) VALUES (?, ?, NULL, ?, ?, ?, 1) ON CONFLICT(job) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_failure_at = excluded.last_failure_at, last_status = excluded.last_status, last_error = excluded.last_error, consecutive_failures = job_state.consecutive_failures + 1", [Core_t(job.clone()), Core_t(now_s.clone()), Core_t(now_s.clone()), Core_i(status), Core_t(error)])?
+    }
+    Core_ok("{\"job\":${Core_quote(job)},\"ok\":${if ok { "true" } else { "false" }}}")
 }
 
 pub fn Ops_prune(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {

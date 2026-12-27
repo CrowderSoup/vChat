@@ -3168,7 +3168,7 @@ section("FIX5 sign-in stores only verified emails and never another account's em
 // ---------------------------------------------------------------------------
 section("FIX4 secrets bindings and internal routes: 404 on empty/missing keys, constant time, no outside header", async () => {
 	const cfg = read("cloudflare.config.ts");
-	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "TEST_KEY"]) {
+	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "TEST_KEY", "SENTRY_DSN"]) {
 		assert.match(cfg, new RegExp(`${name}: bindings\\.secret\\(\\)`), `${name} must be a secret binding`);
 	}
 	assert.ok(!/SIGNING_KEY: bindings\.text|FCM_SERVICE_ACCOUNT: bindings\.text|RELEASE_UPLOAD_KEY: bindings\.text|LOAD_KEY: bindings\.text|CRON_KEY: bindings\.text|OIDC_CLIENT_SECRET: bindings\.text/.test(cfg));
@@ -3576,6 +3576,75 @@ section("EXPORT-2 bounded consistent snapshot, 60 MB envelopes, many pieces, fai
 		assert.equal((await query(call, "SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'export_snap_%' AND name != 'export_snapshots'"))[0].n, 0);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM export_snapshots"))[0].n, 0);
 		console.log(`EXPORT-2 measured: ${elapsedMs}ms, pieces=${envEntry.pieces.length}, totalObjects=${r.json.objects}, maxPieceBytes=${maxBytes}, rssDeltaMB=${((memAfter.rss - memBefore.rss) / 1048576).toFixed(1)}, heapDeltaMB=${((memAfter.heapUsed - memBefore.heapUsed) / 1048576).toFixed(1)}`);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record last success", async () => {
+	const reports = [];
+	const outbound = async (request) => {
+		const body = await request.text();
+		reports.push({ url: request.url, headers: Object.fromEntries(request.headers), body });
+		return new Response("{}", { status: 200 });
+	};
+	const { mf, call } = await start({ outbound, envExtra: { SENTRY_DSN: "https://pubkey@errors.example/7", SENTRY_ENVIRONMENT: "test" } });
+	try {
+		const now1 = 1800000000000;
+		let r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now1, testFaults: { prune: "fail:check" } });
+		assert.equal(r.status, 500, r.text);
+		assert.deepEqual(r.json.failed, ["prune", "cleanup"]);
+		assert.deepEqual(r.json.jobs.map((j) => j.job), ["prune", "cleanup", "export", "alarm"]);
+		assert.equal(r.json.jobs[0].ok, false);
+		assert.equal(r.json.jobs[1].ok, false);
+		assert.equal(r.json.jobs[2].ok, true, r.text);
+		assert.equal(r.json.jobs[3].ok, true, r.text);
+		// Later jobs still ran after earlier failures.
+		const bucket = await mf.getR2Bucket("FILES");
+		assert.ok(await bucket.get("exports/latest.json"), "export did not run after failures");
+		// Both failures were reported to GlitchTip with DSN-derived URL and job tags.
+		assert.equal(reports.length, 2);
+		assert.equal(reports[0].url, "https://errors.example/api/7/store/");
+		assert.match(reports[0].headers["x-sentry-auth"], /sentry_key=pubkey/);
+		assert.equal(reports[0].headers["content-type"], "application/json");
+		const events = reports.map((x) => JSON.parse(x.body));
+		assert.equal(events[0].tags.job, "prune");
+		assert.equal(events[1].tags.job, "cleanup");
+		assert.equal(events[0].environment, "test");
+		assert.match(events[0].exception.values[0].value, /prune.*500|500.*prune/);
+		assert.match(events[1].exception.values[0].value, /cleanup.*409|409.*cleanup/);
+		r = await ops(call, { action: "job_status" });
+		assert.equal(r.status, 200, r.text);
+		let jobs = Object.fromEntries(r.json.jobs.map((j) => [j.job, j]));
+		assert.equal(jobs.prune.last_success_at, null);
+		assert.ok(jobs.prune.last_status >= 500, JSON.stringify(jobs.prune));
+		assert.equal(jobs.prune.consecutive_failures, 1);
+		assert.equal(jobs.prune.last_failure_at, isoAt(now1));
+		assert.equal(jobs.cleanup.last_success_at, null);
+		assert.equal(jobs.cleanup.last_status, 409);
+		assert.equal(jobs.cleanup.last_failure_at, isoAt(now1));
+		assert.equal(jobs.export.last_success_at, isoAt(now1));
+		assert.equal(jobs.export.last_error, "");
+		assert.equal(jobs.alarm.last_success_at, isoAt(now1));
+		// A later healthy run updates per-job last success and stops reporting.
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+		const now2 = now1 + 60000;
+		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now2 });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json.failed, []);
+		assert.equal(reports.length, 2, "successful jobs must not report");
+		r = await ops(call, { action: "job_status" });
+		jobs = Object.fromEntries(r.json.jobs.map((j) => [j.job, j]));
+		for (const job of ["prune", "cleanup", "export", "alarm"]) {
+			assert.equal(jobs[job].last_success_at, isoAt(now2), `${job} last success`);
+			assert.equal(jobs[job].last_error, "");
+			assert.equal(jobs[job].consecutive_failures, 0);
+		}
+		assert.equal(jobs.prune.last_failure_at, isoAt(now1), "failure history kept");
+		const cli = read("ops/vchat-ops.mjs");
+		assert.match(cli, /cmd === "jobs"/);
+		assert.match(cli, /action: "job_status"/);
+		const cfg = read("cloudflare.config.ts");
+		assert.match(cfg, /SENTRY_DSN: bindings\.secret\(\)/);
 	} finally { await mf.dispose(); }
 });
 

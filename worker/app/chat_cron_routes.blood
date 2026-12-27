@@ -239,6 +239,12 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
 }
 
 pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    if action == "job_record" {
+        let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
+        let env = Store.write(Store.named("global"), "ops_job_record", args)?
+        let (status, resp) = Core_env_split(env)
+        return artery.Response.json(status, Core_spaced_json(resp))
+    }
     if action == "prune" {
         let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body.clone(), origin, "")
         let env = Store.write(Store.named("global"), "ops_prune", args)?

@@ -408,6 +408,106 @@ async function serveWebApp(request, env, url, isOld) {
 	return new Response(body, { status: 200, headers: h });
 }
 
+function sentryStoreUrl(dsn) {
+	try {
+		const u = new URL(dsn);
+		if (!u.protocol.startsWith("http") || !u.username) return "";
+		const segs = u.pathname.split("/").filter(Boolean);
+		const project = segs.pop();
+		if (!project) return "";
+		const prefix = segs.length ? "/" + segs.join("/") : "";
+		return `${u.protocol}//${u.host}${prefix}/api/${project}/store/`;
+	} catch { return ""; }
+}
+
+async function reportScheduledFailure(env, job, status, body, error, nowMs) {
+	const dsn = (env.SENTRY_DSN ?? "").trim();
+	if (!dsn) return false;
+	const endpoint = sentryStoreUrl(dsn);
+	if (!endpoint) return false;
+	const key = decodeURIComponent(new URL(dsn).username);
+	const message = error || (status ? `status ${status}` : "job failed");
+	const event = {
+		event_id: crypto.randomUUID().replaceAll("-", ""),
+		timestamp: nowMs / 1000,
+		platform: "javascript",
+		level: "error",
+		logger: "vchat.scheduled",
+		environment: env.SENTRY_ENVIRONMENT || "production",
+		release: env.SENTRY_RELEASE || undefined,
+		transaction: `scheduled ${job}`,
+		fingerprint: ["vchat", "scheduled", job],
+		tags: { component: "scheduled", job },
+		exception: { values: [{ type: "ScheduledJobError", value: `scheduled ${job} failed: ${message}`, mechanism: { type: "generic", handled: true } }] },
+		extra: { job, status, response: String(body ?? "").slice(0, 2000), error: message },
+	};
+	try {
+		const res = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-sentry-auth": `Sentry sentry_version=7, sentry_key=${key}, sentry_client=vchat-worker/1.0`,
+			},
+			body: JSON.stringify(event),
+		});
+		try { await res.text(); } catch {}
+		return res.ok;
+	} catch { return false; }
+}
+
+async function recordScheduledJob(env, ctx, nowMs, job, ok, status, error) {
+	try {
+		const headers = {
+			"content-type": "application/json",
+			"x-cron-key": env.CRON_KEY ?? "",
+			"x-vchat-now": String(Math.floor(nowMs / 1000)),
+			"x-vchat-now-ms": String(nowMs),
+			"x-vchat-request-id": crypto.randomUUID(),
+		};
+		const request = new Request("http://vchat/api/_cron", {
+			method: "POST", headers,
+			body: JSON.stringify({ action: "job_record", job, ok, status, error: error ?? "" }),
+		});
+		const res = await app.fetch(request, env, ctx);
+		try { await res.text(); } catch {}
+	} catch {}
+}
+
+async function runScheduled(event, env, ctx, opts = {}) {
+	const nowMs = opts.nowMs ?? (event && event.scheduledTime) ?? Date.now();
+	const jobs = event && event.cron === "0 3 * * *" ? ["prune", "cleanup", "export", "alarm"] : ["alarm"];
+	const results = [];
+	const failed = [];
+	for (const action of jobs) {
+		let ok = false, status = 0, text = "", err = "";
+		try {
+			const headers = {
+				"content-type": "application/json",
+				"x-cron-key": env.CRON_KEY ?? "",
+				"x-vchat-now": String(Math.floor(nowMs / 1000)),
+				"x-vchat-now-ms": String(nowMs),
+				"x-vchat-request-id": crypto.randomUUID(),
+			};
+			if (opts.testFaults && opts.testFaults[action]) headers["x-vchat-fault"] = String(opts.testFaults[action]);
+			const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action }) });
+			const res = await app.fetch(request, env, ctx);
+			status = res.status;
+			try { text = await res.text(); } catch {}
+			ok = status >= 200 && status < 300;
+			if (!ok) err = `status ${status}`;
+		} catch (error) {
+			err = error instanceof Error ? error.message : String(error);
+		}
+		await recordScheduledJob(env, ctx, nowMs, action, ok, status, err);
+		if (!ok) {
+			failed.push(action);
+			await reportScheduledFailure(env, action, status, text, err, nowMs);
+		}
+		results.push({ job: action, ok, status, error: err });
+	}
+	return { ok: failed.length === 0, failed, jobs: results };
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
@@ -457,6 +557,15 @@ export default {
 		if (request.method === "OPTIONS" && (url.pathname.startsWith("/api/") || url.pathname.startsWith("/_local_blobs/") || url.pathname.startsWith("/files/"))) {
 			return preflight(request, env, url);
 		}
+		if (url.pathname === "/api/_test/scheduled" && env.TEST_MODE === "1") {
+			const key = request.headers.get("x-test-key") ?? "";
+			if (!env.TEST_KEY || key !== env.TEST_KEY) return new Response("Not Found\n", { status: 404 });
+			if (request.method !== "POST") return new Response("Method Not Allowed\n", { status: 405 });
+			let opts = {};
+			try { opts = await request.json(); } catch { return jsonResponse(400, { error: "invalid JSON" }); }
+			const result = await runScheduled({ cron: opts.cron, scheduledTime: opts.nowMs }, env, ctx, opts);
+			return jsonResponse(result.failed.length ? 500 : 200, result);
+		}
 		const test = env.TEST_MODE === "1";
 		const requestId = (test && request.headers.get("x-vchat-test-request-id")) || crypto.randomUUID();
 		const drop = test ? request.headers.get("x-vchat-test-drop") : null;
@@ -505,26 +614,9 @@ export default {
 		return wrapResponse(request, response, env, url);
 	},
 	async scheduled(event, env, ctx) {
-		const now = Date.now();
-		const run = async (action) => {
-			const headers = {
-				"content-type": "application/json",
-				"x-cron-key": env.CRON_KEY ?? "",
-				"x-vchat-now": String(Math.floor(now / 1000)),
-				"x-vchat-now-ms": String(now),
-				"x-vchat-request-id": crypto.randomUUID(),
-			};
-			const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action }) });
-			const res = await app.fetch(request, env, ctx);
-			try { await res.text(); } catch {}
-		};
-		if (event && event.cron === "0 3 * * *") {
-			await run("prune");
-			await run("cleanup");
-			await run("export");
-			await run("alarm");
-		} else {
-			await run("alarm");
+		const result = await runScheduled(event, env, ctx);
+		if (result.failed.length) {
+			throw new Error(`scheduled jobs failed: ${result.failed.join(", ")}`);
 		}
 	},
 };

@@ -61,6 +61,7 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
         let _ = o.exec("CREATE TABLE IF NOT EXISTS import_state (table_name TEXT PRIMARY KEY, last_key TEXT NOT NULL DEFAULT '', rows_loaded INTEGER NOT NULL DEFAULT 0, source_rows INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS source_sequences (name TEXT PRIMARY KEY, last_value INTEGER NOT NULL, is_called INTEGER NOT NULL DEFAULT 1)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS export_snapshots (run TEXT NOT NULL, table_name TEXT NOT NULL, PRIMARY KEY (run, table_name))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS job_state (job TEXT PRIMARY KEY, last_attempt_at TEXT NOT NULL, last_success_at TEXT, last_failure_at TEXT, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', consecutive_failures INTEGER NOT NULL DEFAULT 0)", [])?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', '1')", [])?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('boot', '0')", [])?
         let _ = o.exec("UPDATE meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'boot'", [])?
@@ -134,7 +135,7 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
             Blobs_store(o, op, args)?
         } else if op == "release_upsert" || op == "dl_index" || op == "dl_file" {
             Releases_store(o, op, args)?
-        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "ops_job_record" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
             Ops_store(o, op, args)?
         } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
             Web_store(o, op, args)?

@@ -31,6 +31,9 @@ export default defineConfig({
 			OIDC_ISSUER: bindings.text(process.env.OIDC_ISSUER ?? process.env.POCKET_ID_URL ?? ""),
 			OIDC_CLIENT_ID: bindings.text(process.env.OIDC_CLIENT_ID ?? process.env.POCKET_ID_CLIENT_ID ?? ""),
 			OIDC_CLIENT_SECRET: bindings.secret(),
+			SENTRY_DSN: bindings.secret(),
+			SENTRY_ENVIRONMENT: bindings.text(process.env.SENTRY_ENVIRONMENT ?? "production"),
+			SENTRY_RELEASE: bindings.text(process.env.SENTRY_RELEASE ?? ""),
 		},
 	},
 });

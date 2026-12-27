@@ -169,6 +169,16 @@ pub fn Admin_store(o: artery.Durable, args: Core_Args) -> str needs { artery.Sto
         let _ = now_ms
         return Core_ok("{\"devices\":[${std.text.join(parts, ",")}]}")
     }
+    if action == "job_status" {
+        let rows = o.sql("SELECT job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures FROM job_state ORDER BY job", [])?
+        let parts: Vec<str> = []
+        for r in rows {
+            let succ: str = if r.is_null("last_success_at") { "null".clone() } else { Core_quote(r.text("last_success_at")) }
+            let fail: str = if r.is_null("last_failure_at") { "null".clone() } else { Core_quote(r.text("last_failure_at")) }
+            parts.push("{\"job\":${Core_quote(r.text("job"))},\"last_attempt_at\":${Core_quote(r.text("last_attempt_at"))},\"last_success_at\":$succ,\"last_failure_at\":$fail,\"last_status\":${r.int("last_status")},\"last_error\":${Core_quote(r.text("last_error"))},\"consecutive_failures\":${r.int("consecutive_failures")}}")
+        }
+        return Core_ok("{\"jobs\":[${std.text.join(parts, ",")}]}")
+    }
     Core_json_err(400, "unknown admin action")
 }
 

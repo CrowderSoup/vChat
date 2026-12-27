@@ -5,6 +5,7 @@
 //   ... approve-login CODE handle --create-user
 //   ... revoke-device ID | list-devices [handle] | list-logins | list-groups
 //   ... link-account handle ISSUER SUB | unlink-account ISSUER SUB | send-push handle
+//   ... jobs | job-status (last success/failure per scheduled job)
 //   ... prune | cleanup | export (needs VCHAT_CRON_KEY)
 const args = process.argv.slice(2);
 const cmd = args.shift() ?? "";
@@ -48,5 +49,6 @@ else if (cmd === "approve-login") await ops({ action: "approve_login", code: arg
 else if (cmd === "link-account") await ops({ action: "link_account", handle: args[0] ?? "", issuer: args[1] ?? "", sub: args[2] ?? "" });
 else if (cmd === "unlink-account") await ops({ action: "unlink_account", issuer: args[0] ?? "", sub: args[1] ?? "" });
 else if (cmd === "send-push") await ops({ action: "send_push", handle: args[0] ?? "" });
+else if (cmd === "jobs" || cmd === "job-status" || cmd === "cron-status") await ops({ action: "job_status" });
 else if (cmd === "prune" || cmd === "cleanup" || cmd === "export") await cron(cmd);
 else { console.error("unknown command"); process.exit(2); }
