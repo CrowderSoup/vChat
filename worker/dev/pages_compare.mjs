@@ -36,6 +36,7 @@ const mf = new Miniflare({
 				"worker.js": { type: "esm", contents: read("worker.js").replace("./build/worker.js", "./generated.js") },
 				"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
 				"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
+						"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
 				"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 				"generated.js": { type: "esm", contents: read("build/worker.js") },
 				"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },

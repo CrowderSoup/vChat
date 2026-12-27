@@ -166,8 +166,11 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let code_s = Core_trim(Core_part_text(parts.clone(), "version_code"))
         let code_i: i64 = if code_s.len() > 0 { (try std.num.parse_i64(code_s)).ok() ?? -1 } else { -1 }
         let Some(apk) = Core_part_file(parts, "apk") else { return artery.Response.json(400, Core_spaced_json("{\"error\":\"apk, version and version_code are required\"}")) }
-        if version.len() == 0 || version.len() > 40 || code_i < 0 || apk.body.len() > 209715200 {
+        if version.len() == 0 || version.len() > 40 || code_i < 0 {
             return artery.Response.json(400, Core_spaced_json("{\"error\":\"apk, version and version_code are required\"}"))
+        }
+        if apk.body.len() > 26214400 {
+            return artery.Response.json(413, Core_spaced_json("{\"error\":\"too big; use /api/releases/direct/init\"}"))
         }
         let raw_name = if platform == "android" { "vchat-$version.apk" } else { apk.filename.clone() }
         let filename = Core_release_filename_safe(raw_name)
@@ -182,6 +185,14 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
     let body = req.text()
     if Core_web_route(req.clone(), path.clone(), method.clone(), body.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? is .Some(webres) {
         return webres
+    }
+    if path == "/api/_inside/release" {
+        if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
+        if method != "POST" { return Core_405("POST") }
+        let v = Core_body_object(body.clone())
+        let extra = "\"platform\":${Core_quote(Core_text_at(v.clone(), "platform") ?? "")},\"version\":${Core_quote(Core_text_at(v.clone(), "version") ?? "")},\"version_code\":${Core_int_at(v.clone(), "version_code") ?? 0},\"size\":${Core_int_at(v.clone(), "size") ?? 0},\"sha256\":${Core_quote(Core_text_at(v.clone(), "sha256") ?? "")},\"blob_key\":${Core_quote(Core_text_at(v.clone(), "blob_key") ?? "")},\"filename\":${Core_quote(Core_text_at(v, "filename") ?? "")}"
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, "", origin, extra)
+        return Core_call("release_upsert", args, origin, now_ms)?
     }
     if path == "/api/_inside/events" {
         if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }

@@ -49,6 +49,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 						"worker.js": { type: "esm", contents: rootJs },
 						"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
+						"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
 						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
 						"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
@@ -1791,6 +1792,70 @@ section("FCM-1 real OAuth JWT signature, cache refresh near expiry and failure k
 		assert.equal(r.status, 200, r.text);
 		assert.equal(tokenCalls, 3);
 		assert.deepEqual(fcmTokens, ["Bearer tok-2", "Bearer tok-2", "Bearer tok-3"]);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("REL-1 direct multipart release upload streams around Blood memory up to 200MB", async () => {
+	const { mf, call } = await start();
+	try {
+		const keyH = { "x-release-key": "test-release-key" };
+		// Old endpoint still serves small files that fit.
+		let r = await uploadRelease(call, { version: "0.1.10", version_code: 10, data: Buffer.from("small-apk") });
+		assert.equal(r.status, 201, r.text);
+		// Direct upload rejects a bad key and an oversized declared size.
+		r = await call("POST", "/api/releases/direct/init", { platform: "android", version: "0.2.0", version_code: 200, size: 10 }, { headers: { "x-release-key": "wrong" } });
+		assert.equal(r.status, 401, r.text);
+		r = await call("POST", "/api/releases/direct/init", { platform: "android", version: "0.2.0", version_code: 200, size: 200 * 1024 * 1024 + 1 }, { headers: keyH });
+		assert.equal(r.status, 400, r.text);
+		r = await call("POST", "/api/releases/direct/init", { platform: "windows", version: "0.2.0", version_code: 200, size: 10 }, { headers: keyH });
+		assert.equal(r.status, 400, r.text);
+		const firstPart = Buffer.alloc(5 * 1024 * 1024, 7);
+		const bytes = Buffer.concat([firstPart, Buffer.alloc(100, 9)]);
+		const wantSha = crypto.createHash("sha256").update(bytes).digest("hex");
+		r = await call("POST", "/api/releases/direct/init", { platform: "android", version: "0.2.0", version_code: 200, size: bytes.length }, { headers: keyH });
+		assert.equal(r.status, 201, r.text);
+		const { upload_id, key, part_size } = r.json;
+		assert.equal(key, "releases/android/vchat-0.2.0.apk");
+		assert.equal(part_size, 16 * 1024 * 1024);
+		const parts = [];
+		const chunks = [firstPart, bytes.subarray(firstPart.length)];
+		for (let i = 0; i < chunks.length; i++) {
+			const chunk = chunks[i];
+			const pr = await call("PUT", `/api/releases/direct/part?key=${encodeURIComponent(key)}&upload_id=${encodeURIComponent(upload_id)}&part=${i + 1}`, undefined, { raw: chunk, headers: { ...keyH, "content-type": "application/octet-stream" } });
+			assert.equal(pr.status, 200, pr.text);
+			assert.ok(pr.json.etag);
+			parts.push({ partNumber: pr.json.partNumber, etag: pr.json.etag });
+		}
+		r = await call("POST", "/api/releases/direct/complete", { platform: "android", version: "0.2.0", version_code: 200, size: bytes.length, upload_id, parts }, { headers: keyH });
+		assert.equal(r.status, 201, r.text);
+		assert.deepEqual(r.json, { version: "0.2.0", sha256: wantSha });
+		const bucket = await mf.getR2Bucket("FILES");
+		const obj = await bucket.get(key);
+		assert.ok(obj, "release bytes missing");
+		assert.deepEqual(Buffer.from(await obj.arrayBuffer()), bytes);
+		assert.equal((await query(call, "SELECT sha256, size, filename FROM releases_release WHERE platform='android' AND version='0.2.0'"))[0].sha256, wantSha);
+		// Real upload is served by the existing download route.
+		await call("POST", "/api/_test/exec", { sql: "INSERT OR IGNORE INTO releases_downloadlink (user_id, token, created_at) VALUES (1, 'tok-rel', '2026-01-01T00:00:00.000000+00:00')" });
+		await call("POST", "/api/_test/exec", { sql: "INSERT OR IGNORE INTO accounts (id, username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined) VALUES (1, 'reluser', 'reluser', 'R', '', 'R', '', '', 1, 0, 0, '2026-01-01T00:00:00.000000+00:00')" });
+		await call("POST", "/api/_test/exec", { sql: "INSERT OR IGNORE INTO releases_downloadlink (user_id, token, created_at) VALUES (1, 'tok-rel', '2026-01-01T00:00:00.000000+00:00')" });
+		r = await call("GET", "/dl/tok-rel/vchat-0.2.0.apk");
+		assert.equal(r.status, 302, r.text);
+		const dl = await mf.dispatchFetch(r.headers.get("location"));
+		assert.equal(dl.status, 200);
+		assert.deepEqual(Buffer.from(await dl.arrayBuffer()), bytes);
+		// Complete with a mismatched size refuses and leaves no row for another version.
+		r = await call("POST", "/api/releases/direct/init", { platform: "macos", version: "0.2.1", version_code: 201, size: 5, filename: "vChat-0.2.1.dmg" }, { headers: keyH });
+		assert.equal(r.status, 201, r.text);
+		const u2 = r.json;
+		const pr = await call("PUT", `/api/releases/direct/part?key=${encodeURIComponent(u2.key)}&upload_id=${encodeURIComponent(u2.upload_id)}&part=1`, undefined, { raw: Buffer.alloc(5 * 1024 * 1024, 1), headers: { ...keyH, "content-type": "application/octet-stream" } });
+		assert.equal(pr.status, 200, pr.text);
+		r = await call("POST", "/api/releases/direct/complete", { platform: "macos", version: "0.2.1", version_code: 201, size: 6, filename: "vChat-0.2.1.dmg", upload_id: u2.upload_id, parts: [{ partNumber: 1, etag: pr.json.etag }] }, { headers: keyH });
+		assert.equal(r.status, 400, r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.2.1'"))[0].n, 0);
+		// The internal record route still refuses an outside header.
+		r = await call("POST", "/api/_inside/release", { platform: "android", version: "x", version_code: 1, size: 1, sha256: "a".repeat(64), blob_key: "releases/android/x", filename: "x" }, { headers: { "x-vchat-inside": "test-signing-key-0123456789abcdef0123456789abcdef" } });
+		assert.equal(r.status, 404, r.text);
 	} finally { await mf.dispose(); }
 });
 
