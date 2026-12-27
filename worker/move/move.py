@@ -5,6 +5,7 @@ Subcommands:
   export    consistent REPEATABLE READ snapshot of old Postgres
   copy      --phase live|final: copy old bucket objects to new R2 with SHA-256 checks
   load      --mapping FILE: idempotent batch load into the new object's load routes
+  reset     give up a started load, so that a newer export can be loaded (only before finalize)
   verify    full verification against live OLD DB/bucket and new object/bucket
   finalize  run full verify itself, then atomically open the new app
   status    read load/finalize/closed status (allowed after finalize)
@@ -485,6 +486,16 @@ def cmd_load(args, paths):
             log(f"load {table}: {idx}/{source_rows} (inserted={res.get('inserted')}, skipped={res.get('skipped')})")
         progress["tables"][table] = {"done": True, "index": idx, "after": after}
         save_progress()
+
+
+def cmd_reset(args, paths):
+    check_not_finalized()
+    st, js, txt = http_json("POST", "/api/_load/reset", {}, {"x-load-key": load_key()})
+    if st != 200 or not isinstance(js, dict) or js.get("reset") is not True:
+        raise MoveError(f"reset failed: HTTP {st} {txt[:300]}")
+    # The object is empty again, so local progress of the given-up load no longer holds.
+    paths["progress"].unlink(missing_ok=True)
+    log("reset: the started load is given up and the object is empty; the app stays closed")
 
 
 def object_digest(table):
@@ -1232,6 +1243,8 @@ def main(argv=None):
             cmd_verify(args, paths)
         elif cmd == "finalize":
             cmd_finalize(args, paths)
+        elif cmd == "reset":
+            cmd_reset(args, paths)
         elif cmd == "status":
             cmd_status(args, paths)
         elif cmd == "close":

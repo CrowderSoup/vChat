@@ -120,6 +120,9 @@ the freeze window).
 
 ## Go-back point
 
+- **Load a newer export after a load was started:** `... move.py reset --state "$STATE"`, then `export`,
+  `copy --phase final` and `load` again. The object is emptied and stays closed. Refused for good once
+  the move is finalized, also after `close`; there is no force option.
 - **Undo a close without going back:** `... move.py reopen --state "$STATE"` clears the closed
   flag inside the object (idempotent). While closed, the object refuses every write except the
   explicit load/move/dump/verify/health/close/reopen operations; alarms, sockets, push claiming

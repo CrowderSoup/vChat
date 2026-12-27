@@ -598,6 +598,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
                 "INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES (%s, %s, NOW(), %s)",
                 (new_id, len(data), str(alice_id)),
             )
+            conn.execute("UPDATE users_user SET last_name = 'Changed' WHERE username = 'synthetic'")
             conn.commit()
         self.changed_key = key
         self.new_blob_id = new_id
@@ -926,7 +927,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         assert self.message_bodies(self.cli_run("erin", base, "sync")).count("second-move-alice-to-erin") == 1
         self.cli_run("temp", base, "sync", ok=False)
         # No force: forward commands refuse on the finalized new object.
-        for cmd in (["verify"], ["finalize"], ["load", "--mapping", str(mapping2)], ["copy", "--phase", "final"]):
+        for cmd in (["reset"], ["verify"], ["finalize"], ["load", "--mapping", str(mapping2)], ["copy", "--phase", "final"]):
             rr = self.run_move(self.worker_c, state_c, *cmd, check=False)
             assert rr.returncode != 0 and "finalized" in rr.stderr, (cmd, rr.returncode, rr.stderr)
         self.checks.append("second forward move verified/finalized and all active devices (5 + extra + newbie) chatted again; revoked device still refused")
@@ -947,6 +948,7 @@ def main():
         r.step("freeze old server (stop Django)", r.stop_django)
         r.step("export schema guard (unexpected missing column/table refused)", r.schema_guard)
         r.step("move export (final)", lambda: r.run_move(r.worker_a, state, "export"))
+        r.step("move load of the live export (given up later)", lambda: r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path)))
         r.step("move copy --phase final", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "final"))
         inv = json.loads((state / "bucket.json").read_text())
         changed_phase = [k for k, v in inv["objects"].items() if v.get("phase") == "final"]
@@ -957,6 +959,11 @@ def main():
         r.step("public app is still closed before finalize", lambda: r.verify_http_closed(r.worker_a))
         r.step("move verify (old DB+bucket vs new)", lambda: r.run_move(r.worker_a, state, "verify"))
         r.checks.append("verify passed before finalize against live old DB and both buckets")
+        res = r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path), check=False)
+        assert res.returncode != 0 and "differs" in res.stderr, res.stderr[-600:]
+        r.step("move reset (a newer export replaces a started load)", lambda: r.run_move(r.worker_a, state, "reset"))
+        assert not (state / "load_progress.json").exists()
+        r.checks.append("a newer export is refused over a started load until reset gives that load up")
 
         state_b = r.tmp / "state-b"
         r.step("start new Worker B for tamper refusal tests", lambda: setattr(r, "worker_b", r.start_harness("b")))

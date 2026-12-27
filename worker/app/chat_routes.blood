@@ -451,6 +451,12 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
         return Core_call("ops_service_close", args, origin, now_ms)?
     }
+    if path == "/api/_load/reset" {
+        if method != "POST" { return Core_405("POST") }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
+        let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        return Core_call("load_reset", args, origin, now_ms)?
+    }
     if path == "/api/_load/reopen" {
         if method != "POST" { return Core_405("POST") }
         if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }

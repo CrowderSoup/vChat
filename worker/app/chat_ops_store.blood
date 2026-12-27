@@ -529,6 +529,7 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     }
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
     if op == "load_step" { return Load_step(o, args)? }
+    if op == "load_reset" { return Load_reset(o)? }
     if op == "load_link_email" { return Load_link_email(o, args)? }
     if op == "load_read_verify" { return Load_read_verify(o, args)? }
     if op == "load_finalize" { return Load_finalize(o, args)? }
@@ -657,6 +658,19 @@ pub fn Ops_apply_sequences(o: artery.Durable) -> i64 needs { artery.Storage } fa
         applied += 1
     }
     applied
+}
+
+/// Give up a started load so that a newer export can be loaded. Finalizing ends this for good:
+/// closing the app later doesn't undo it, so nothing people wrote can be emptied here.
+pub fn Load_reset(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+    if (fin.len() > 0 && fin[0].text("v") == "1") || Core_service_closed(o)? { return Core_json_err(409, "load finalized") }
+    // Rows that point at others go first.
+    for t in ["mls_envelope", "mls_delivery", "mls_groupmember", "mls_waiting", "mls_keypackage", "mls_group", "push_notice", "devices_devicelogin", "blobs_blob", "releases_downloadlink", "releases_release", "devices_device", "account_links", "account_no_link", "accounts", "source_sequences", "import_state"] {
+        let _ = o.exec("DELETE FROM $t", [])?
+    }
+    for t in Ops_seq_source_tables() { let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(t)])? }
+    Core_ok("{\"reset\":true}")
 }
 
 pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
