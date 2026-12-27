@@ -2402,6 +2402,92 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 });
 
 // ---------------------------------------------------------------------------
+section("FIX5 sign-in stores only verified emails and never another account's email", async () => {
+	const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const jwk = publicKey.export({ format: "jwk" });
+	jwk.kid = "k1"; jwk.alg = "RS256"; jwk.use = "sig";
+	const b64u = (x) => Buffer.from(x).toString("base64url");
+	let current = {};
+	let nonce = "";
+	const outbound = async (request) => {
+		const u = new URL(request.url);
+		if (u.hostname !== "id.example") return new Response("no", { status: 404 });
+		if (u.pathname === "/.well-known/openid-configuration") {
+			return Response.json({ issuer: "https://id.example", authorization_endpoint: "https://id.example/authorize", token_endpoint: "https://id.example/token", userinfo_endpoint: "https://id.example/userinfo", jwks_uri: "https://id.example/jwks.json" });
+		}
+		if (u.pathname === "/jwks.json") return Response.json({ keys: [jwk] });
+		if (u.pathname === "/token" && request.method === "POST") {
+			const form = new URLSearchParams(await request.text());
+			if (form.get("grant_type") !== "authorization_code" || form.get("code") !== "code-1" || !form.get("code_verifier")) return Response.json({ error: "bad" }, { status: 400 });
+			const now = Math.floor(Date.now() / 1000);
+			const head = b64u(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "k1" }));
+			const body = b64u(JSON.stringify({ iss: "https://id.example", aud: "vchat-client", iat: now, exp: now + 600, nonce, ...current }));
+			const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
+			return Response.json({ access_token: "access-1", token_type: "Bearer", id_token: `${head}.${body}.${sig}` });
+		}
+		if (u.pathname === "/userinfo") return Response.json(current);
+		return new Response("no", { status: 404 });
+	};
+	const { mf, call } = await start({
+		outbound,
+		envExtra: { OIDC_ISSUER: "https://id.example", OIDC_CLIENT_ID: "vchat-client", OIDC_CLIENT_SECRET: "secret" },
+	});
+	async function signIn(sub, claims) {
+		current = { sub, ...claims };
+		nonce = "";
+		let r = await call("GET", "/accounts/oidc/pocketid/login/?next=/");
+		assert.equal(r.status, 302, r.text);
+		const auth = new URL(r.headers.get("location"));
+		nonce = auth.searchParams.get("nonce");
+		const state = auth.searchParams.get("state");
+		const trip = cookieValue(r, "vchat_oidc_trip");
+		r = await call("GET", `/accounts/oidc/pocketid/login/callback/?code=code-1&state=${state}`, undefined, { headers: { cookie: `vchat_oidc_trip=${trip}` } });
+		return r;
+	}
+	try {
+		await seedUser(call, "victim", "Victim", "victim@example.com");
+		// New account with an unverified email keeps no email at all.
+		let r = await signIn("sub-new", { email: "new@example.com", email_verified: false, preferred_username: "newbie", given_name: "New" });
+		assert.equal(r.status, 302, r.text);
+		assert.equal(r.headers.get("location"), "/", r.text);
+		let row = await query(call, "SELECT id, email FROM accounts WHERE username='newbie'");
+		assert.equal(row.length, 1);
+		assert.equal(row[0].email, "");
+		// Even a later unverified sign-in cannot write an address, including someone else's.
+		r = await signIn("sub-new", { email: "victim@example.com", email_verified: false, preferred_username: "newbie", given_name: "New" });
+		assert.equal(r.status, 302, r.text);
+		row = await query(call, "SELECT email FROM accounts WHERE username='newbie'");
+		assert.equal(row[0].email, "");
+		// A verified unique email is kept.
+		r = await signIn("sub-new", { email: "newbie@example.com", email_verified: true, preferred_username: "newbie", given_name: "New" });
+		assert.equal(r.status, 302, r.text);
+		row = await query(call, "SELECT email FROM accounts WHERE username='newbie'");
+		assert.equal(row[0].email, "newbie@example.com");
+		// A verified email owned by another account never overwrites it.
+		r = await signIn("sub-new", { email: "victim@example.com", email_verified: true, preferred_username: "newbie", given_name: "New" });
+		assert.equal(r.status, 302, r.text);
+		row = await query(call, "SELECT email FROM accounts WHERE username='newbie'");
+		assert.equal(row[0].email, "newbie@example.com");
+		const victim = await query(call, "SELECT email FROM accounts WHERE username='victim'");
+		assert.equal(victim[0].email, "victim@example.com");
+		// An unverified email matching an existing account is refused, not a new empty duplicate.
+		const before = (await query(call, "SELECT count(*) AS n FROM accounts"))[0].n;
+		r = await signIn("sub-bad", { email: "victim@example.com", email_verified: false, preferred_username: "baddupe" });
+		assert.equal(r.status, 302);
+		assert.ok(r.headers.get("location").includes("login/error") || r.headers.get("location").includes("3rdparty"), r.headers.get("location"));
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, before);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts WHERE username='baddupe'"))[0].n, 0);
+		// A verified email matching one unlinked account links that account instead of creating a duplicate.
+		r = await signIn("sub-victim", { email: "victim@example.com", email_verified: true, preferred_username: "victim" });
+		assert.equal(r.status, 302, r.text);
+		assert.equal(r.headers.get("location"), "/", r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, before);
+		const link = await query(call, "SELECT account_id FROM account_links WHERE issuer='https://id.example' AND sub='sub-victim'");
+		assert.equal(link.length, 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 section("FIX4 secrets bindings and internal routes: 404 on empty/missing keys, constant time, no outside header", async () => {
 	const cfg = read("cloudflare.config.ts");
 	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "TEST_KEY"]) {

@@ -21,10 +21,23 @@ pub fn Web_ensure_username(o: artery.Durable, wanted: str, sub: str) -> str need
     base
 }
 
-pub fn Web_profile_update(o: artery.Durable, uid: i64, given: str, family: str, email: str) needs { artery.Storage } fails { artery.BindingError } {
+pub fn Web_email_owned_by_other(o: artery.Durable, uid: i64, email: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let e = Core_trim(email)
+    if e.len() == 0 { return false }
+    let rows = o.sql("SELECT id FROM accounts WHERE id != ? AND email != '' AND lower(email) = lower(?) LIMIT 1", [Core_i(uid), Core_t(e)])?
+    rows.len() > 0
+}
+
+/// Profile fields from sign-in: only a verified email is ever written, and never one another account has.
+pub fn Web_profile_update(o: artery.Durable, uid: i64, given: str, family: str, verified_email: str) needs { artery.Storage } fails { artery.BindingError } {
     if given.len() > 0 { let _ = o.exec("UPDATE accounts SET first_name = ? WHERE id = ?", [Core_t(Web_trim_len(given, 150)), Core_i(uid)])? }
     if family.len() > 0 { let _ = o.exec("UPDATE accounts SET last_name = ? WHERE id = ?", [Core_t(Web_trim_len(family, 150)), Core_i(uid)])? }
-    if email.len() > 0 { let _ = o.exec("UPDATE accounts SET email = ? WHERE id = ?", [Core_t(Web_trim_len(email, 150)), Core_i(uid)])? }
+    if verified_email.len() > 0 {
+        let e = Web_trim_len(verified_email, 150)
+        if e.len() > 0 && !Web_email_owned_by_other(o, uid, e.clone())? {
+            let _ = o.exec("UPDATE accounts SET email = ? WHERE id = ?", [Core_t(e), Core_i(uid)])?
+        }
+    }
 }
 
 pub fn Web_account_json(o: artery.Durable, uid: i64) -> (bool, str) needs { artery.Storage } fails { artery.BindingError } {
@@ -68,14 +81,13 @@ pub fn Web_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
         let username = Core_text_at(v, "username") ?? ""
         let given = Core_text_at(v, "given_name") ?? ""
         let family = Core_text_at(v, "family_name") ?? ""
-        let email_raw = Core_text_at(v, "email_raw") ?? ""
         let now_s = Core_arg_text(args, "now")
         if issuer.len() == 0 || sub.len() == 0 { return Core_json_err(400, "bad sign-in") }
         let linked = o.sql("SELECT a.id, a.is_active FROM account_links l JOIN accounts a ON a.id = l.account_id WHERE l.issuer = ? AND l.sub = ? LIMIT 1", [Core_t(issuer.clone()), Core_t(sub.clone())])?
         if linked.len() > 0 {
             let uid = linked[0].int("id")
             if linked[0].int("is_active") != 1 { return Core_json_err(403, "locked") }
-            Web_profile_update(o, uid, given, family, email_raw)?
+            Web_profile_update(o, uid, given, family, verified.clone())?
             let (_, body) = Web_account_json(o, uid)?
             return Core_ok(body)
         }
@@ -93,7 +105,7 @@ pub fn Web_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
                 let already = o.sql("SELECT sub FROM account_links WHERE issuer = ? AND account_id = ? LIMIT 1", [Core_t(issuer.clone()), Core_i(uid)])?
                 if already.len() > 0 { return Core_json_err(409, "email_linked_other") }
                 let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(issuer.clone()), Core_t(sub.clone()), Core_i(uid)])?
-                Web_profile_update(o, uid, given, family, email_raw)?
+                Web_profile_update(o, uid, given, family, verified.clone())?
                 let (_, body) = Web_account_json(o, uid)?
                 return Core_ok(body)
             }
@@ -104,9 +116,17 @@ pub fn Web_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
                 if e.len() > 0 && Core_lower(e) == Core_lower(unverified.clone()) { return Core_json_err(409, "email_unverified") }
             }
         }
-        // Create a new account for an unknown verified/unverified sign-in.
+        // Create a new account for an unknown sign-in; keep only a verified email no one else has.
         let uname = Web_ensure_username(o, username, sub.clone())?
-        let email = if email_raw.len() > 0 { Core_trim(email_raw) } else if verified.len() > 0 { Core_trim(verified) } else { Core_trim(unverified) }
+        let email = ""
+        if verified.len() > 0 {
+            let ve = Core_trim(verified.clone())
+            if ve.len() > 0 {
+                let owned = o.sql("SELECT id FROM accounts WHERE email != '' AND lower(email) = lower(?) LIMIT 1", [Core_t(ve.clone())])?
+                if owned.len() > 0 { return Core_json_err(409, "email_taken") }
+                email = Web_trim_len(ve, 150)
+            }
+        }
         let first = Web_trim_len(given, 150)
         let last = Web_trim_len(family, 150)
         let display: str = if first.len() > 0 { first.clone() } else { uname.clone() }

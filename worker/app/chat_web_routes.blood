@@ -138,7 +138,7 @@ pub fn Web_oidc_callback(req: artery.Request, origin: str, now_s: str, now_sec: 
         artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } },
     }
     let claims = vsuite.claims_of(sub.clone(), userinfo)
-    let sign_body = "{\"issuer\":${vsuite.quoted(issuer.clone())},\"sub\":${vsuite.quoted(sub.clone())},\"verified_email\":${vsuite.quoted(claims.email)},\"unverified_email\":${vsuite.quoted(claims.email_raw)},\"username\":${vsuite.quoted(claims.username)},\"name\":${vsuite.quoted(claims.name)},\"given_name\":${vsuite.quoted(claims.given_name)},\"family_name\":${vsuite.quoted(claims.family_name)},\"email_raw\":${vsuite.quoted(claims.email_raw)}}"
+    let sign_body = "{\"issuer\":${vsuite.quoted(issuer.clone())},\"sub\":${vsuite.quoted(sub.clone())},\"verified_email\":${vsuite.quoted(claims.email)},\"unverified_email\":${vsuite.quoted(claims.email_raw)},\"username\":${vsuite.quoted(claims.username)},\"name\":${vsuite.quoted(claims.name)},\"given_name\":${vsuite.quoted(claims.given_name)},\"family_name\":${vsuite.quoted(claims.family_name)}}"
     let (st, sb) = Web_store_call("web_sign_in", "", sign_body, origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
     if st != 200 { return err_redirect }
     let Some(sv) = Core_parse(sb) else { return err_redirect }
