@@ -1,72 +1,82 @@
-"""Export old vChat Postgres tables and every sequence for the repeatable load.
+"""Consistent snapshot export of the old vChat Postgres database.
 
-Usage: uv run python ../worker/move/export_postgres.py OUT_DIR
-Reads DATABASE_URL (never production credentials in this repo). Each table is NDJSON in
-the object's column order plus its row count and SHA-256 digest; sequences.ndjson has
-name, last_value and is_called for every sequence in the database (pg_class relkind='S').
+Every read happens inside one REPEATABLE READ READ ONLY transaction. The export
+emits NDJSON in the new object's column order, row counts and the same chained
+SHA-256 table digest the object verifies, plus every Postgres sequence.
+
+Missing tables or columns fail loudly. The only expected old-schema gap is
+push_notice.timer_id (an object-only column), which is written as null.
 """
+from __future__ import annotations
+
 import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
 
+# Logical object table -> (columns in object order, primary key columns, columns holding bytes, column types)
 SPECS = {
-    "accounts": ("id,username,handle_fold,first_name,last_name,display_name,email,password,is_active,is_staff,is_superuser,date_joined,last_login", "id", set()),
-    "account_links": ("issuer,sub,account_id", "issuer,sub", set()),
-    "devices_device": ("id,user_id,name,platform,token_hash,created_at,last_seen_at,revoked_at,fcm_token,fcm_token_updated_at,signature_key,approved_at,idle_hours", "id", {"signature_key"}),
-    "devices_devicelogin": ("id,device_code_hash,user_code,name,platform,status,created_at,expires_at,approved_by_id,device_id,idle_hours", "id", set()),
-    "mls_waiting": ("id,created_at,waiter_id,target_id", "id", set()),
-    "mls_keypackage": ("id,device_id,data,last_resort,created_at", "id", {"data"}),
-    "mls_group": ("id,epoch,created_by_id,created_at", "id", set()),
-    "mls_groupmember": ("id,group_id,device_id", "id", set()),
-    "mls_delivery": ("id,group_id,message_id,sender_id,waiting,reached,delivered_at,created_at", "id", set()),
-    "mls_envelope": ("id,recipient_id,group_id,kind,epoch,sender_id,data,delivery_id,created_at", "id", {"data"}),
-    "blobs_blob": ("id,size,created_at,uploader_id", "id", set()),
-    "releases_release": ("id,platform,version,version_code,size,sha256,blob_key,created_at,filename", "id", set()),
-    "releases_downloadlink": ("id,user_id,token,created_at", "id", set()),
-    "push_notice": ("id,device_id,title,body,created_at,claimed_at,timer_id", "id", set()),
+    "accounts": ("id,username,handle_fold,first_name,last_name,display_name,email,password,is_active,is_staff,is_superuser,date_joined,last_login", "id", set(), "i,s,s,s,s,s,s,s,i,i,i,s,S"),
+    "account_links": ("issuer,sub,account_id", "issuer,sub", set(), "s,s,i"),
+    "devices_device": ("id,user_id,name,platform,token_hash,created_at,last_seen_at,revoked_at,fcm_token,fcm_token_updated_at,signature_key,approved_at,idle_hours", "id", {"signature_key"}, "s,i,s,s,s,s,S,S,s,S,B,S,I"),
+    "devices_devicelogin": ("id,device_code_hash,user_code,name,platform,status,created_at,expires_at,approved_by_id,device_id,idle_hours", "id", set(), "i,s,s,s,s,s,s,s,I,S,I"),
+    "mls_waiting": ("id,created_at,waiter_id,target_id", "id", set(), "i,s,i,i"),
+    "mls_keypackage": ("id,device_id,data,last_resort,created_at", "id", {"data"}, "i,s,b,i,s"),
+    "mls_group": ("id,epoch,created_by_id,created_at", "id", set(), "s,i,S,s"),
+    "mls_groupmember": ("id,group_id,device_id", "id", set(), "i,s,s"),
+    "mls_delivery": ("id,group_id,message_id,sender_id,waiting,reached,delivered_at,created_at", "id", set(), "i,s,s,i,s,i,S,s"),
+    "mls_envelope": ("id,recipient_id,group_id,kind,epoch,sender_id,data,delivery_id,created_at", "id", {"data"}, "i,s,s,s,i,S,b,I,s"),
+    "blobs_blob": ("id,size,created_at,uploader_id", "id", set(), "s,i,s,S"),
+    "releases_release": ("id,platform,version,version_code,size,sha256,blob_key,created_at,filename", "id", set(), "i,s,s,i,i,s,s,s,s"),
+    "releases_downloadlink": ("id,user_id,token,created_at", "id", set(), "i,i,s,s"),
+    "push_notice": ("id,device_id,title,body,created_at,claimed_at,timer_id", "id", set(), "i,s,s,s,s,S,I"),
+    "sequences": ("name,last_value,is_called", "name", set(), "s,i,i"),
 }
-COL_TYPES = {
-    "accounts": "i,s,s,s,s,s,s,s,i,i,i,s,S",
-    "account_links": "s,s,i",
-    "devices_device": "s,i,s,s,s,s,S,S,s,S,B,S,I",
-    "devices_devicelogin": "i,s,s,s,s,s,s,s,I,S,I",
-    "mls_waiting": "i,s,i,i",
-    "mls_keypackage": "i,s,b,i,s",
-    "mls_group": "s,i,S,s",
-    "mls_groupmember": "i,s,s",
-    "mls_delivery": "i,s,s,i,s,i,S,s",
-    "mls_envelope": "i,s,s,s,i,S,b,I,s",
-    "blobs_blob": "s,i,s,S",
-    "releases_release": "i,s,s,i,i,s,s,s,s",
-    "releases_downloadlink": "i,i,s,s",
-    "push_notice": "i,s,s,s,s,S,I",
-    "sequences": "s,i,i",
-}
+
+# Load/verify order from port/DATA.md (account_links is built from the reviewed mapping).
+ORDER = [
+    "accounts", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage",
+    "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob",
+    "releases_release", "releases_downloadlink", "push_notice",
+]
+
+# Only these old-schema gaps are tolerated; everything else missing is an error.
+EXPECTED_MISSING_COLUMNS = {("push_notice", "timer_id")}
+
+OLD_TABLE = {t: t for t in ORDER}
+OLD_TABLE["accounts"] = "users_user"
 
 
 def spec_pairs(table):
-    cols = SPECS[table][0].split(",") if table in SPECS else ["name", "last_value", "is_called"]
-    kinds = COL_TYPES[table].split(",")
+    cols = SPECS[table][0].split(",")
+    kinds = SPECS[table][3].split(",")
     return list(zip(cols, kinds))
-
-
-ORDER = ["accounts", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice"]
 
 
 def canon_value(v, kind):
     if v is None:
         return "N"
-    if kind in ("i", "I"):
+    if kind in ("i", "I", "b", "B"):
+        if kind in ("b", "B"):
+            if isinstance(v, str):
+                return "B" + v
+            return "B" + base64.b64encode(bytes(v)).decode("ascii")
         return f"I{int(v)}"
-    if kind in ("b", "B"):
-        raw = bytes(v) if not isinstance(v, str) else bytes.fromhex(v)
-        return "B" + base64.b64encode(raw).decode("ascii")
-    text = str(v)
+    if isinstance(v, bool):
+        text = "true" if v else "false"
+    elif isinstance(v, (list, dict)):
+        text = json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+    elif hasattr(v, "isoformat"):
+        text = v.isoformat()
+    else:
+        text = str(v)
     return f"S{len(text.encode('utf-8'))}:{text}"
 
 
@@ -79,7 +89,7 @@ def table_digest(rows, spec_cols):
     for i in range(0, len(rows), 50):
         page = "".join(canon_row(r, spec_cols) + "\n" for r in rows[i:i + 50])
         h = hashlib.sha256(h + page.encode("utf-8")).digest()
-    return h.hexdigest()
+    return h.hex()
 
 
 def value_json(v, col, blobs):
@@ -96,64 +106,258 @@ def value_json(v, col, blobs):
     if col in blobs:
         return json.dumps(base64.b64encode(bytes(v)).decode("ascii"), ensure_ascii=False)
     if isinstance(v, (list, dict)):
-        return json.dumps(json.dumps(v, separators=(",", ":")), ensure_ascii=False)
+        return json.dumps(json.dumps(v, separators=(",", ":"), ensure_ascii=False), ensure_ascii=False)
     return json.dumps(str(v), ensure_ascii=False)
 
 
-def main():
-    out = Path(sys.argv[1])
-    out.mkdir(parents=True, exist_ok=True)
-    manifest = {"tables": {}, "sequences": ""}
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        with conn.cursor() as cur:
-            # Every Postgres sequence, including empty/unused ones, with last_value and is_called.
-            cur.execute("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
-            names = [r[0] for r in cur.fetchall()]
-            seq_lines = []
-            valid = []
-            for name in names:
-                cur.execute(f'SELECT last_value, is_called FROM "{name}"')
-                last_value, is_called = cur.fetchone()
-                row = {"name": name, "last_value": int(last_value), "is_called": 1 if is_called else 0}
-                seq_lines.append(json.dumps(row, separators=(",", ":")))
-                valid.append(row)
-            seq_path = out / "sequences.ndjson"
-            seq_text = "\n".join(seq_lines) + ("\n" if seq_lines else "")
-            seq_path.write_text(seq_text)
-            seq_digest = table_digest(valid, spec_pairs("sequences"))
-            manifest["sequences"] = seq_digest
-            manifest["sequence_rows"] = len(valid)
-            manifest["tables"]["sequences"] = {"rows": len(valid), "sha256": seq_digest}
-            for table in ORDER:
-                cols, pk, blobs = SPECS[table]
-                colnames = cols.split(",")
-                # Old schema lacks a few vChat-only columns; select only columns that exist.
-                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name = %s", (table,))
-                have = {r[0] for r in cur.fetchall()}
-                present = [c for c in colnames if c in have]
-                if not present:
-                    manifest["tables"][table] = {"rows": 0, "sha256": table_digest([], spec_pairs(table)), "missing": True}
-                    (out / f"{table}.ndjson").write_text("")
+class Snapshot:
+    """One REPEATABLE READ READ ONLY Postgres transaction."""
+
+    def __init__(self, database_url):
+        self.database_url = database_url
+        self.conn = None
+        self.cur = None
+        self.plan = {}
+
+    def __enter__(self):
+        self.conn = psycopg.connect(self.database_url, autocommit=False)
+        self.conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        self.conn.read_only = True
+        self.cur = self.conn.cursor()
+        self.cur.execute("SHOW transaction_isolation")
+        level = self.cur.fetchone()[0]
+        if str(level).lower().replace("_", " ") != "repeatable read":
+            raise RuntimeError(f"Postgres transaction is {level!r}, expected REPEATABLE READ")
+        self.plan = self._inspect_schema()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self.conn is not None:
+                self.conn.rollback()
+        finally:
+            if self.conn is not None:
+                self.conn.close()
+        return False
+
+    def _tables(self):
+        self.cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()")
+        return {r[0] for r in self.cur.fetchall()}
+
+    def _columns(self, table):
+        self.cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = %s",
+            (table,),
+        )
+        return {r[0] for r in self.cur.fetchall()}
+
+    def _inspect_schema(self):
+        tables = self._tables()
+        plan = {}
+        for table in ORDER:
+            spec_cols = SPECS[table][0].split(",")
+            if table == "accounts":
+                if "accounts" in tables:
+                    have = self._columns("accounts")
+                    missing = set(spec_cols) - have
+                    if missing:
+                        raise RuntimeError(f"source table accounts is missing columns: {', '.join(sorted(missing))}")
+                    plan[table] = {"source": "accounts", "columns": spec_cols, "derived": set(), "fill": {}}
+                else:
+                    if "users_user" not in tables:
+                        raise RuntimeError("source table users_user (or accounts) is missing")
+                    have = self._columns("users_user")
+                    required = ["id", "username", "first_name", "last_name", "email", "password", "is_active", "is_staff", "is_superuser", "date_joined", "last_login"]
+                    missing = set(required) - have
+                    if missing:
+                        raise RuntimeError(f"source table users_user is missing columns: {', '.join(sorted(missing))}")
+                    plan[table] = {"source": "users_user", "columns": required, "derived": {"handle_fold", "display_name"}, "fill": {"handle_fold": None, "display_name": None}}
+                continue
+            source = OLD_TABLE[table]
+            if source not in tables:
+                if table in ("account_links", "account_no_link"):
                     continue
-                pkcols = [c.strip() for c in pk.split(",") if c.strip() in have]
-                order = ", ".join(f'"{c}"' for c in pkcols) if pkcols else "1"
-                cur.execute(f'SELECT {", ".join(chr(34)+c+chr(34) for c in present)} FROM "{table}" ORDER BY {order}')
-                lines = []
-                canon_rows = []
-                for dbrow in cur:
-                    rowd = dict(zip(present, dbrow))
-                    canon_rows.append({c: rowd.get(c) for c, _ in spec_pairs(table)})
-                    # Missing source columns become null so rows fit the object's expected columns.
-                    pairs = []
-                    for c in colnames:
-                        v = rowd.get(c)
-                        pairs.append(f'"{c}":{value_json(v, c, blobs)}')
-                    lines.append("{" + ",".join(pairs) + "}")
-                text = "\n".join(lines) + ("\n" if lines else "")
-                (out / f"{table}.ndjson").write_text(text)
-                manifest["tables"][table] = {"rows": len(lines), "sha256": table_digest(canon_rows, spec_pairs(table))}
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"exported {len(manifest['tables'])} tables and sequences to {out}")
+                raise RuntimeError(f"source table {source} is missing")
+            have = self._columns(source)
+            missing = set(spec_cols) - have
+            unexpected = {m for m in missing if (table, m) not in EXPECTED_MISSING_COLUMNS}
+            if unexpected:
+                raise RuntimeError(f"source table {source} is missing columns: {', '.join(sorted(unexpected))}")
+            plan[table] = {
+                "source": source,
+                "columns": [c for c in spec_cols if c not in missing],
+                "derived": set(),
+                "fill": {m: None for m in missing},
+            }
+        return plan
+
+    def _row_dict(self, table, row):
+        info = self.plan[table]
+        if isinstance(row, dict):
+            raw = row
+        else:
+            raw = dict(zip(info["columns"], row))
+        if table == "accounts" and info["source"] == "users_user":
+            username = raw.get("username") or ""
+            raw["handle_fold"] = username.lower()
+            raw["display_name"] = raw.get("first_name") or username
+        for col, val in info["fill"].items():
+            if col not in raw:
+                raw[col] = val
+        return raw
+
+    def _select_sql(self, table):
+        info = self.plan[table]
+        cols = info["columns"]
+        pk = [c.strip() for c in SPECS[table][1].split(",")]
+        order = ", ".join('"' + c + '"' for c in pk)
+        select_cols = ", ".join('"' + c + '"' for c in cols)
+        source = info["source"]
+        return f'SELECT {select_cols} FROM "{source}" ORDER BY {order}'
+
+    def iter_rows(self, table):
+        if table not in self.plan:
+            raise RuntimeError(f"table {table} is not in source snapshot")
+        info = self.plan[table]
+        sql = self._select_sql(table)
+        # A named server-side cursor bounds memory for large tables like envelopes.
+        name = f"vchat_export_{table}_{os.getpid()}"
+        c = self.conn.cursor(name=name)
+        try:
+            c.itersize = 500
+            c.execute(sql)
+            for row in c:
+                yield self._row_dict(table, row)
+        finally:
+            c.close()
+
+    def table_digest(self, table):
+        spec = spec_pairs(table)
+        h = hashlib.sha256(b"").digest()
+        block = []
+        count = 0
+
+        def flush():
+            nonlocal h, block
+            if not block:
+                return
+            page = "".join(canon_row(r, spec) + "\n" for r in block)
+            h = hashlib.sha256(h + page.encode("utf-8")).digest()
+            block = []
+
+        for rowd in self.iter_rows(table):
+            block.append({c: rowd.get(c) for c, _ in spec})
+            count += 1
+            if len(block) == 50:
+                flush()
+        flush()
+        return count, h.hex()
+
+    def sequences(self):
+        self.cur.execute("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
+        names = [r[0] for r in self.cur.fetchall()]
+        rows = []
+        for name in names:
+            self.cur.execute(f'SELECT last_value, is_called FROM "{name}"')
+            last_value, is_called = self.cur.fetchone()
+            rows.append({"name": name, "last_value": int(last_value), "is_called": 1 if is_called else 0})
+        return rows
+
+    def blob_rows(self):
+        if "blobs_blob" not in self.plan:
+            return []
+        self.cur.execute("SELECT id, size FROM blobs_blob ORDER BY id")
+        return [{"id": str(r[0]), "size": int(r[1])} for r in self.cur.fetchall()]
+
+    def release_rows(self):
+        if "releases_release" not in self.plan:
+            return []
+        self.cur.execute("SELECT blob_key, size, sha256, filename FROM releases_release ORDER BY id")
+        return [
+            {"blob_key": str(r[0]), "size": int(r[1]), "sha256": str(r[2]), "filename": str(r[3])}
+            for r in self.cur.fetchall()
+        ]
+
+    def export_to(self, out_dir):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        manifest = {"format": 1, "tables": {}}
+
+        seqs = self.sequences()
+        seq_lines = [json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in seqs]
+        seq_text = "\n".join(seq_lines) + ("\n" if seq_lines else "")
+        (out / "sequences.ndjson").write_text(seq_text, encoding="utf-8")
+        seq_digest = table_digest(seqs, spec_pairs("sequences"))
+        manifest["sequences"] = seq_digest
+        manifest["sequence_rows"] = len(seqs)
+        manifest["tables"]["sequences"] = {"rows": len(seqs), "sha256": seq_digest}
+
+        for table in ORDER:
+            spec = spec_pairs(table)
+            info = self.plan[table]
+            cols = SPECS[table][0].split(",")
+            blobs = SPECS[table][2]
+            h = hashlib.sha256(b"").digest()
+            block = []
+            count = 0
+            path = out / f"{table}.ndjson"
+            with path.open("w", encoding="utf-8") as fh:
+                for rowd in self.iter_rows(table):
+                    line = "{" + ",".join(
+                        json.dumps(c) + ":" + value_json(rowd.get(c), c, blobs) for c in cols
+                    ) + "}"
+                    fh.write(line + "\n")
+                    block.append({c: rowd.get(c) for c, _ in spec})
+                    count += 1
+                    if len(block) == 50:
+                        page = "".join(canon_row(r, spec) + "\n" for r in block)
+                        h = hashlib.sha256(h + page.encode("utf-8")).digest()
+                        block = []
+                if block:
+                    page = "".join(canon_row(r, spec) + "\n" for r in block)
+                    h = hashlib.sha256(h + page.encode("utf-8")).digest()
+            manifest["tables"][table] = {"rows": count, "sha256": h.hex()}
+            _ = info
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return manifest
+
+
+def export_database(database_url, out_dir):
+    """Export into a temporary sibling directory, then replace out_dir atomically."""
+    out = Path(out_dir)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="." + out.name + ".tmp.", dir=str(out.parent)))
+    try:
+        with Snapshot(database_url) as snap:
+            manifest = snap.export_to(tmp)
+        if out.exists():
+            old = out.with_name("." + out.name + ".old." + str(os.getpid()))
+            try:
+                out.rename(old)
+                tmp.rename(out)
+                shutil.rmtree(old, ignore_errors=True)
+            except Exception:
+                if old.exists() and not out.exists():
+                    old.rename(out)
+                raise
+        else:
+            tmp.rename(out)
+        return manifest
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: export_postgres.py OUT_DIR", file=sys.stderr)
+        sys.exit(2)
+    db_url = os.environ.get("SOURCE_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not db_url:
+        print("set DATABASE_URL or SOURCE_DATABASE_URL", file=sys.stderr)
+        sys.exit(2)
+    manifest = export_database(db_url, sys.argv[1])
+    print(f"exported {len(manifest['tables'])} tables and sequences in one repeatable-read snapshot")
 
 
 if __name__ == "__main__":
