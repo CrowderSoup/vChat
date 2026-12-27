@@ -16,6 +16,7 @@ node worker/ops/vchat-ops.mjs link-account <handle> <issuer> <sub>
 node worker/ops/vchat-ops.mjs unlink-account <issuer> <sub>
 node worker/ops/vchat-ops.mjs list-groups
 node worker/ops/vchat-ops.mjs send-push <handle>
+node worker/ops/vchat-ops.mjs jobs   # per-job last success/failure time (also job-status, cron-status)
 VCHAT_CRON_KEY=... node worker/ops/vchat-ops.mjs prune|cleanup|export
 ```
 
@@ -23,4 +24,5 @@ This replaces the users/devices/device-login/groups admin pages and the
 `create_device`, `approve_device_login`, `send_test_push` and
 `prune_envelopes` server commands. `link-account` is also the hand link for
 an account moved with an explicit no-link mapping entry. Tests are in
-`worker/test.mjs` section `ADMIN-1`.
+`worker/test.mjs` section `ADMIN-1`; scheduled job reporting/status is in
+`SCHED-1` and cutover uses `worker/move/move.py` (`port/CUTOVER.md`).
