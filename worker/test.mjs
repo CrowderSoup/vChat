@@ -226,6 +226,23 @@ function cookieValue(res, name) {
 	return "";
 }
 
+
+function sequenceRows(overrides = {}) {
+	const base = {
+		users_user_id_seq: { last_value: 1, is_called: 0 },
+		devices_devicelogin_id_seq: { last_value: 1, is_called: 0 },
+		mls_groupmember_id_seq: { last_value: 1, is_called: 0 },
+		mls_keypackage_id_seq: { last_value: 1, is_called: 0 },
+		mls_envelope_id_seq: { last_value: 1, is_called: 0 },
+		mls_delivery_id_seq: { last_value: 1, is_called: 0 },
+		mls_waiting_id_seq: { last_value: 1, is_called: 0 },
+		push_notice_id_seq: { last_value: 1, is_called: 0 },
+		releases_release_id_seq: { last_value: 1, is_called: 0 },
+		releases_downloadlink_id_seq: { last_value: 1, is_called: 0 },
+	};
+	return Object.entries({ ...base, ...overrides }).map(([name, v]) => ({ name, last_value: v.last_value, is_called: v.is_called }));
+}
+
 const sections = [];
 const section = (name, fn) => sections.push([name, fn]);
 
@@ -1932,6 +1949,8 @@ section("D2 four accounts, mapping, empty emails, preserved devices, email linki
 			// loaded timestamps and keys are kept exactly
 			assert.equal((await query(call, "SELECT created_at FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].created_at, "2025-02-03T04:05:06.789012+00:00");
 			assert.equal((await query(call, "SELECT length(signature_key) AS n FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].n, 65);
+			r = await loadCall(call, "/api/_load/step", { table: "sequences", after: "", rows: sequenceRows({ users_user_id_seq: { last_value: 4, is_called: 1 } }) });
+			assert.equal(r.status, 200, r.text);
 			// verify and finalize; load steps then disabled; verification repeatable
 			r = await loadCall(call, "/api/_load/verify", { finalize: true });
 			assert.equal(r.status, 200, r.text);
@@ -2027,6 +2046,19 @@ section("D3 sequence seed, load verification failures and finalization", async (
 			blob_key: "releases/android/d3.apk", created_at: "2025-05-01T00:00:00.000000+00:00", filename: "d3.apk",
 		};
 		r = await loadCall(call, "/api/_load/step", { table: "releases_release", after: "", rows: [rel] });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "sequences", after: "", rows: sequenceRows({
+			users_user_id_seq: { last_value: 4, is_called: 1 },
+			devices_devicelogin_id_seq: { last_value: 1, is_called: 0 },
+			mls_groupmember_id_seq: { last_value: 2, is_called: 1 },
+			mls_keypackage_id_seq: { last_value: 1, is_called: 0 },
+			mls_envelope_id_seq: { last_value: 5000, is_called: 1 },
+			mls_delivery_id_seq: { last_value: 1, is_called: 0 },
+			mls_waiting_id_seq: { last_value: 1, is_called: 0 },
+			push_notice_id_seq: { last_value: 1, is_called: 0 },
+			releases_release_id_seq: { last_value: 1, is_called: 1 },
+			releases_downloadlink_id_seq: { last_value: 1, is_called: 0 },
+		}) });
 		assert.equal(r.status, 200, r.text);
 		// missing R2 release fails verification closed
 		r = await loadCall(call, "/api/_load/verify", { finalize: false });
@@ -2313,6 +2345,85 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 		await pump;
 		const envs = await sync(call, B.token, 0);
 		assert.equal(envs.status, 200);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("SEQ-1 source sequences continue old cursor after move and refuse missing/lower", async () => {
+	const { mf, call } = await start();
+	try {
+		const acct = (id, username, email) => ({
+			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+			email, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+			date_joined: "2025-01-01T00:00:00.000000+00:00", last_login: null,
+		});
+		const accounts = [acct(1, "a1", "a1@example.com"), acct(2, "a2", "a2@example.com"), acct(3, "a3", ""), acct(4, "a4", "")];
+		let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: accounts });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: accounts.map((a) => ({ issuer: "https://id.crowder.cloud", sub: `s${a.id}`, account_id: a.id })) });
+		assert.equal(r.status, 200, r.text);
+		const key = Buffer.alloc(65, 4).toString("base64");
+		const dev = (id, uid, token) => ({
+			id, user_id: uid, name: "D", platform: "cli", token_hash: sha(token),
+			created_at: "2025-02-03T04:05:06.000000+00:00", last_seen_at: null, revoked_at: null, fcm_token: "",
+			fcm_token_updated_at: null, signature_key: key, approved_at: null, idle_hours: null,
+		});
+		const sender = dev("44444444-4444-4444-8444-444444444441", 1, "vct_seq_sender");
+		const recipient = dev("44444444-4444-4444-8444-444444444442", 2, "vct_seq_recipient");
+		r = await loadCall(call, "/api/_load/step", { table: "devices_device", after: "", rows: [sender, recipient] });
+		assert.equal(r.status, 200, r.text);
+		const gid = b64("seq-group");
+		r = await loadCall(call, "/api/_load/step", { table: "mls_group", after: "", rows: [{ id: gid, epoch: 1, created_by_id: sender.id, created_at: "2025-03-01T00:00:00.000000+00:00" }] });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "mls_groupmember", after: "", rows: [
+			{ id: 1, group_id: gid, device_id: sender.id }, { id: 2, group_id: gid, device_id: recipient.id },
+		] });
+		assert.equal(r.status, 200, r.text);
+		// empty envelope table (newest rows already acknowledged/deleted) with cursor at 50000
+		r = await loadCall(call, "/api/_load/step", { table: "mls_envelope", after: "", rows: [] });
+		assert.equal(r.status, 200, r.text);
+		// missing sequences must stop verification and finalize
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("missing sequence for mls_envelope"), r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
+		// load source sequences at the end; mls_envelope last_value 50000 called
+		r = await loadCall(call, "/api/_load/step", { table: "sequences", after: "", rows: sequenceRows({
+			users_user_id_seq: { last_value: 4, is_called: 1 },
+			devices_devicelogin_id_seq: { last_value: 1, is_called: 0 },
+			mls_groupmember_id_seq: { last_value: 2, is_called: 1 },
+			mls_keypackage_id_seq: { last_value: 1, is_called: 0 },
+			mls_envelope_id_seq: { last_value: 50000, is_called: 1 },
+			mls_delivery_id_seq: { last_value: 1, is_called: 0 },
+			mls_waiting_id_seq: { last_value: 1, is_called: 0 },
+			push_notice_id_seq: { last_value: 1, is_called: 0 },
+			releases_release_id_seq: { last_value: 1, is_called: 0 },
+			releases_downloadlink_id_seq: { last_value: 1, is_called: 0 },
+		}) });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, "SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'"))[0].seq, 50000);
+		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
+		// a source sequence higher than sqlite_sequence is refused
+		await call("POST", "/api/_test/exec", { sql: "UPDATE source_sequences SET last_value=60000 WHERE name='mls_envelope_id_seq'" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("mls_envelope sequence 50000 below source 60000"), r.text);
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 409, r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE source_sequences SET last_value=50000 WHERE name='mls_envelope_id_seq'" });
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: true });
+		// device's cursor is 50000; no envelopes waiting. A new message must get id > 50000.
+		const empty = await sync(call, "vct_seq_recipient", 50000);
+		assert.equal(empty.status, 200);
+		assert.deepEqual(empty.json.envelopes, []);
+		r = await call("POST", "/api/groups/messages", { group_id: gid, epoch: 1, data: b64("after-move") }, { token: "vct_seq_sender" });
+		assert.equal(r.status, 200, r.text);
+		const got = await sync(call, "vct_seq_recipient", 50000);
+		assert.equal(got.status, 200, got.text);
+		assert.equal(got.json.envelopes.length, 1);
+		assert.ok(got.json.envelopes[0].id > 50000, `new envelope id ${got.json.envelopes[0].id}`);
 	} finally { await mf.dispose(); }
 });
 

@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 
@@ -240,6 +241,39 @@ await scenario("space, channels and mentions", async () => {
 	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
 	const event = r.lines.find((e) => e.event === "message");
 	assert.deepEqual(event.message.mentions, ["AveryQuinn"]);
+});
+
+await scenario("cursor 50000 after sequence-seeded move", async () => {
+	const { a, z } = await pair();
+	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
+	const chat = r.lines[0];
+	r = await a.run("send", chat.id, "before the move"); assert.equal(r.code, 0, r.stderr);
+	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
+	// Simulate the migrated object: all waiting envelopes acked/deleted, source sequence says 50000.
+	for (const sql of ["DELETE FROM mls_envelope", "DELETE FROM mls_delivery"]) {
+		const res = await fetch(base + "/api/_test/exec", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql }) });
+		assert.equal(res.status, 200, await res.text());
+	}
+	let res = await fetch(base + "/api/_load/step", {
+		method: "POST", headers: { "content-type": "application/json", "x-load-key": "test-load-key" },
+		body: JSON.stringify({ table: "sequences", after: "", rows: [{ name: "mls_envelope_id_seq", last_value: 50000, is_called: 1 }] }),
+	});
+	assert.equal(res.status, 200, await res.text());
+	// The recipient's local cursor is at 50000 (no waiting envelopes) while the server sequence is 50000.
+	const db = path.join(z.state, "vchat.db");
+	const local = new DatabaseSync(db);
+	local.prepare("INSERT INTO vchat_meta (key, value) VALUES ('cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(Buffer.from("50000"));
+	local.close();
+	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
+	// Send a new message; server assigns id 50001; the device asking after 50000 must receive it.
+	r = await a.run("send", chat.id, "after the move"); assert.equal(r.code, 0, r.stderr);
+	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
+	const got = r.lines.find((e) => e.event === "message" && e.message.body === "after the move");
+	assert.ok(got, JSON.stringify(r.lines));
+	// Server envelope id is strictly above the old cursor.
+	const q = await fetch(base + "/api/_test/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: "SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'" }) });
+	const seq = (await q.json())[0].seq;
+	assert.ok(seq > 50000, `sequence ${seq}`);
 });
 
 console.log(results.map((r) => r.join(" ")).join("\n"));

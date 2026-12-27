@@ -16,6 +16,7 @@ pub fn Ops_spec(table: str) -> (str, str) {
     if table == "releases_release" { return ("id:i,platform:s,version:s,version_code:i,size:i,sha256:s,blob_key:s,created_at:s,filename:s", "id") }
     if table == "releases_downloadlink" { return ("id:i,user_id:i,token:s,created_at:s", "id") }
     if table == "push_notice" { return ("id:i,device_id:s,title:s,body:s,created_at:s,claimed_at:S,timer_id:I", "id") }
+    if table == "sequences" { return ("name:s,last_value:i,is_called:i", "name") }
     ("", "")
 }
 
@@ -269,6 +270,46 @@ pub fn Load_state_upsert(o: artery.Durable, table: str, last_key: str, total: i6
     let _ = o.exec("INSERT INTO import_state (table_name,last_key,rows_loaded,source_rows,digest,done,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(table_name) DO UPDATE SET last_key=excluded.last_key,rows_loaded=excluded.rows_loaded,source_rows=excluded.source_rows,digest=excluded.digest,done=excluded.done,updated_at=excluded.updated_at", [Core_t(table), Core_t(last_key), Core_i(total), Core_i(mut_source), Core_t(mut_digest), Core_i(done), Core_t(now_s)])?
 }
 
+pub fn Ops_seq_table(name: str) -> str {
+    if name == "users_user_id_seq" || name == "accounts" { return "accounts" }
+    if name == "devices_devicelogin_id_seq" || name == "devices_devicelogin" { return "devices_devicelogin" }
+    if name == "mls_groupmember_id_seq" || name == "mls_groupmember" { return "mls_groupmember" }
+    if name == "mls_keypackage_id_seq" || name == "mls_keypackage" { return "mls_keypackage" }
+    if name == "mls_envelope_id_seq" || name == "mls_envelope" { return "mls_envelope" }
+    if name == "mls_delivery_id_seq" || name == "mls_delivery" { return "mls_delivery" }
+    if name == "mls_waiting_id_seq" || name == "mls_waiting" { return "mls_waiting" }
+    if name == "push_notice_id_seq" || name == "push_notice" { return "push_notice" }
+    if name == "releases_release_id_seq" || name == "releases_release" { return "releases_release" }
+    if name == "releases_downloadlink_id_seq" || name == "releases_downloadlink" { return "releases_downloadlink" }
+    ""
+}
+
+pub fn Ops_seq_source_tables() -> Vec<str> {
+    ["accounts", "devices_devicelogin", "mls_groupmember", "mls_keypackage", "mls_envelope", "mls_delivery", "mls_waiting", "push_notice", "releases_release", "releases_downloadlink"]
+}
+
+pub fn Ops_required_seq(o: artery.Durable, name: str, last_value: i64, is_called: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o
+    let _ = name
+    let req = if is_called == 1 { last_value } else { last_value - 1 }
+    if req < 0 { 0 } else { req }
+}
+
+pub fn Ops_apply_sequences(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name, last_value, is_called FROM source_sequences ORDER BY name", [])?
+    let applied: i64 = 0
+    for r in rows {
+        let table = Ops_seq_table(r.text("name"))
+        if table.len() == 0 { continue }
+        let req = Ops_required_seq(o, r.text("name"), r.int("last_value"), r.int("is_called"))?
+        let max_id = Ops_table_max_id(o, table.clone())?
+        let target = if req > max_id { req } else { max_id }
+        Ops_seed_seq(o, table, target)?
+        applied += 1
+    }
+    applied
+}
+
 pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
     if fin.len() > 0 && fin[0].text("v") == "1" { return Core_json_err(409, "load finalized") }
@@ -292,6 +333,7 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
     let digest_opt: Option<str> = Core_text_at(v, "digest")
     let now_s = Core_arg_text(args, "now")
     if table == "account_links" { return Load_step_links(o, args, v, spec, pkspec, source_opt, digest_opt)? }
+    let target_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
     let cols = Ops_cols_names(spec.clone())
     let placeholders = Ops_placeholders(spec.split(",").len())
     let where_pk = Ops_where_pk(pkspec.clone(), spec.clone())
@@ -308,7 +350,7 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
         if !ok { return Core_bad("${table}/row-${i}/${err}") }
         if mut_keys.contains(bound.key.clone()) { return Core_bad("${table}/${bound.key}/duplicate key in batch") }
         mut_keys.push(bound.key.clone())
-        let exist = o.sql("SELECT $cols FROM $table WHERE $where_pk LIMIT 1", bound.pk_params.clone())?
+        let exist = o.sql("SELECT $cols FROM $target_table WHERE $where_pk LIMIT 1", bound.pk_params.clone())?
         if exist.len() > 0 {
             let er = exist[0]
             let idx = 0
@@ -330,16 +372,17 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
         }
     }
     for p in mut_new_params {
-        let run = o.exec("INSERT INTO $table ($cols) VALUES ($placeholders)", p)?
+        let run = o.exec("INSERT INTO $target_table ($cols) VALUES ($placeholders)", p)?
         let _ = run
         inserted += 1
     }
     Core_fault_at(args, "mid")?
     if inserted > 0 {
-        let max_id = Ops_table_max_id(o, table.clone())?
-        Ops_seed_seq(o, table.clone(), max_id)?
+        let max_id = Ops_table_max_id(o, target_table.clone())?
+        Ops_seed_seq(o, target_table.clone(), max_id)?
     }
-    let total_rows = o.sql("SELECT COUNT(*) AS n FROM $table", [])?
+    if table == "sequences" { let _ = Ops_apply_sequences(o)? }
+    let total_rows = o.sql("SELECT COUNT(*) AS n FROM $target_table", [])?
     let total: i64 = if total_rows.len() > 0 { total_rows[0].int("n") } else { 0 }
     Load_state_upsert(o, table.clone(), last_key.clone(), total, source_opt, digest_opt, 1, now_s.clone())?
     Core_ok("{\"table\":${Core_quote(table)},\"inserted\":$inserted,\"skipped\":$skipped,\"next\":${Core_quote(last_key)},\"total\":$total}")
@@ -488,7 +531,9 @@ pub fn Load_link_email(o: artery.Durable, args: Core_Args) -> str needs { artery
 pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let failures: Vec<str> = []
     let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
-    if accts.len() != 4 { failures.push("accounts count ${accts.len()} != 4") }
+    let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
+    if acct_state.len() == 0 { failures.push("accounts source count missing") }
+    else if accts.len().to_i64() != acct_state[0].int("source_rows") { failures.push("accounts count ${accts.len()} != ${acct_state[0].int("source_rows")}") }
     let unmapped = o.sql("SELECT a.id, a.username FROM accounts a LEFT JOIN account_links l ON l.account_id = a.id WHERE l.account_id IS NULL ORDER BY a.id", [])?
     if unmapped.len() > 0 {
         let parts: Vec<str> = []
@@ -501,7 +546,8 @@ pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { arter
         let t = s.text("table_name")
         let (spec, _) = Ops_spec(t.clone())
         if spec.len() == 0 { failures.push("import_state unknown table $t"); continue }
-        let c = o.sql("SELECT COUNT(*) AS n FROM $t", [])?
+        let real_table = if t == "sequences" { "source_sequences".clone() } else { t.clone() }
+        let c = o.sql("SELECT COUNT(*) AS n FROM $real_table", [])?
         let actual = if c.len() > 0 { c[0].int("n") } else { 0 }
         if s.int("source_rows") >= 0 && actual != s.int("source_rows") {
             failures.push("$t count $actual != ${s.int("source_rows")}")
@@ -519,6 +565,22 @@ pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { arter
             let seq = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(t.clone())])?
             if seq.len() == 0 || seq[0].int("seq") < maxid { failures.push("$t sequence below max $maxid") }
         }
+    }
+    // Every source sequence must be present and sqlite_sequence must be at least as high as its next value.
+    let seq_rows = o.sql("SELECT name, last_value, is_called FROM source_sequences ORDER BY name", [])?
+    let seen_tables: Vec<str> = []
+    for sr in seq_rows {
+        let table = Ops_seq_table(sr.text("name"))
+        if table.len() == 0 { continue }
+        if !seen_tables.contains(table.clone()) { seen_tables.push(table.clone()) }
+        let req = if sr.int("is_called") == 1 { sr.int("last_value") } else { sr.int("last_value") - 1 }
+        let need = if req < 0 { 0 } else { req }
+        let cur = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(table.clone())])?
+        let got = if cur.len() > 0 { cur[0].int("seq") } else { 0 }
+        if got < need { failures.push("$table sequence $got below source $need") }
+    }
+    for t in Ops_seq_source_tables() {
+        if !seen_tables.contains(t) { failures.push("missing sequence for $t") }
     }
     let rels = o.sql("SELECT blob_key, size, sha256 FROM releases_release ORDER BY id", [])?
     let rel_json: Vec<str> = []
