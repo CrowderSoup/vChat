@@ -2402,6 +2402,75 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 });
 
 // ---------------------------------------------------------------------------
+section("FIX6 unicode names truncate by characters without splitting a code point", async () => {
+	// device login name: 80 chars ends in the middle of é/emoji in bytes
+	{
+		const { mf, call } = await start();
+		try {
+			const n1 = "a".repeat(79) + "é" + "tail";
+			let r = await call("POST", "/api/login/start", { name: n1, platform: "android" });
+			assert.equal(r.status, 200, r.text);
+			let rows = await query(call, "SELECT name FROM devices_devicelogin ORDER BY id DESC LIMIT 1");
+			assert.equal(rows[0].name, "a".repeat(79) + "é");
+			const n2 = "x" + "😀".repeat(80);
+			r = await call("POST", "/api/login/start", { name: n2, platform: "android" });
+			assert.equal(r.status, 200, r.text);
+			rows = await query(call, "SELECT name FROM devices_devicelogin ORDER BY id DESC LIMIT 1");
+			assert.equal(rows[0].name, "x" + "😀".repeat(79));
+		} finally { await mf.dispose(); }
+	}
+	// sign-in profile: 150-char fields with multibyte letters/emoji
+	{
+		const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+		const jwk = publicKey.export({ format: "jwk" });
+		jwk.kid = "k1"; jwk.alg = "RS256"; jwk.use = "sig";
+		const b64u = (x) => Buffer.from(x).toString("base64url");
+		let nonce = "";
+		const claims = {
+			sub: "sub-unicode", email: "unicode@example.com", email_verified: true,
+			preferred_username: "u".repeat(149) + "é", given_name: "é".repeat(160), family_name: "😀".repeat(151),
+		};
+		const outbound = async (request) => {
+			const u = new URL(request.url);
+			if (u.hostname !== "id.example") return new Response("no", { status: 404 });
+			if (u.pathname === "/.well-known/openid-configuration") {
+				return Response.json({ issuer: "https://id.example", authorization_endpoint: "https://id.example/authorize", token_endpoint: "https://id.example/token", userinfo_endpoint: "https://id.example/userinfo", jwks_uri: "https://id.example/jwks.json" });
+			}
+			if (u.pathname === "/jwks.json") return Response.json({ keys: [jwk] });
+			if (u.pathname === "/token" && request.method === "POST") {
+				const now = Math.floor(Date.now() / 1000);
+				const head = b64u(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "k1" }));
+				const body = b64u(JSON.stringify({ iss: "https://id.example", aud: "vchat-client", iat: now, exp: now + 600, nonce, ...claims }));
+				const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
+				return Response.json({ access_token: "access-1", token_type: "Bearer", id_token: `${head}.${body}.${sig}` });
+			}
+			if (u.pathname === "/userinfo") return Response.json(claims);
+			return new Response("no", { status: 404 });
+		};
+		const { mf, call } = await start({
+			outbound,
+			envExtra: { OIDC_ISSUER: "https://id.example", OIDC_CLIENT_ID: "vchat-client", OIDC_CLIENT_SECRET: "secret" },
+		});
+		try {
+			let r = await call("GET", "/accounts/oidc/pocketid/login/?next=/");
+			const auth = new URL(r.headers.get("location"));
+			nonce = auth.searchParams.get("nonce");
+			const state = auth.searchParams.get("state");
+			const trip = cookieValue(r, "vchat_oidc_trip");
+			r = await call("GET", `/accounts/oidc/pocketid/login/callback/?code=code-1&state=${state}`, undefined, { headers: { cookie: `vchat_oidc_trip=${trip}` } });
+			assert.equal(r.status, 302, r.text);
+			assert.equal(r.headers.get("location"), "/", r.text);
+			const row = (await query(call, "SELECT username, first_name, last_name FROM accounts WHERE id=(SELECT account_id FROM account_links WHERE sub='sub-unicode')"))[0];
+			assert.equal(row.username, "u".repeat(149) + "é");
+			assert.equal(row.first_name, "é".repeat(150));
+			assert.equal(row.last_name, "😀".repeat(150));
+			assert.equal([...row.first_name].length, 150);
+			assert.equal([...row.last_name].length, 150);
+		} finally { await mf.dispose(); }
+	}
+});
+
+// ---------------------------------------------------------------------------
 section("FIX5 sign-in stores only verified emails and never another account's email", async () => {
 	const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
 	const jwk = publicKey.export({ format: "jwk" });

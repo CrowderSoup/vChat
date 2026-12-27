@@ -3,7 +3,7 @@ namespace vchat
 
 pub fn Web_trim_len(s: str, max: u64) -> str {
     let t = Core_trim(s)
-    if t.len() > max { t[0..max].clone() } else { t }
+    Core_truncate_chars(t, max)
 }
 
 pub fn Web_ensure_username(o: artery.Durable, wanted: str, sub: str) -> str needs { artery.Storage } fails { artery.BindingError } {

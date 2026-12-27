@@ -24,7 +24,7 @@ pub fn Device_login_start(o: artery.Durable, args: Core_Args) -> str needs { art
     let v = Core_body_object(Core_arg_text(args, "body"))
     let raw_name = Core_coerce_py_str(Core_value_at(v, "name"))
     let trimmed = Core_trim(raw_name)
-    let name: str = if trimmed.len() == 0 { "Phone".clone() } else if trimmed.len() > 80 { trimmed[0..80].clone() } else { trimmed }
+    let name: str = if trimmed.len() == 0 { "Phone".clone() } else { Core_truncate_chars(trimmed.clone(), 80) }
     let platform = Core_text_at(v, "platform") ?? ""
     if !Core_platform_ok(platform) { return Core_json_err(400, "invalid_platform") }
     let idle: Option<i64> = if platform == "web" {
