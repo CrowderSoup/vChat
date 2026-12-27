@@ -47,6 +47,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 					mainModule: "worker.js",
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
+						"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
 						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
@@ -2228,7 +2229,7 @@ section("sign-in with OIDC, /link approval, session, logout and CSRF", async () 
 		await seedUser(call, "alice", "Alice", "alice@example.com");
 		let r = await call("GET", "/login/");
 		assert.equal(r.status, 200, r.text);
-		assert.ok(r.text.includes("Sign in with Pocket ID"));
+		assert.ok(r.text.includes("Sign in with Antigen"));
 		const csrf = cookieValue(r, "csrftoken");
 		assert.ok(csrf.length >= 32);
 		r = await call("GET", "/accounts/login/?next=/link", undefined, { headers: { cookie: `csrftoken=${csrf}` } });

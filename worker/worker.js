@@ -3,6 +3,7 @@
 import app, { Store } from "./build/worker.js";
 import { withRetry } from "./edge/retry.mjs";
 import { openSse } from "./vendor/vsuite/js/sse.mjs";
+import staticAssets from "./static_assets.mjs";
 
 export { Store };
 
@@ -104,6 +105,27 @@ async function verifyFileToken(env, token) {
 	if (!Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) return null;
 	return payload;
 }
+
+function serveStatic(request, url) {
+	const rel = decodeURIComponent(url.pathname.slice("/static/".length));
+	const asset = Object.prototype.hasOwnProperty.call(staticAssets, rel) ? staticAssets[rel] : null;
+	if (!asset) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+	if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" } });
+	const bin = atob(asset.b64);
+	const bytes = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+	const headers = new Headers();
+	headers.set("content-type", asset.type);
+	headers.set("content-length", String(bytes.length));
+	headers.set("cache-control", "max-age=0, public");
+	headers.set("access-control-allow-origin", "*");
+	headers.set("etag", `"static-${bytes.length.toString(16)}"`);
+	headers.set("x-content-type-options", "nosniff");
+	headers.set("referrer-policy", "strict-origin-when-cross-origin");
+	headers.set("cross-origin-opener-policy", "same-origin");
+	return new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers });
+}
+
 async function serveFile(request, env, url) {
 	const token = decodeURIComponent(url.pathname.slice("/files/".length));
 	const payload = await verifyFileToken(env, token);
@@ -175,6 +197,9 @@ export default {
 		const url = new URL(request.url);
 		if (url.pathname === "/healthz") {
 			return new Response("ok", { status: 200, headers: { "content-type": "text/plain" } });
+		}
+		if (url.pathname.startsWith("/static/")) {
+			return serveStatic(request, url);
 		}
 		if (url.pathname === "/api/events") {
 			return handleEvents(request, env, ctx, url);

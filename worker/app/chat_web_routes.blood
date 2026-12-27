@@ -163,45 +163,34 @@ pub fn Web_render_login(req: artery.Request, origin: str, body: str, method: str
     let configured = Web_oidc_issuer().len() > 0 && Web_oidc_client().len() > 0 && Web_oidc_secret().len() > 0
     let next = artery.Request.query(req.clone(), "next") ?? ""
     let safe_next = vsuite.safe_next(next, "")
-    let start = if safe_next.len() > 0 { "/accounts/oidc/pocketid/login/?next=${artery.url_encode(safe_next)}" } else { "/accounts/oidc/pocketid/login/".clone() }
+    let mut_start = "/accounts/oidc/pocketid/login/".clone()
+    if safe_next.len() > 0 { mut_start = "/accounts/oidc/pocketid/login/?next=${artery.url_encode(safe_next)}" }
     let (csrf, _) = Web_csrf_token(req, origin.clone())?
-    let inner: str = if configured {
-        "<h1>Sign in</h1><p class=\"muted\">To approve vChat on your phone, sign in with your vSuite account.</p><form method=\"post\" action=\"${start}\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\"><button class=\"button primary\" type=\"submit\">Sign in with Pocket ID</button></form>"
-    } else {
-        "<h1>Sign in</h1><p class=\"notice\">Sign-in isn't set up here (POCKET_ID_* settings). For local development, use <code>manage.py createsuperuser</code> and <a href=\"/admin/login/?next=/link\">the admin sign-in</a>.</p>"
-    }
+    let html = if configured { Pages_login_configured(mut_start, csrf.clone()) } else { Pages_login_unconfigured() }
     let _ = body
     let _ = method
-    let out = Web_http_html(200, Web_page("Sign in", inner))
+    let out = Web_http_html(200, html)
     out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
     out
 }
 
-pub fn Web_link_form(origin: str, csrf: str, error: str, code: str) -> artery.Response {
-    let err: str = if error.len() > 0 { "<p class=\"notice error\">${vsuite.html_escape(error)}</p>" } else { "" }
-    let inner = "<h1>Sign in a device</h1>${err}<p class=\"muted\">Type the code vChat shows on the phone or computer.</p><form method=\"get\"><input type=\"text\" name=\"code\" value=\"${vsuite.html_escape(code)}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"9\"><button class=\"button primary\" type=\"submit\">Continue</button></form>"
-    let out = Web_http_html(200, Web_page("Sign in a device", inner))
+pub fn Web_link_form(origin: str, csrf: str, error: str, code: str, username: str) -> artery.Response {
+    let out = Web_http_html(200, Pages_link_form(error, code, username))
     out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
     out
 }
 
 pub fn Web_html_link_approve(origin: str, csrf: str, user: Web_User, code: str, name: str, platform: str) -> artery.Response {
     let noun = Web_noun(platform.clone())
-    let inner = "<h1>Sign in this ${noun}?</h1><div class=\"code\">${code}</div><p class=\"muted\">Check that your ${noun} shows the same code. Only approve one that's in front of you.</p><div class=\"who\"><div><b>${vsuite.html_escape(name)}</b><span class=\"small\">${Web_platform_label(platform)} · will sign in as @${vsuite.html_escape(user.username.clone())}</span></div></div><form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\"><input type=\"hidden\" name=\"code\" value=\"${code}\"><div class=\"row\"><button class=\"button\" type=\"submit\" name=\"decision\" value=\"deny\">Not me</button><button class=\"button primary\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button></div></form><p class=\"small\">Signed in as @${vsuite.html_escape(user.username)}.</p>"
-    let out = Web_http_html(200, Web_page("Sign in a device", inner))
+    let label = Web_platform_label(platform.clone())
+    let out = Web_http_html(200, Pages_link_approve(noun, code, name, label, user.username, csrf))
     out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
     out
 }
 
 pub fn Web_link_done(login_name: str, login_status: str, platform: str) -> artery.Response {
-    let noun = Web_noun(platform.clone())
-    let tail: str = if platform == "web" { "Your browser finishes on its own. Then open vChat on your phone: it asks about the new device, and adds it to your chats.".clone() } else { "Switch back to the app on your ${noun}. It finishes on its own.".clone() }
-    let inner: str = if login_status == "approved" || login_status == "consumed" {
-        "<p class=\"notice ok\">${vsuite.html_escape(login_name)} is signed in.</p><h1>Go back to vChat</h1><p class=\"muted\">${tail}</p>"
-    } else {
-        "<p class=\"notice error\">You didn't approve ${vsuite.html_escape(login_name)}.</p><p class=\"muted\">It won't be signed in. If that was you, start again on the ${noun}.</p>"
-    }
-    Web_http_html(200, Web_page("Done", inner))
+    let ok = login_status == "approved" || login_status == "consumed"
+    Web_http_html(200, Pages_link_done(ok, login_name, platform))
 }
 
 pub fn Web_handle_link(req: artery.Request, origin: str, method: str, body: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> artery.Response needs { Store, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
@@ -219,17 +208,17 @@ pub fn Web_handle_link(req: artery.Request, origin: str, method: str, body: str,
     let has_code = if method == "POST" { body.contains("code=") } else { artery.Request.query(req.clone(), "code") is .Some(_) }
     let code = Core_normalize_user_code(raw_code.clone())
     if !has_code {
-        return Web_link_form(origin, csrf, "", "");
+        return Web_link_form(origin, csrf, "", "", user.username);
     }
     if code.len() == 0 {
-        return Web_link_form(origin, csrf, "Codes look like KXQF-7M2P.", raw_code);
+        return Web_link_form(origin, csrf, "Codes look like KXQF-7M2P.", code, user.username);
     }
     let (st, lb) = Web_store_call("web_read_login", "\"code\":${Core_quote(code.clone())}", "", origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
     let _ = st
-    let Some(lv) = Core_parse(lb) else { return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code) }
+    let Some(lv) = Core_parse(lb) else { return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code, user.username) }
     let ok = Core_bool_at(lv.clone(), "ok") ?? false
     if !ok {
-        return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code);
+        return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code, user.username);
     }
     let name = Core_text_at(lv.clone(), "name") ?? ""
     let platform = Core_text_at(lv, "platform") ?? ""
@@ -268,8 +257,7 @@ pub fn Web_old_host_redirect(req: artery.Request, method: str, path: str) -> Opt
 pub fn Core_web_route(req: artery.Request, path: str, method: str, body: str, origin: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> Option<artery.Response> needs { Store, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } fails { artery.BindingError } {
     if Web_old_host_redirect(req.clone(), method.clone(), path.clone()) is .Some(redir) { return .Some(redir) }
     if path == "/" {
-        let html = Web_page("vChat", "<h1>Family chat that only family can read.</h1><p><a href=\"/app\">Get vChat</a> · <a href=\"/link\">Sign in a device</a></p>")
-        return .Some(Web_http_html(200, html))
+        return .Some(Web_http_html(200, Pages_home()))
     }
     if path == "/login/" {
         let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
@@ -332,13 +320,13 @@ pub fn Core_web_route(req: artery.Request, path: str, method: str, body: str, or
         return .Some(Web_oidc_callback(req, origin, now_s, now_sec, now_ms, rid, fault)?)
     }
     if path == "/accounts/inactive/" {
-        return .Some(Web_http_html(200, Web_page("Account inactive", "<h1>Account inactive</h1><p class=\"muted\">This account is inactive.</p>")))
+        return .Some(Web_http_html(200, Pages_inactive()))
     }
     if path == "/accounts/3rdparty/login/cancelled/" {
-        return .Some(Web_http_html(200, Web_page("Sign-in cancelled", "<h1>Sign-in cancelled</h1><p class=\"muted\">You can sign in whenever you're ready.</p><a class=\"button primary wide\" href=\"/login/\">Sign in</a>")))
+        return .Some(Web_http_html(200, Pages_cancelled()))
     }
     if path == "/accounts/3rdparty/login/error/" {
-        return .Some(Web_http_html(200, Web_page("Couldn't sign in", "<h1>That didn't work</h1><p class=\"muted\">Signing in with Pocket ID didn't finish. It may have timed out, or been cancelled.</p><a class=\"button primary wide\" href=\"/login/\">Try again</a>")))
+        return .Some(Web_http_html(401, Pages_error()))
     }
     if path == "/accounts/3rdparty/signup/" || path == "/accounts/3rdparty/" {
         return .Some(Web_http_html(200, Web_page("Connections", "<h1>Connections</h1><p class=\"muted\">Sign in to manage connections.</p>")))
@@ -361,21 +349,22 @@ pub fn Core_web_route(req: artery.Request, path: str, method: str, body: str, or
         let Some(v) = Core_parse(ib) else { return .Some(Web_http_html(500, Web_page("vChat", "<h1>Get vChat</h1>"))) }
         let link = Core_text_at(v.clone(), "token") ?? token
         let rels = Core_list_at(v, "releases") ?? []
-        let android: Option<std.json.Value> = .None
+        let mut_android_version = ""
+        let mut_has_android = false
         let desktop: Vec<str> = []
         for r in rels {
             let p = Core_text_at(r.clone(), "platform") ?? ""
             let ver = Core_text_at(r.clone(), "version") ?? ""
             let label = Core_text_at(r.clone(), "label") ?? ""
-            if p == "android" { android = .Some(r.clone()) }
-            else { desktop.push("<li><a href=\"/app/latest/${p}\">${vsuite.html_escape(label.clone())}</a> ${vsuite.html_escape(ver.clone())}</li>") }
+            if p == "android" {
+                mut_android_version = ver
+                mut_has_android = true
+            } else {
+                desktop.push("<a class=\"button\" href=\"/app/latest/${p}\">${vsuite.html_escape(label)} · ${vsuite.html_escape(ver)}</a>")
+            }
         }
-        let notice = match android {
-            .Some(a) => "<p>Latest version: ${vsuite.html_escape(Core_text_at(a.clone(), "version") ?? "")} <a href=\"/app/latest.apk\">Download</a></p>",
-            .None => "<p>No Android app has been published here yet.</p>",
-        }
-        let inner = "<h1>Get vChat</h1>${notice}<p>Obtainium link: <code>${vsuite.html_escape(origin.clone())}/dl/${vsuite.html_escape(link)}/</code></p><ul>${std.text.join(desktop, "")}</ul>"
-        return .Some(Web_http_html(200, Web_page("Get vChat", inner)))
+        let obtainium = "${origin}/dl/${link}/"
+        return .Some(Web_http_html(200, Pages_app(mut_android_version, mut_has_android, desktop, user.username, obtainium)))
     }
     if path == "/app/latest.apk" || path.starts_with("/app/latest/") {
         let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
