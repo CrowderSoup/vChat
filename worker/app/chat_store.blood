@@ -78,7 +78,9 @@ pub layer Store.Live: Store needs { artery.Storage } {
         }
     }
 
-    fn write(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
+    fn write(o: artery.Durable, op: str, args_text: str) -> str fails { artery.BindingError } {
+        let Some(parsed) = Core_parse(args_text) else { return Core_json_err(500, "bad args") }
+        let args = Core_Args { value: parsed }
         let rid = Core_arg_text(args, "request_id")
         let save_receipt = rid.len() > 0 && !Core_op_skips_receipt(op)
         if save_receipt {

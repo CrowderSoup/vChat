@@ -1413,6 +1413,35 @@ section("FIX4 millisecond timestamps, loaded exact values, stable device order",
 });
 
 // ---------------------------------------------------------------------------
+section("FIX5 args JSON parsed once per Store call", async () => {
+	const common = read("app/chat_common.blood");
+	const argFn = common.slice(common.indexOf("pub fn Core_arg_text"), common.indexOf("pub fn Core_arg_now_ms"));
+	assert.ok(argFn.length > 0, "Core_arg_text missing");
+	assert.ok(!argFn.includes("Core_parse"), "Core_arg_text still parses args JSON");
+	assert.ok((common + read("app/core_util.blood")).includes("pub struct Core_Args"), "parsed args carrier missing");
+	const store = read("app/chat_store.blood");
+	const at = store.indexOf("fn write(o: artery.Durable, op: str, args_text");
+	assert.ok(at >= 0, "Store.write does not take raw args text");
+	const impl = store.slice(at);
+	assert.equal((impl.match(/Core_parse\(/g) ?? []).length, 1, "Store.write must parse the args JSON exactly once");
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "fix5-g", [B]);
+		await clearInbox(call, B.token);
+		const big = Buffer.alloc(256 * 1024, 0x62).toString("base64");
+		const r = await call("POST", "/api/groups/messages", { group_id: gid, epoch: 1, data: big, message_id: "fix5-m" }, { token: A.token });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "sent" });
+		const s = await sync(call, B.token, 0);
+		assert.equal(s.status, 200);
+		assert.equal(s.json.envelopes.length, 1);
+		assert.equal(s.json.envelopes[0].data, big);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 build();
 let failed = 0;
 for (const [name, fn] of sections) {

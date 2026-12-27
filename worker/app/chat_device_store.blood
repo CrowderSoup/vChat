@@ -1,7 +1,7 @@
 /// Device sign-in, bearer auth routes, key packages and sibling approvals.
 namespace vchat
 
-pub fn Device_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     if op == "login_start" { return Device_login_start(o, args)? }
     if op == "login_poll" { return Device_login_poll(o, args)? }
     let a = Core_auth(o, args)?
@@ -20,7 +20,7 @@ pub fn Device_store(o: artery.Durable, op: str, args: str) -> str needs { artery
     Core_json_err(404, "not found")
 }
 
-pub fn Device_login_start(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_login_start(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let v = Core_body_object(Core_arg_text(args, "body"))
     let raw_name = Core_coerce_py_str(Core_value_at(v, "name"))
     let trimmed = Core_trim(raw_name)
@@ -50,7 +50,7 @@ pub fn Device_login_start(o: artery.Durable, args: str) -> str needs { artery.St
     Core_ok(body)
 }
 
-pub fn Device_login_poll(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_login_poll(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let hash = Core_arg_text(args, "device_code_hash")
     if hash.len() == 0 { return Core_json_err(400, "invalid_request") }
     let now_s = Core_arg_text(args, "now")
@@ -83,7 +83,7 @@ pub fn Device_me(a: Core_Auth) -> str {
     Core_ok(body)
 }
 
-pub fn Device_register_key(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_register_key(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (okb, errb, key) = Core_bytes_field(v, "signature_key", 65)
@@ -102,7 +102,7 @@ pub fn Device_register_key(o: artery.Durable, args: str, a: Core_Auth) -> str ne
     Core_ok("{\"status\":\"ok\"}")
 }
 
-pub fn Device_keypackages_post(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_keypackages_post(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     if a.signature_key is .None { return Core_json_err(409, "register the device's signature key first") }
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
@@ -163,7 +163,7 @@ pub fn Device_keypackages_post(o: artery.Durable, args: str, a: Core_Auth) -> st
     Core_ok("{\"available\":${Core_key_count(o, a.device_id.clone())?}}")
 }
 
-pub fn Device_claim(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_claim(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let handle = Core_text_at(v, "handle") ?? ""
@@ -192,7 +192,7 @@ pub fn Device_claim(o: artery.Durable, args: str, a: Core_Auth) -> str needs { a
     Core_ok("{\"key_packages\":[$joined]}")
 }
 
-pub fn Device_user(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_user(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let uid = Core_users_by_handle(o, Core_arg_text(args, "handle"))?
     if uid == 0 { return Core_json_err(404, "not found") }
     let urows = o.sql("SELECT id, username, first_name FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
@@ -231,7 +231,7 @@ pub fn Device_user(o: artery.Durable, args: str, a: Core_Auth) -> str needs { ar
     Core_ok("{\"handle\":${Core_quote(user.text("username"))},\"display_name\":${Core_quote(display)},\"devices\":[$joined]}")
 }
 
-pub fn Device_revoke_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_revoke_sibling(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let did = Core_arg_text(args, "device_id")
     let rows = o.sql("SELECT id FROM devices_device WHERE id = ? AND user_id = ? AND id != ? LIMIT 1", [Core_t(did.clone()), Core_i(a.user_id), Core_t(a.device_id.clone())])?
     if rows.len() == 0 { return Core_json_err(404, "not found") }
@@ -240,7 +240,7 @@ pub fn Device_revoke_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str 
     Core_ok("{\"status\":\"revoked\"}")
 }
 
-pub fn Device_approve_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_approve_sibling(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let did = Core_arg_text(args, "device_id")
     let rows = o.sql("SELECT id FROM devices_device WHERE id = ? AND user_id = ? AND id != ? LIMIT 1", [Core_t(did.clone()), Core_i(a.user_id), Core_t(a.device_id.clone())])?
     if rows.len() == 0 { return Core_json_err(404, "not found") }
@@ -251,7 +251,7 @@ pub fn Device_approve_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str
     Core_ok("{\"status\":\"approved\"}")
 }
 
-pub fn Device_wait(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Device_wait(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let uid = Core_users_by_handle(o, Core_arg_text(args, "handle"))?
     if uid == 0 { return Core_json_err(404, "not found") }
     if uid != a.user_id {

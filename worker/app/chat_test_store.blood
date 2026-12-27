@@ -1,7 +1,7 @@
 /// Test-only operations, exposed only when TEST_MODE=1 by the route.
 namespace vchat
 
-pub fn Test_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     if op == "test_seed_account" { return Test_seed_account(o, args)? }
     if op == "test_create_device" { return Test_create_device(o, args)? }
     if op == "test_approve_login" { return Test_approve_login(o, args)? }
@@ -10,7 +10,7 @@ pub fn Test_store(o: artery.Durable, op: str, args: str) -> str needs { artery.S
     Core_json_err(404, "not found")
 }
 
-pub fn Test_seed_account(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_seed_account(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let username = Core_text_at(v, "username") ?? ""
@@ -23,7 +23,7 @@ pub fn Test_seed_account(o: artery.Durable, args: str) -> str needs { artery.Sto
     Core_env(200, "{\"id\":${run.last_row_id},\"username\":${Core_quote(username)}}")
 }
 
-pub fn Test_create_device(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_create_device(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let username = Core_text_at(v, "username") ?? ""
@@ -41,7 +41,7 @@ pub fn Test_create_device(o: artery.Durable, args: str) -> str needs { artery.St
     Core_ok("{\"id\":${Core_quote(device_id)},\"token\":${Core_quote(token)}}")
 }
 
-pub fn Test_approve_login(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_approve_login(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let code = Core_normalize_user_code(Core_text_at(v, "user_code") ?? "")
@@ -66,7 +66,7 @@ pub fn Test_json_value(v: artery.Value) -> str {
     }
 }
 
-pub fn Test_query(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_query(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let sql = Core_text_at(v, "sql") ?? ""
@@ -87,7 +87,7 @@ pub fn Test_query(o: artery.Durable, args: str) -> str needs { artery.Storage } 
     Core_ok("[${std.text.join(out_rows, ",")}]")
 }
 
-pub fn Test_seed_seq(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Test_seed_seq(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let table = Core_text_at(v, "table") ?? ""

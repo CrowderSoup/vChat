@@ -26,17 +26,15 @@ pub fn Core_auth_none() -> Core_Auth {
     }
 }
 
-pub fn Core_arg_text(args: str, key: str) -> str {
-    let .Some(v) = Core_parse(args) else { return "" }
-    Core_text_at(v, key) ?? ""
+pub fn Core_arg_text(args: Core_Args, key: str) -> str {
+    Core_text_at(args.value, key) ?? ""
 }
 
-pub fn Core_arg_i64(args: str, key: str) -> i64 {
-    let .Some(v) = Core_parse(args) else { return 0 }
-    Core_int_at(v, key) ?? 0
+pub fn Core_arg_i64(args: Core_Args, key: str) -> i64 {
+    Core_int_at(args.value, key) ?? 0
 }
 
-pub fn Core_arg_now_ms(args: str) -> i64 {
+pub fn Core_arg_now_ms(args: Core_Args) -> i64 {
     let ms = Core_arg_i64(args, "now_ms")
     if ms > 0 { ms } else { Core_arg_i64(args, "now_sec") * 1000 }
 }
@@ -118,7 +116,7 @@ pub fn Core_device_revoke(o: artery.Durable, device_id: str, user_id: i64, now: 
     Core_departed(o, user_id, ids, now)?
 }
 
-pub fn Core_auth(o: artery.Durable, args: str) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
+pub fn Core_auth(o: artery.Durable, args: Core_Args) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
     let hash = Core_arg_text(args, "token_hash")
     if hash.len() == 0 { return Core_auth_none() }
     let now_s = Core_arg_text(args, "now")
@@ -178,7 +176,7 @@ pub fn Core_key_count(o: artery.Durable, device_id: str) -> i64 needs { artery.S
     if rows.len() == 0 { 0 } else { rows[0].int("n") }
 }
 
-pub fn Core_device_revoke_args(o: artery.Durable, args: str) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
+pub fn Core_device_revoke_args(o: artery.Durable, args: Core_Args) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
     let a = Core_auth(o, args)?
     if !a.ok { return a }
     Core_device_revoke(o, a.device_id.clone(), a.user_id, Core_arg_text(args, "now"))?

@@ -1,7 +1,7 @@
 /// Groups, commits, messages, leave, sync, ack, delivered, typing.
 namespace vchat
 
-pub fn Mls_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let a = Core_auth(o, args)?
     if !a.ok { return Core_unauthorized() }
     if op == "create_group" { return Mls_create_group(o, args, a)? }
@@ -38,7 +38,7 @@ pub fn Mls_parse_list(v: std.json.Value, key: str) -> (bool, bool, Vec<std.json.
     }
 }
 
-pub fn Mls_create_group(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_create_group(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (okg, errg, gid) = Mls_group_id(v)
@@ -57,7 +57,7 @@ pub fn Mls_locked_group(o: artery.Durable, gid: str, device_id: str) -> bool nee
     rows.len() > 0
 }
 
-pub fn Mls_leave(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_leave(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let Some(gid) = Core_text_at(v, "group_id") else { return Core_ok("{\"status\":\"left\"}") }
@@ -78,7 +78,7 @@ pub fn Mls_leave(o: artery.Durable, args: str, a: Core_Auth) -> str needs { arte
     Core_ok("{\"status\":\"left\"}")
 }
 
-pub fn Mls_commit(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_commit(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (okg, errg, gid) = Mls_group_id(v)
@@ -156,7 +156,7 @@ pub fn Mls_commit(o: artery.Durable, args: str, a: Core_Auth) -> str needs { art
     Core_ok("{\"epoch\":$new_epoch}")
 }
 
-pub fn Mls_message(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_message(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (okg, errg, gid) = Mls_group_id(v)
@@ -221,7 +221,7 @@ pub fn Mls_parse_after(raw: str) -> i64 {
 
 const SYNC_MAX_RAW_BYTES: i64 = 4 * 1024 * 1024
 
-pub fn Mls_sync(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_sync(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let after = Mls_parse_after(Core_arg_text(args, "after"))
     // Read only metadata first: choose the longest prefix of up to 100 envelopes
     // (always at least one) whose raw ciphertext totals about 4 MiB, so the
@@ -255,7 +255,7 @@ pub fn Mls_sync(o: artery.Durable, args: str, a: Core_Auth) -> str needs { arter
     Core_ok("{\"envelopes\":[${std.text.join(parts, ",")}]}")
 }
 
-pub fn Mls_ack(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_ack(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (oku, erru, up_to) = Core_int_field(v, "up_to")
@@ -270,7 +270,7 @@ pub fn Mls_ack(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery
     Core_ok("{\"deleted\":${run.changes}}")
 }
 
-pub fn Mls_delivered(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_delivered(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let ids: Vec<str> = []
@@ -310,7 +310,7 @@ pub fn Mls_delivered(o: artery.Durable, args: str, a: Core_Auth) -> str needs { 
     Core_ok("{\"delivered\":${Core_json_str_list(found)}}")
 }
 
-pub fn Mls_typing(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Mls_typing(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
     let (okg, errg, gid) = Mls_group_id(v)

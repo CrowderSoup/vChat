@@ -317,9 +317,10 @@ pub fn Core_Obj.null(o: Core_Obj, key: str) { o.raw(key, "null") }
 pub fn Core_Obj.done(o: Core_Obj) -> str { "${o.out}}" }
 
 /// Fault injection: `_fault` is `fail`/`trap` (at "check"), or `fail:mid`, `trap:after`, `all`.
-pub fn Core_fault_value(args: str) -> str {
-    let .Some(v) = Core_parse(args) else { return "" }
-    let .Some(r) = Core_value_at(v, "_fault") else { return "" }
+pub struct Core_Args { pub value: std.json.Value }
+
+pub fn Core_fault_value(args: Core_Args) -> str {
+    let .Some(r) = Core_value_at(args.value, "_fault") else { return "" }
     let .Str { value } = r else { return "" }
     value
 }
@@ -332,7 +333,7 @@ pub fn Core_do_fault(kind: str) fails { artery.BindingError } {
     fail artery.BindingError { binding: "test-fault", reason: "injected failure" }
 }
 
-pub fn Core_fault_at(args: str, stage: str) fails { artery.BindingError } {
+pub fn Core_fault_at(args: Core_Args, stage: str) fails { artery.BindingError } {
     let f: str = Core_fault_value(args)
     if f.len() == 0 { return }
     if f == "all" { Core_do_fault("fail")? }
