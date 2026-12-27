@@ -363,7 +363,7 @@ for name in ["alice", "bob", "carol", "dave", "erin", "frank", "synthetic"]:
     if User.objects.filter(username=name).exists():
         continue
     email = "" if name in ("dave", "erin") else f"{name}@example.com"
-    u = User.objects.create_user(username=name, first_name=name.title(), email=email)
+    u = User.objects.create_user(username=name, first_name=name.title() + ("\u2028Line\u0085Two" if name == "carol" else ""), email=email)
     if name not in ("frank", "synthetic"):
         Device.objects.create(user=u, name=f"{name}-cli", platform="cli", token_hash=hash_secret(f"vct_rehearsal_{name}"))
 print("seeded users/devices")
@@ -438,7 +438,7 @@ print("seeded users/devices")
         res = run([str(CLI), "--state", str(state), *args], env=env, check=False, timeout=120)
         if ok and res.returncode != 0:
             raise RuntimeError(f"cli {name} {args} failed: {res.stderr}")
-        lines = [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+        lines = [json.loads(ln) for ln in res.stdout.split("\n") if ln.strip()]
         return lines
 
     @staticmethod
@@ -962,7 +962,7 @@ def main():
         r.step("start new Worker B for tamper refusal tests", lambda: setattr(r, "worker_b", r.start_harness("b")))
         shutil.copytree(state / "export", state_b / "export")
         shutil.copyfile(r.mapping_path, state_b / "mapping.json")
-        env_lines = (state_b / "export" / "mls_envelope.ndjson").read_text().splitlines()
+        env_lines = (state_b / "export" / "mls_envelope.ndjson").read_text().rstrip("\n").split("\n")
         omitted = json.loads(env_lines[-1])
         kept = env_lines[:-1]
         (state_b / "export" / "mls_envelope.ndjson").write_text("\n".join(kept) + "\n")

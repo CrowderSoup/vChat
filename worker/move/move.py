@@ -434,7 +434,7 @@ def cmd_load(args, paths):
         file_path = paths["export"] / f"{table}.ndjson"
         if not file_path.exists():
             raise MoveError(f"missing export file {file_path}")
-        raw_lines = [ln for ln in file_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        raw_lines = [ln for ln in file_path.read_text(encoding="utf-8").split("\n") if ln.strip()]  # not splitlines(): it also splits on U+2028 and U+0085
         if len(raw_lines) != source_rows:
             raise MoveError(f"export file {table} has {len(raw_lines)} rows, manifest says {source_rows}")
         rows_parsed = [json.loads(ln) for ln in raw_lines]
@@ -647,7 +647,7 @@ def export_latest_new(new_client, new_bucket):
             data = obj["Body"].read()
             if len(data) != pc.get("bytes") or hashlib.sha256(data).hexdigest() != pc.get("file_sha256"):
                 raise MoveError(f"new export piece checksum mismatch {key}")
-            for ln in data.decode("utf-8").splitlines():
+            for ln in data.decode("utf-8").split("\n"):  # not splitlines(), see cmd_load
                 if ln.strip():
                     try:
                         rows.append(json.loads(ln))
