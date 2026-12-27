@@ -32,36 +32,7 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
         return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
     }
     if action == "cleanup" {
-        let refs_body = Core_read_rows("ops_read_r2_refs", Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), ""))?
-        let ref_keys: Vec<str> = []
-        if Core_parse(refs_body) is .Some(rv) {
-            if Core_list_at(rv, "keys") is .Some(items) {
-                for x in items {
-                    match x {
-                        .Str { value } => ref_keys.push(value.clone()),
-                        _ => {},
-                    }
-                }
-            }
-        }
-        let cursor = ""
-        let deleted: i64 = 0
-        let checked: i64 = 0
-        while true {
-            let page = Files.list(artery.R2List { prefix: "", cursor: cursor.clone(), limit: 1000, delimiter: "" })?
-            for obj in page.objects {
-                checked += 1
-                let up = obj.uploaded.to_i64()
-                if up > 0 && now_ms > up + 86400000 && !ref_keys.contains(obj.key.clone()) {
-                    Files.delete(obj.key.clone())?
-                    deleted += 1
-                }
-            }
-            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
-                cursor = page.cursor.clone()
-            } else { break }
-        }
-        return artery.Response.json(200, Core_spaced_json("{\"deleted\":$deleted,\"checked\":$checked}"))
+        return Core_cleanup(now_s, now_sec, now_ms, rid, fault, origin, body)?
     }
     if action == "export" {
         let tables = ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice", "sequences"]
@@ -123,6 +94,208 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
         return artery.Response.json(200, Core_spaced_json("{\"run\":\"$run\",\"rows\":$total_rows,\"manifest\":${Core_quote(mkey)}}"))
     }
     artery.Response.json(400, Core_spaced_json("{\"error\":\"unknown cron action\"}"))
+}
+
+pub fn Core_resp_error(status: u16, msg: str) -> artery.Response {
+    artery.Response.json(status, Core_spaced_json("{\"error\":${Core_quote(msg)}}"))
+}
+
+pub fn Core_parse_ref_keys(body: str) -> Option<Vec<str>> {
+    let Some(v) = Core_parse(body) else { return .None }
+    let Some(items) = Core_list_at(v, "keys") else { return .None }
+    let out: Vec<str> = []
+    for x in items {
+        match x {
+            .Str { value } => out.push(value.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+pub fn Core_cleanup_refs(now_s: str, now_sec: i64, now_ms: i64, origin: str, force_status: Option<i64>, force_body: Option<str>) -> (u16, str) needs { Store } fails { artery.BindingError } {
+    if force_status is .Some(s) {
+        return (s.to_u16(), (force_body ?? "").clone())
+    }
+    if force_body is .Some(b) {
+        return (200, b.clone())
+    }
+    let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), "", origin, "")
+    let env = Store.write(Store.named("global"), "ops_read_r2_refs", args)?
+    Core_env_split(env)
+}
+
+pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let is_test = Core_test_mode()
+    let cv = Core_body_object(body.clone())
+    let force_status: Option<i64> = if is_test { Core_int_at(cv.clone(), "test_refs_status") } else { .None }
+    let force_body: Option<str> = if is_test { Core_text_at(cv, "test_refs_body") } else { .None }
+    // Never before import_finalized.
+    let gate_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), "")
+    let genv = Store.write(Store.named("global"), "ops_read_import_status", gate_args)?
+    let (gst, gbody) = Core_env_split(genv)
+    if gst != 200 { return Core_resp_error(503, "cleanup status unavailable") }
+    let Some(gv) = Core_parse(gbody) else { return Core_resp_error(503, "cleanup status unparsable") }
+    let finalized = Core_bool_at(gv, "finalized") ?? false
+    if !finalized { return Core_resp_error(409, "cleanup refused before import_finalized") }
+    // Only blobs/ and releases/; find old keys, check fresh references before any delete and enforce limits.
+    let old_keys: Vec<str> = []
+    let checked: i64 = 0
+    for prefix in ["blobs/", "releases/"] {
+        let cursor = ""
+        while true {
+            let page = Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                checked += 1
+                let up = obj.uploaded.to_i64()
+                if up > 0 && now_ms > up + 86400000 {
+                    old_keys.push(obj.key.clone())
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { break }
+        }
+    }
+    let (first_status, first_body) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+    if first_status != 200 { return Core_resp_error(503, "cleanup references status ${first_status}") }
+    let Some(first_keys) = Core_parse_ref_keys(first_body) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+    let candidates: Vec<str> = []
+    for key in old_keys {
+        if (key.starts_with("blobs/") || key.starts_with("releases/")) && !first_keys.contains(key.clone()) {
+            candidates.push(key.clone())
+        }
+    }
+    if candidates.len().to_i64() > 100 || (checked > 0 && candidates.len().to_i64() * 10 > checked) {
+        return artery.Response.json(409, Core_spaced_json("{\"error\":\"cleanup would delete too much\",\"candidates\":${candidates.len()},\"checked\":$checked}"))
+    }
+    let deleted: i64 = 0
+    let kept_ref: i64 = 0
+    let at: u64 = 0
+    while at < candidates.len() {
+        let end: u64 = if at + 50 > candidates.len() { candidates.len() } else { at + 50 }
+        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
+        let Some(keys) = Core_parse_ref_keys(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+        let i = at
+        while i < end {
+            let key = candidates[i].clone()
+            if keys.contains(key.clone()) {
+                kept_ref += 1
+            } else {
+                Files.delete(key.clone())?
+                deleted += 1
+            }
+            i += 1
+        }
+        at = end
+    }
+    // Exports: keep 30 days and always the newest three that verify; never treat them as orphan R2 files.
+    let export_keys: Vec<str> = []
+    let ecursor = ""
+    while true {
+        let page = Files.list(artery.R2List { prefix: "exports/".clone(), cursor: ecursor.clone(), limit: 1000, delimiter: "" })?
+        for obj in page.objects { export_keys.push(obj.key.clone()) }
+        if page.truncated && page.cursor.len() > 0 && page.cursor != ecursor {
+            ecursor = page.cursor.clone()
+        } else { break }
+    }
+    let runs: Vec<str> = []
+    for key in export_keys.clone() {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if slash < rest.len() {
+            let run = rest[0..slash].clone()
+            if !runs.contains(run.clone()) { runs.push(run) }
+        }
+    }
+    let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let valid_runs: Vec<str> = []
+    let valid_times: Vec<str> = []
+    let run_times: Vec<str> = []
+    let run_known: Vec<bool> = []
+    for run in runs.clone() {
+        let mkey = "exports/${run}/manifest.json"
+        let mut_created = ""
+        let mut_ok = false
+        match Files.get(mkey.clone())? {
+            .None => {},
+            .Some(mobj) => {
+                let mt = std.text.from_utf8_lossy(mobj.body.clone())
+                if Core_parse(mt) is .Some(mv) {
+                    mut_created = Core_text_at(mv.clone(), "created_at") ?? ""
+                    if mut_created.len() > 0 && Core_list_at(mv.clone(), "tables") is .Some(tables) {
+                        mut_ok = true
+                        for t in tables {
+                            let Some(key) = Core_text_at(t.clone(), "key") else { mut_ok = false; break }
+                            let rows = Core_int_at(t.clone(), "rows") ?? -1
+                            match Files.get(key.clone())? {
+                                .None => { if rows > 0 { mut_ok = false; break } },
+                                .Some(obj) => {
+                                    let content = std.text.from_utf8_lossy(obj.body.clone())
+                                    if rows >= 0 && Core_count_lines(content.clone()) != rows { mut_ok = false; break }
+                                    if Core_text_at(t.clone(), "file_sha256") is .Some(fh) {
+                                        if Core_hash_text(content.clone())? != fh { mut_ok = false; break }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        run_times.push(mut_created.clone())
+        run_known.push(mut_ok)
+        if mut_ok {
+            valid_runs.push(run.clone())
+            valid_times.push(mut_created)
+        }
+    }
+    let keep: Vec<str> = []
+    for i in 0..valid_runs.len() {
+        if valid_times[i] >= cutoff { keep.push(valid_runs[i].clone()) }
+    }
+    // Newest three valid by created_at (descending).
+    let order: Vec<u64> = []
+    for i in 0..valid_runs.len() { order.push(i) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let mut_j: i64 = i.to_i64() - 1
+        while mut_j >= 0 && valid_times[order[mut_j.to_u64()]].clone() < valid_times[cur].clone() {
+            order[(mut_j + 1).to_u64()] = order[mut_j.to_u64()]
+            mut_j -= 1
+        }
+        order[(mut_j + 1).to_u64()] = cur
+    }
+    let top: u64 = if valid_runs.len() < 3 { valid_runs.len() } else { 3 }
+    for i in 0..top {
+        let run = valid_runs[order[i]].clone()
+        if !keep.contains(run.clone()) { keep.push(run) }
+    }
+    let mut_export_deleted: i64 = 0
+    for key in export_keys.clone() {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if slash >= rest.len() { continue }
+        let run = rest[0..slash].clone()
+        let run_time = ""
+        for ri in 0..runs.len() {
+            if runs[ri] == run { run_time = run_times[ri].clone(); break }
+        }
+        let old = run_time.len() > 0 && run_time < cutoff
+        if !keep.contains(run.clone()) && old {
+            Files.delete(key.clone())?
+            mut_export_deleted += 1
+        }
+    }
+    let _ = run_known
+    Core_cron_export_cleanup_done(checked, candidates.len(), deleted, kept_ref, mut_export_deleted, keep.len())
+}
+
+pub fn Core_cron_export_cleanup_done(checked: i64, candidates: u64, deleted: i64, kept_ref: i64, export_deleted: i64, exports_kept: u64) -> artery.Response {
+    artery.Response.json(200, Core_spaced_json("{\"checked\":$checked,\"candidates\":${candidates},\"deleted\":$deleted,\"kept_ref\":$kept_ref,\"exports_deleted\":$export_deleted,\"exports_kept\":$exports_kept}"))
 }
 
 pub fn Core_load_digest(table: str, now_s: str, now_sec: i64, now_ms: i64, origin: str) -> (str, i64) needs { Store, artery.Crypto } fails { artery.BindingError } {

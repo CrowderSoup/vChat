@@ -358,6 +358,11 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     }
     if op == "ops_prune" { return Ops_prune(o, args)? }
     if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
+    if op == "ops_read_import_status" {
+        let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+        let finalized = fin.len() > 0 && fin[0].text("v") == "1"
+        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }}}")
+    }
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
     if op == "load_step" { return Load_step(o, args)? }
     if op == "load_link_email" { return Load_link_email(o, args)? }

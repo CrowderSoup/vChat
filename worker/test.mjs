@@ -2051,6 +2051,11 @@ section("C5 blobs and releases on R2 with signed URLs and crash windows", async 
 		assert.equal(res.headers.get("content-disposition"), 'attachment; filename="vchat-0.1.30.apk"');
 		assert.equal((await call("GET", "/dl/tok/missing.apk")).status, 404);
 		// R2 orphan cleanup: young objects are kept, referenced kept, >1 day orphans removed
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+		for (let i = 0; i < 20; i++) {
+			await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2026-01-01T00:00:00.000000+00:00',NULL)` });
+			await bucket.put(`blobs/keep-${i}`, Buffer.from("keep"));
+		}
 		await bucket.put("blobs/young-orphan", Buffer.from("orphan"));
 		await bucket.put("releases/android/orphan.apk", Buffer.from("orphan"));
 		let c = await cron(call, "cleanup");
@@ -3368,6 +3373,103 @@ section("SEQ-1 source sequences continue old cursor after move and refuse missin
 		assert.equal(got.json.envelopes.length, 1);
 		assert.ok(got.json.envelopes[0].id > 50000, `new envelope id ${got.json.envelopes[0].id}`);
 	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports retention and stops on large deletions", async () => {
+	{
+		const { mf, call } = await start();
+		try {
+			const bucket = await mf.getR2Bucket("FILES");
+			const future = Date.now() + 25 * 3600 * 1000;
+			await bucket.put("blobs/before-finalize", Buffer.from("x"));
+			await bucket.put("other/not-ours", Buffer.from("y"));
+			// (c) before import_finalized: refuse and delete nothing.
+			let r = await call("POST", "/api/_cron", { action: "cleanup" }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: future });
+			assert.equal(r.status, 409, r.text);
+			assert.ok(await bucket.get("blobs/before-finalize"));
+			assert.ok(await bucket.get("other/not-ours"));
+			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			for (let i = 0; i < 20; i++) {
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2025-01-01T00:00:00.000000+00:00',NULL)` });
+				await bucket.put(`blobs/keep-${i}`, Buffer.from("k"));
+			}
+			await bucket.put("blobs/orphan", Buffer.from("o"));
+			r = await call("POST", "/api/_cron", { action: "cleanup" }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: future });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.deleted, 2);
+			assert.ok(!(await bucket.get("blobs/orphan")));
+			assert.ok(!(await bucket.get("blobs/before-finalize")), "allowed to clean after finalize");
+			assert.ok(await bucket.get("other/not-ours"), "other prefixes are never touched");
+			assert.ok(await bucket.get("blobs/keep-19"));
+		} finally { await mf.dispose(); }
+	}
+	{
+		const { mf, call } = await start();
+		try {
+			const bucket = await mf.getR2Bucket("FILES");
+			const future = Date.now() + 25 * 3600 * 1000;
+			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			for (let i = 0; i < 20; i++) {
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2025-01-01T00:00:00.000000+00:00',NULL)` });
+				await bucket.put(`blobs/keep-${i}`, Buffer.from("k"));
+			}
+			await bucket.put("blobs/orphan-a", Buffer.from("a"));
+			await bucket.put("releases/android/orphan-b.apk", Buffer.from("b"));
+			// (a) object references non-200, malformed or missing keys all stop before deleting.
+			for (const extra of [{ test_refs_status: 500, test_refs_body: "{\"error\":\"boom\"}" }, { test_refs_body: "{}" }, { test_refs_body: "not json" }]) {
+				const r = await call("POST", "/api/_cron", { action: "cleanup", ...extra }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: future });
+				assert.ok(r.status >= 500, `${JSON.stringify(extra)} -> ${r.status} ${r.text}`);
+				assert.ok(await bucket.get("blobs/orphan-a"));
+				assert.ok(await bucket.get("releases/android/orphan-b.apk"));
+				assert.ok(await bucket.get("blobs/keep-0"));
+			}
+			let r = await call("POST", "/api/_cron", { action: "cleanup" }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: future });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.deleted, 2);
+			assert.ok(!(await bucket.get("blobs/orphan-a")));
+			assert.ok(!(await bucket.get("releases/android/orphan-b.apk")));
+			assert.ok(await bucket.get("blobs/keep-0"));
+			// More than 10% of what it checked stops without deleting.
+			await bucket.put("blobs/ratio-1", Buffer.from("1"));
+			await bucket.put("blobs/ratio-2", Buffer.from("2"));
+			await bucket.put("blobs/ratio-3", Buffer.from("3"));
+			r = await call("POST", "/api/_cron", { action: "cleanup" }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: future });
+			assert.equal(r.status, 409, r.text);
+			assert.ok(r.text.includes("too much"), r.text);
+			for (const k of ["blobs/ratio-1", "blobs/ratio-2", "blobs/ratio-3"]) assert.ok(await bucket.get(k), `${k} must remain when threshold stops cleanup`);
+		} finally { await mf.dispose(); }
+	}
+	{
+		// (b) exports are not orphan-cleaned and get 30-day + newest-three-verified retention.
+		const { mf, call } = await start();
+		try {
+			const bucket = await mf.getR2Bucket("FILES");
+			const base = Date.now() + 25 * 3600 * 1000;
+			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			const runs = [["r50", 50, true], ["r45", 45, true], ["r40", 40, true], ["r35", 35, true], ["r20", 20, true], ["rinv36", 36, false]];
+			for (const [run, days, valid] of runs) {
+				const key = `exports/${run}/accounts.ndjson`;
+				if (valid) await bucket.put(key, Buffer.from('{"id":1}\n'));
+				const manifest = { created_at: isoAt(base - days * 86400000), rows: 1, tables: [{ table: "accounts", rows: 1, sha256: "a".repeat(64), key }] };
+				await bucket.put(`exports/${run}/manifest.json`, Buffer.from(JSON.stringify(manifest)));
+			}
+			await bucket.put("exports/latest.json", Buffer.from('{"run":"r20"}'));
+			const r = await call("POST", "/api/_cron", { action: "cleanup" }, { headers: { "x-cron-key": "test-cron-key" }, testNowMs: base });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.deleted, 0, "export files must not be handled as orphan R2 data");
+			for (const keep of ["r40", "r35", "r20"]) {
+				assert.ok(await bucket.get(`exports/${keep}/manifest.json`), `${keep} kept`);
+				assert.ok(await bucket.get(`exports/${keep}/accounts.ndjson`), `${keep} data kept`);
+			}
+			for (const gone of ["r50", "r45"]) {
+				assert.ok(!(await bucket.get(`exports/${gone}/manifest.json`)), `${gone} valid but outside 30 days/top3 removed`);
+				assert.ok(!(await bucket.get(`exports/${gone}/accounts.ndjson`)), `${gone} data removed`);
+			}
+			assert.ok(!(await bucket.get("exports/rinv36/manifest.json")), "invalid export outside 30 days removed");
+			assert.ok(await bucket.get("exports/latest.json"), "latest pointer kept");
+		} finally { await mf.dispose(); }
+	}
 });
 
 // ---------------------------------------------------------------------------
