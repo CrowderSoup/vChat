@@ -38,6 +38,7 @@ async function start({ persist } = {}) {
 					mainModule: "worker.js",
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
+						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
 						"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
 						"app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
@@ -1307,6 +1308,64 @@ section("FIX2 receipts: reads excluded, op-scoped, 10-minute alarm", async () =>
 		assert.ok(gone, "alarm did not delete the ten-minute-old login_poll receipt");
 		assert.equal((await query(call, `SELECT count(*) AS n FROM receipts WHERE instr(answer, '${token}') > 0`))[0].n, 0);
 		assert.ok((await query(call, "SELECT count(*) AS n FROM receipts WHERE id='same-request-id'"))[0].n >= 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX3 worker retries with backoff and handles throws", async () => {
+	let mod = null;
+	try { mod = await import(new URL("./edge/retry.mjs", import.meta.url).href); } catch {}
+	assert.ok(mod && typeof mod.withRetry === "function", "worker retry helper missing");
+	const delays = mod.RETRY_DELAYS ?? [];
+	assert.ok(delays.length >= 2 && delays.every((x, i) => x > 0 && (i === 0 || x > delays[i - 1])), "delays must grow");
+	assert.ok(delays.reduce((a, b) => a + b, 0) <= 2000, "total backoff too long");
+	// unit: thrown errors retried with growing pauses, then success
+	let slept = [];
+	let calls = 0;
+	const out = await mod.withRetry(async () => { calls++; if (calls < 3) throw new Error("reset"); return "ok"; }, { sleep: async (ms) => slept.push(ms) });
+	assert.equal(out, "ok");
+	assert.equal(calls, 3);
+	assert.deepEqual(slept, delays.slice(0, 2));
+	// unit: response predicate retries only when asked; non-retryable returns at once
+	let calls2 = 0;
+	const out2 = await mod.withRetry(async () => ({ status: calls2++ === 0 ? 500 : 200, retry: calls2 === 1 }), {
+		sleep: async () => {},
+		shouldRetry: (r) => r.retry,
+	});
+	assert.equal(out2.status, 200);
+	let calls3 = 0;
+	const out3 = await mod.withRetry(async () => { calls3++; return { status: 400, retry: false }; }, { sleep: async () => {}, shouldRetry: (r) => r.retry });
+	assert.equal(out3.status, 400);
+	assert.equal(calls3, 1);
+	// integration: app.fetch throws after commit; same request id retried and receipt answers
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "fix3-g", [B]);
+		await clearInbox(call, B.token);
+		const t0 = Date.now();
+		const r = await message(call, A.token, gid, 1, "retry-me", "fix3-m", {
+			requestId: "fix3-rid", headers: { "x-vchat-test-transient-after": "1" },
+		});
+		const elapsed = Date.now() - t0;
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "sent" });
+		assert.ok(elapsed >= delays[0] - 30, `no pause before retry: ${elapsed}ms`);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM mls_envelope WHERE group_id='${gid}' AND kind='application'`))[0].n, 1);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM receipts WHERE id='fix3-rid'`))[0].n, 1);
+		// app.fetch throws before reaching object twice, then succeeds
+		const t1 = Date.now();
+		const me = await call("GET", "/api/me", undefined, { token: A.token, headers: { "x-vchat-test-transient": "2" } });
+		const elapsed2 = Date.now() - t1;
+		assert.equal(me.status, 200, me.text);
+		assert.ok(elapsed2 >= delays[0] + delays[1] - 30, `backoff too short: ${elapsed2}ms`);
+		// exhausted throws return 500 and stay within about two seconds
+		const t2 = Date.now();
+		const bad = await call("GET", "/api/me", undefined, { token: A.token, headers: { "x-vchat-test-transient": "99" } });
+		const elapsed3 = Date.now() - t2;
+		assert.equal(bad.status, 500);
+		assert.ok(elapsed3 <= 2300, `retry total too long: ${elapsed3}ms`);
 	} finally { await mf.dispose(); }
 });
 

@@ -34,6 +34,7 @@ async function start() {
 					mainModule: "worker.js",
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
+						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
 						"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
 						"app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },

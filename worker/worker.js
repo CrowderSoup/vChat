@@ -1,6 +1,7 @@
 // The Worker: vChat's Artery app. Adds time/request-id/fault headers the Blood app reads,
 // CORS/security headers Artery 0.3 has no hook for, and local test hooks.
 import app, { Store } from "./build/worker.js";
+import { withRetry } from "./edge/retry.mjs";
 
 export { Store };
 
@@ -50,6 +51,7 @@ function forwardedHeaders(request, env, requestId) {
 	for (const name of [
 		"x-vchat-now", "x-vchat-request-id", "x-vchat-fault", "x-vchat-allow-origin",
 		"x-vchat-test-now", "x-vchat-test-request-id", "x-vchat-test-fault", "x-vchat-test-drop",
+		"x-vchat-test-transient", "x-vchat-test-transient-after",
 	]) headers.delete(name);
 	headers.set("x-vchat-now", testNow || String(Math.floor(Date.now() / 1000)));
 	headers.set("x-vchat-request-id", requestId);
@@ -69,6 +71,8 @@ export default {
 		const test = env.TEST_MODE === "1";
 		const requestId = (test && request.headers.get("x-vchat-test-request-id")) || crypto.randomUUID();
 		const drop = test ? request.headers.get("x-vchat-test-drop") : null;
+		const transient = test ? Number(request.headers.get("x-vchat-test-transient") ?? "0") || 0 : 0;
+		const transientAfter = test ? Number(request.headers.get("x-vchat-test-transient-after") ?? "0") || 0 : 0;
 		const headers = forwardedHeaders(request, env, requestId);
 		const noBody = request.method === "GET" || request.method === "HEAD";
 		const body = noBody ? undefined : await request.arrayBuffer();
@@ -83,16 +87,31 @@ export default {
 			const second = await attempt();
 			return wrapResponse(request, second, env, url);
 		}
-		let response = await attempt();
 		if (drop === "external") {
-			try { await response.body?.cancel(); } catch {}
+			const lost = await attempt();
+			try { await lost.body?.cancel(); } catch {}
 			const fail = new Response("Internal Server Error\n", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
 			return wrapResponse(request, fail, env, url);
 		}
-		// Worker -> object call failures get the same request id retried; receipts make it safe.
-		for (let tries = 0; response.status === 500 && response.headers.get("x-vchat-retry") === "1" && tries < 2; tries++) {
-			try { await response.body?.cancel(); } catch {}
-			response = await attempt();
+		let response;
+		try {
+			// Retry the same request id (so receipts make it idempotent) on a thrown app/object
+			// error or a 500 whose handler says the object call failed, pausing in between.
+			response = await withRetry(async (i) => {
+				if (transient > 0 && i < transient) throw new Error("simulated reset before object");
+				const got = await attempt();
+				if (transientAfter > 0 && i < transientAfter) {
+					try { await got.body?.cancel(); } catch {}
+					throw new Error("simulated reset after object");
+				}
+				return got;
+			}, {
+				shouldRetry: (res) => res.status === 500 && res.headers.get("x-vchat-retry") === "1",
+			});
+		} catch {
+			response = new Response("Internal Server Error\n", {
+				status: 500, headers: { "content-type": "text/plain; charset=utf-8" },
+			});
 		}
 		return wrapResponse(request, response, env, url);
 	},
