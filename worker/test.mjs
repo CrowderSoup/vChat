@@ -1583,17 +1583,46 @@ section("FIX5 args JSON parsed once per Store call", async () => {
 
 // ---------------------------------------------------------------------------
 section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
+	const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const serviceAccount = {
+		project_id: "vchat-test", client_email: "firebase@vchat-test.iam.gserviceaccount.com",
+		private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+		token_uri: "https://oauth2.googleapis.com/token",
+	};
 	let fcmStatus = 200;
+	let tokenCalls = 0;
+	let accessToken = "access-1";
 	let calls = [];
+	const b64u = (x) => Buffer.from(x).toString("base64url");
+	const checkJwt = (assertion) => {
+		const parts = assertion.split(".");
+		assert.equal(parts.length, 3);
+		const head = JSON.parse(Buffer.from(parts[0], "base64url").toString());
+		const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString());
+		assert.equal(head.alg, "RS256");
+		assert.equal(claims.iss, serviceAccount.client_email);
+		assert.equal(claims.scope, "https://www.googleapis.com/auth/firebase.messaging");
+		assert.equal(claims.aud, "https://oauth2.googleapis.com/token");
+		assert.ok(claims.exp > claims.iat);
+		const ok = crypto.verify("sha256", Buffer.from(`${parts[0]}.${parts[1]}`), publicKey, Buffer.from(parts[2], "base64url"));
+		assert.ok(ok, "FCM OAuth assertion signature must verify");
+	};
 	const outbound = async (request) => {
 		const body = await request.text();
+		const u = new URL(request.url);
+		if (u.hostname === "oauth2.googleapis.com" && u.pathname === "/token" && request.method === "POST") {
+			tokenCalls++;
+			const form = new URLSearchParams(body);
+			assert.equal(form.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
+			checkJwt(form.get("assertion"));
+			return Response.json({ access_token: accessToken, token_type: "Bearer", expires_in: 3600 });
+		}
+		assert.equal(u.hostname, "fcm.googleapis.com");
+		assert.equal(request.headers.get("authorization"), `Bearer ${accessToken}`);
 		calls.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
 		return new Response(fcmStatus === 200 ? "{}" : "boom", { status: fcmStatus });
 	};
-	const { mf, call } = await start({
-		outbound,
-		envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify({ project_id: "vchat-test", access_token: "access-1" }) },
-	});
+	const { mf, call } = await start({ outbound, envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify(serviceAccount) } });
 	try {
 		await seedUser(call, "pushuser"); await seedUser(call, "p2");
 		const D1 = await newDevice(call, "pushuser", "One");
@@ -1610,11 +1639,12 @@ section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
 		// clear FCM token length limit and method check
 		assert.equal((await call("POST", "/api/devices/current/push", { fcm_token: "x".repeat(4097) }, { token: D1.token })).status, 400);
 		assert.equal((await call("GET", "/api/devices/current/push", undefined, { token: D1.token })).status, 405);
-		// immediate test push: notice + data-only FCM wake synchronously
-		calls = [];
+		// immediate test push: notice + data-only FCM wake synchronously; OAuth token fetched once
+		calls = []; tokenCalls = 0;
 		r = await call("POST", "/api/push/test", { delay_seconds: 0 }, { token: D2.token });
 		assert.equal(r.status, 200, r.text);
 		assert.deepEqual(r.json, { scheduled_in: 0, push: true });
+		assert.equal(tokenCalls, 1);
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0].url, "https://fcm.googleapis.com/v1/projects/vchat-test/messages:send");
 		assert.equal(calls[0].headers.authorization, "Bearer access-1");
@@ -1663,8 +1693,10 @@ section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
 		assert.equal(JSON.parse(calls[calls.length - 1].body).message.token, "fcm-retry");
 		const afterRetry = await query(call, `SELECT attempts FROM work_outbox WHERE id=${pending[0].id}`);
 		assert.ok(afterRetry.length === 0 || afterRetry[0].attempts >= 2);
+		// token stays cached across dispatches
+		assert.equal(tokenCalls, 1);
 		// cron fallback picks pending work even if no alarm was scheduled
-		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[\"${D2.id}\"]', '${new Date().toISOString()}', 0, 0, NULL, '')` });
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[\"${D2.id}\"]', '${isoAt(Date.now())}', 0, 0, NULL, '')` });
 		calls = [];
 		r = await cron(call, "dispatch");
 		assert.equal(r.status, 200, r.text);
@@ -1688,9 +1720,77 @@ section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
 		assert.equal(JSON.parse(calls[0].body).message.data.t, "wake");
 		// alarm retry/duplicate dispatch does not duplicate the Notice (timer_id marker)
 		const tid = (await query(call, "SELECT timer_id FROM push_notice WHERE device_id='" + O.id + "' ORDER BY id DESC LIMIT 1"))[0].timer_id;
-		await call("POST", "/api/_test/exec", { sql: `INSERT OR REPLACE INTO push_timers (id, device_id, due_at_ms, kind, created_at, done_at) VALUES (${tid}, '${O.id}', 0, 'test_notice', '${new Date().toISOString()}', NULL)` });
+		await call("POST", "/api/_test/exec", { sql: `INSERT OR REPLACE INTO push_timers (id, device_id, due_at_ms, kind, created_at, done_at) VALUES (${tid}, '${O.id}', 0, 'test_notice', '${isoAt(Date.now())}', NULL)` });
 		await cron(call, "alarm");
 		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE timer_id=" + tid))[0].n, 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FCM-1 real OAuth JWT signature, cache refresh near expiry and failure keeps outbox", async () => {
+	const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const wrong = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const serviceAccount = {
+		project_id: "vchat-test", client_email: "firebase@vchat-test.iam.gserviceaccount.com",
+		private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+		token_uri: "https://oauth2.googleapis.com/token",
+	};
+	let verifyKey = publicKey;
+	let expiresIn = 120;
+	let tokenCalls = 0;
+	const fcmTokens = [];
+	const outbound = async (request) => {
+		const body = await request.text();
+		const u = new URL(request.url);
+		if (u.hostname === "oauth2.googleapis.com") {
+			tokenCalls++;
+			const form = new URLSearchParams(body);
+			const assertion = form.get("assertion") ?? "";
+			const [head, claims, sig] = assertion.split(".");
+			const ok = crypto.verify("sha256", Buffer.from(`${head}.${claims}`), verifyKey, Buffer.from(sig ?? "", "base64url"));
+			if (!ok) return new Response("bad signature", { status: 400 });
+			return Response.json({ access_token: `tok-${tokenCalls}`, token_type: "Bearer", expires_in: expiresIn });
+		}
+		if (u.hostname === "fcm.googleapis.com") {
+			fcmTokens.push(request.headers.get("authorization"));
+			return new Response("{}", { status: 200 });
+		}
+		return new Response("no", { status: 404 });
+	};
+	const { mf, call } = await start({ outbound, envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify(serviceAccount) } });
+	try {
+		await seedUser(call, "u");
+		const D = await newDevice(call, "u");
+		await call("POST", "/api/devices/current/push", { fcm_token: "tok" }, { token: D.token });
+		// A token endpoint rejecting the signature leaves the wake pending.
+		verifyKey = wrong.publicKey;
+		const base = 1800000000000;
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '["${D.id}"]', '${isoAt(base)}', 0, 0, NULL, '')` });
+		let wid = (await query(call, "SELECT max(id) AS id FROM work_outbox"))[0].id;
+		let r = await cron(call, "dispatch", { testNowMs: base });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(fcmTokens.length, 0, "no FCM send when OAuth exchange fails");
+		let row = (await query(call, `SELECT done_at, attempts, last_error FROM work_outbox WHERE id=${wid}`))[0];
+		assert.equal(row.done_at, null);
+		assert.equal(row.attempts, 1);
+		assert.ok(row.last_error.length > 0);
+		// Fix the key; token is fetched and used; within usable lifetime a new dispatch does not fetch one.
+		verifyKey = publicKey;
+		r = await cron(call, "dispatch", { testNowMs: base + 2000 });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(tokenCalls, 2);
+		assert.deepEqual(fcmTokens, ["Bearer tok-2"]);
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '["${D.id}"]', '${isoAt(base + 20000)}', 0, 0, NULL, '')` });
+		r = await cron(call, "dispatch", { testNowMs: base + 20000 });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(tokenCalls, 2, "cached token reused");
+		assert.deepEqual(fcmTokens, ["Bearer tok-2", "Bearer tok-2"]);
+		// After nearly expiring (120s token minus 60s margin), a new exchange happens.
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '["${D.id}"]', '${isoAt(base + 65000)}', 0, 0, NULL, '')` });
+		r = await cron(call, "dispatch", { testNowMs: base + 65000 });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(tokenCalls, 3);
+		assert.deepEqual(fcmTokens, ["Bearer tok-2", "Bearer tok-2", "Bearer tok-3"]);
 	} finally { await mf.dispose(); }
 });
 
