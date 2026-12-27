@@ -1,4 +1,5 @@
-// Run a subset of the real vchat CLI contract against the Worker (through a local HTTP proxy).
+// All 23 real vchat-cli contract scenarios against the Worker through a local HTTP proxy.
+// Django-ORM setup/assertions become /api/_test routes; local CLI state uses node:sqlite.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -12,7 +13,7 @@ import { Miniflare } from "miniflare";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
 const CLI = process.env.VCHAT_CLI ?? path.resolve(root, "..", "core", "target", "debug", "vchat");
-const b64 = (x) => Buffer.from(x).toString("base64");
+const TEST_KEY = "test-test-key";
 
 const mf = new Miniflare({
 	workers: [{
@@ -27,7 +28,8 @@ const mf = new Miniflare({
 				RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
 				LOAD_KEY: { type: "text", value: "test-load-key" },
 				CRON_KEY: { type: "text", value: "test-cron-key" },
-				TEST_KEY: { type: "text", value: "test-test-key" },
+				TEST_KEY: { type: "text", value: TEST_KEY },
+				OPS_KEY: { type: "text", value: "test-ops-key" },
 			},
 			exports: { Store: { type: "durable-object", storage: "sqlite" } },
 			manifest: {
@@ -35,9 +37,9 @@ const mf = new Miniflare({
 				modules: {
 					"worker.js": { type: "esm", contents: read("worker.js").replace("./build/worker.js", "./generated.js") },
 					"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
-						"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },
+					"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },
 					"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
-						"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
+					"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
 					"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 					"generated.js": { type: "esm", contents: read("build/worker.js") },
 					"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
@@ -55,6 +57,7 @@ const proxy = http.createServer(async (req, res) => {
 		const headers = new Headers();
 		for (const [k, v] of Object.entries(req.headers)) {
 			if (v === undefined) continue;
+			if (["host", "connection", "content-length", "accept-encoding"].includes(k.toLowerCase())) continue;
 			headers.set(k, Array.isArray(v) ? v.join(", ") : v);
 		}
 		const r = await mf.dispatchFetch(`http://127.0.0.1:${port}${req.url}`, {
@@ -68,8 +71,6 @@ const proxy = http.createServer(async (req, res) => {
 			if (["set-cookie", "transfer-encoding", "content-length", "connection", "content-encoding"].includes(lk)) continue;
 			res.setHeader(k, v);
 		}
-		const cookies = r.headers.getSetCookie?.() ?? [];
-		if (cookies.length) res.setHeader("set-cookie", cookies);
 		const out = Buffer.from(await r.arrayBuffer());
 		res.end(out);
 	} catch (e) {
@@ -82,24 +83,32 @@ const port = proxy.address().port;
 const base = `http://127.0.0.1:${port}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vchat-contract-port-"));
 
-async function post(pathname, body) {
-	const r = await fetch(base + pathname, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-	return { status: r.status, json: await r.json().catch(() => null), text: await r.text() };
+async function testApi(pathname, body) {
+	const r = await fetch(base + pathname, { method: "POST", headers: { "content-type": "application/json", "x-test-key": TEST_KEY }, body: JSON.stringify(body) });
+	const text = await r.text();
+	return { status: r.status, json: (() => { try { return JSON.parse(text); } catch { return null; } })(), text };
 }
-async function seedAccount(username, first, email = "") {
-	const r = await fetch(base + "/api/_test/seed-account", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username, first_name: first, email }) });
-	assert.equal(r.status, 200, await r.text());
-}
-async function newDevice(username, token) {
-	const r = await fetch(base + "/api/_test/create-device", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username, name: "CLI", platform: "cli", token }) });
-	assert.equal(r.status, 200, await r.text());
+async function query(sql) {
+	const r = await testApi("/api/_test/query", { sql });
+	assert.equal(r.status, 200, r.text);
 	return r.json;
 }
-function cli(token, state, ...args) {
+async function exec(sql) {
+	const r = await testApi("/api/_test/exec", { sql });
+	assert.equal(r.status, 200, r.text);
+}
+async function seedAccount(username, first, email = "") {
+	const r = await testApi("/api/_test/seed-account", { username, first_name: first, email });
+	assert.equal(r.status, 200, r.text);
+}
+async function newDevice(username, token, name = "CLI", platform = "cli") {
+	const r = await testApi("/api/_test/create-device", { username, name, platform, token });
+	assert.equal(r.status, 200, r.text);
+	return r.json;
+}
+function runCli(token, state, server, ...args) {
 	return new Promise((resolve) => {
-		const child = spawn(CLI, ["--state", state, ...args], {
-			env: { ...process.env, VCHAT_SERVER: base, VCHAT_TOKEN: token },
-		});
+		const child = spawn(CLI, ["--state", state, ...args], { env: { ...process.env, VCHAT_SERVER: server, VCHAT_TOKEN: token } });
 		let stdout = "", stderr = "";
 		child.stdout.on("data", (d) => stdout += d);
 		child.stderr.on("data", (d) => stderr += d);
@@ -110,6 +119,41 @@ function cli(token, state, ...args) {
 		});
 	});
 }
+const uid = () => Math.random().toString(36).slice(2);
+async function makeDevice(username, dirName = "d") {
+	const token = `vct_${username}_${uid()}`;
+	await newDevice(username, token);
+	const state = path.join(tmp, `${dirName}-${uid()}`);
+	const dev = {
+		token, state, server: base,
+		async run(...args) {
+			const r = await runCli(token, state, this.server, ...args);
+			if (r.code !== 0) throw new Error(`vchat ${args.join(" ")} failed (${r.code}): ${r.stderr}`);
+			return r.lines;
+		},
+		async raw(...args) { return runCli(token, state, this.server, ...args); },
+	};
+	return dev;
+}
+let pairN = 0;
+async function pair() {
+	const n = ++pairN;
+	const ua = `aaron_${n}_${uid()}`, uz = `avery_${n}_${uid()}`;
+	await seedAccount(ua, "Aaron"); await seedAccount(uz, "Avery");
+	const a = await makeDevice(ua, "a");
+	const z = await makeDevice(uz, "z");
+	const [aw] = await a.run("whoami");
+	const [zw] = await z.run("whoami");
+	assert.equal(aw.handle, ua); assert.equal(zw.handle, uz);
+	a.handle = ua; z.handle = uz; a.id = aw.device; z.id = zw.device;
+	return { a, z };
+}
+async function freshUser(prefix, first = "Someone") {
+	const username = `${prefix}_${uid()}`;
+	await seedAccount(username, first);
+	return username;
+}
+const bodies = (events) => events.filter((e) => e.event === "message").map((e) => e.message.body);
 const results = [];
 async function scenario(name, fn) {
 	const dir = fs.mkdtempSync(path.join(tmp, "s-"));
@@ -117,167 +161,446 @@ async function scenario(name, fn) {
 	catch (e) { results.push(["FAIL", name]); console.error("FAIL", name, e?.stack ?? e); }
 }
 
-await seedAccount("aaron", "Aaron");
-await seedAccount("AveryQuinn", "Avery");
 await seedAccount("Dad", "Dad");
-const ta = "vct_contract_aaron", tz = "vct_contract_avery";
-await newDevice("aaron", ta);
-await newDevice("AveryQuinn", tz);
 
-async function pair() {
-	const da = path.join(tmp, "a-" + Math.random().toString(36).slice(2));
-	const dz = path.join(tmp, "z-" + Math.random().toString(36).slice(2));
-	await new Promise((r) => setTimeout(r, 2));
-	// fresh device rows/tokens per scenario to isolate state
-	const tokenA = "vct_a_" + Math.random().toString(36).slice(2);
-	const tokenZ = "vct_z_" + Math.random().toString(36).slice(2);
-	await newDevice("aaron", tokenA);
-	await newDevice("AveryQuinn", tokenZ);
-	const a = { token: tokenA, state: da, run: (...args) => cli(tokenA, da, ...args) };
-	const z = { token: tokenZ, state: dz, run: (...args) => cli(tokenZ, dz, ...args) };
-	console.log("whoami", (await a.run("whoami")).code, (await z.run("whoami")).code);
-	return { a, z };
-}
-
-await scenario("dm, send, sync, epoch", async () => {
+await scenario("dm both ways and nothing readable on server", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn");
-	assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
-	assert.equal(chat.peer_handle, "AveryQuinn");
-	r = await a.run("send", "@AveryQuinn", "milk + eggs? CANARY-1");
-	assert.equal(r.code, 0, r.stderr);
-	console.log("send line", r.lines[0]);
-	r = await z.run("sync");
-	assert.equal(r.code, 0, r.stderr);
-	console.log("z sync", JSON.stringify(r.lines).slice(0, 500));
-	r = await a.run("epoch", "@AveryQuinn");
-	assert.equal(r.code, 0, r.stderr);
-	console.log("epoch", JSON.stringify(r.lines));
+	let r = await a.run("dm", z.handle); const [chat] = r;
+	await a.run("send", "@" + z.handle, "milk + eggs? CANARY-1");
+	let events = await z.run("sync");
+	assert.equal(events[0].event, "chat_started"); assert.equal(events[0].chat.peer_handle, a.handle);
+	assert.deepEqual(bodies(events), ["milk + eggs? CANARY-1"]);
+	await z.run("send", chat.id, "got it CANARY-2");
+	assert.deepEqual(bodies(await a.run("sync")), ["got it CANARY-2"]);
+	const count = await query(`SELECT count(*) AS n FROM mls_envelope WHERE recipient_id IN ('${a.id}','${z.id}')`);
+	assert.equal(count[0].n, 0);
+	await a.run("send", "@" + z.handle, "CANARY-3");
+	const rows = await query(`SELECT data FROM mls_envelope WHERE recipient_id='${z.id}'`);
+	assert.ok(rows.length > 0);
+	const stored = rows.map((r) => Buffer.from(r.data, "base64")).reduce((x, y) => Buffer.concat([x, y]), Buffer.alloc(0));
+	assert.ok(stored.length > 0 && !stored.includes(Buffer.from("CANARY")));
+	assert.deepEqual(await a.run("epoch", "@" + z.handle), [{ epoch: 1 }]);
+	assert.deepEqual(await z.run("epoch", chat.id), [{ epoch: 1 }]);
 });
 
-await scenario("two-way message and delivered marks", async () => {
+await scenario("racing commits resolve", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
-	r = await a.run("send", chat.id, "one"); assert.equal(r.code, 0, r.stderr);
-	const sent = r.lines[0];
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	const msg = r.lines.find((e) => e.event === "message");
-	assert.equal(msg.message.body, "one");
-	r = await a.run("delivered");
-	assert.equal(r.code, 0, r.stderr);
-	assert.ok(r.lines.some((e) => e.event === "delivered" && e.message === sent.id), JSON.stringify(r.lines));
-	r = await z.run("send", chat.id, "two"); assert.equal(r.code, 0, r.stderr);
-	r = await a.run("sync"); assert.equal(r.code, 0, r.stderr);
-	assert.ok(r.lines.some((e) => e.event === "message" && e.message.body === "two"));
-});
-
-await scenario("racing commits and offline catch-up", async () => {
-	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
+	const [chat] = await a.run("dm", z.handle);
 	await z.run("sync");
-	r = await a.run("update", chat.id); assert.equal(r.code, 0, r.stderr);
-	r = await z.run("update", chat.id); assert.equal(r.code, 0, r.stderr);
-	console.log("update epochs", r.lines);
+	await a.run("update", chat.id);
+	assert.deepEqual(await z.run("update", chat.id), [{ epoch: 3 }]);
 	await a.run("sync");
-	for (let i = 0; i < 25; i++) {
-		r = await a.run("send", chat.id, `offline ${i}`);
-		assert.equal(r.code, 0, r.stderr);
-	}
-	r = await z.run("sync");
-	const bodies = r.lines.filter((e) => e.event === "message").map((e) => e.message.body);
-	assert.deepEqual(bodies, Array.from({ length: 25 }, (_, i) => `offline ${i}`));
+	await a.run("send", chat.id, "after the race");
+	assert.deepEqual(bodies(await z.run("sync")), ["after the race"]);
+	await z.run("send", chat.id, "me too");
+	assert.deepEqual(bodies(await a.run("sync")), ["me too"]);
 });
 
-await scenario("photo encrypted upload/download and typing", async () => {
+await scenario("offline device catches up in order", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
-	await z.run("sync");
-	const picture = path.join(tmp, "sunrise.jpg");
-	const bytes = Buffer.concat(Array.from({ length: 10 }, () => Buffer.from("JPEG CANARY-PHOTO ")));
-	fs.writeFileSync(picture, bytes);
-	r = await a.run("photo", chat.id, picture, "Sunrise on the run");
-	assert.equal(r.code, 0, r.stderr);
-	const sent = r.lines[0];
-	assert.equal(sent.kind, "photo");
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	const ev = r.lines.find((e) => e.event === "message" && e.message.kind === "photo");
-	assert.ok(ev, JSON.stringify(r.lines).slice(0, 300));
-	const out = path.join(tmp, "got.jpg");
-	r = await z.run("getphoto", ev.message.id, out);
-	assert.equal(r.code, 0, r.stderr);
-	assert.deepEqual(fs.readFileSync(out), bytes);
-	r = await z.run("typing", chat.id); assert.equal(r.code, 0, r.stderr);
+	await a.run("dm", z.handle);
+	for (let i = 0; i < 120; i++) await a.run("send", "@" + z.handle, `msg ${i}`);
+	assert.deepEqual(bodies(await z.run("sync")), Array.from({ length: 120 }, (_, i) => `msg ${i}`));
 });
 
-await scenario("reactions and link cards", async () => {
+await scenario("sending into moved on group syncs and retries", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
-	r = await a.run("send", chat.id, "tacos tonight?"); assert.equal(r.code, 0, r.stderr);
-	const sent = r.lines[0];
+	const [chat] = await a.run("dm", z.handle);
 	await z.run("sync");
-	r = await z.run("react", sent.id, "❤️"); assert.equal(r.code, 0, r.stderr);
-	assert.deepEqual(r.lines[0].reactions, [{ emoji: "❤️", handles: ["AveryQuinn"] }]);
-	r = await a.run("sync"); assert.equal(r.code, 0, r.stderr);
-	assert.ok(r.lines.some((e) => e.event === "reaction" && e.message === sent.id));
+	await z.run("update", chat.id);
+	await a.run("send", chat.id, "sent from a stale epoch");
+	assert.deepEqual(bodies(await z.run("sync")), ["sent from a stale epoch"]);
+});
+
+await scenario("unknown person", async () => {
+	const { a } = await pair();
+	const r = await a.raw("dm", "nobody");
+	assert.notEqual(r.code, 0);
+});
+
+await scenario("outbox survives being offline", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	const online = a.server;
+	a.server = "http://127.0.0.1:9";
+	const [queued] = await a.run("queue", chat.id, "sent while offline");
+	assert.equal(queued.state, "pending");
+	assert.deepEqual(await a.run("flush"), []);
+	const [summary] = (await a.run("summaries"))[0];
+	assert.equal(summary.last.state, "pending");
+	a.server = online;
+	const [sent] = await a.run("flush");
+	assert.equal(sent.id, queued.id); assert.equal(sent.state, "sent");
+	assert.deepEqual(bodies(await z.run("sync")), ["sent while offline"]);
+});
+
+await scenario("unread counts", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	await a.run("send", chat.id, "one");
+	await a.run("send", chat.id, "two");
+	await z.run("sync");
+	const [[summary]] = await z.run("summaries");
+	assert.equal(summary.unread, 2); assert.equal(summary.last.body, "two"); assert.equal(summary.chat.title, "Aaron");
+	await z.run("read", chat.id);
+	assert.equal((await z.run("summaries"))[0][0].unread, 0);
+});
+
+await scenario("space channels mentions", async () => {
+	const { a, z } = await pair();
+	const [space] = await a.run("space", "Household");
+	assert.equal(space.kind, "space"); assert.equal(space.title, "Household");
+	const [[general]] = await a.run("channels", space.id);
+	assert.equal(general.title, "general"); assert.equal(general.space, space.id);
+	await a.run("invite", space.id, z.handle);
+	await z.run("sync");
+	const [[zSpace]] = await z.run("spaces");
+	assert.equal(zSpace.title, "Household");
+	const [[zGeneral]] = await z.run("channels", zSpace.id);
+	assert.equal(zGeneral.title, "general");
+	assert.deepEqual(await z.run("members", zSpace.id), [[a.handle, z.handle].sort()]);
+	await a.run("send", general.id, "dinner? @" + z.handle);
+	const [event] = (await z.run("sync")).filter((e) => e.event === "message");
+	assert.deepEqual(event.message.mentions, [z.handle]);
+	const [groceries] = await z.run("channel", zSpace.id, "Groceries");
+	assert.equal(groceries.title, "groceries");
+	await a.run("sync");
+	const titles = (await a.run("channels", space.id))[0].map((c) => c.title).sort();
+	assert.deepEqual(titles, ["general", "groceries"]);
+	await z.run("send", groceries.id, "milk");
+	assert.deepEqual(bodies(await a.run("sync")), ["milk"]);
+	const [summaries] = await a.run("summaries");
+	assert.deepEqual([...new Set(summaries.map((s) => s.chat.kind))], ["channel"]);
+	assert.deepEqual([...new Set(summaries.map((s) => s.space_title))], ["Household"]);
+	await a.run("rename", groceries.id, "shopping list");
+	await z.run("sync");
+	assert.ok((await z.run("channels", zSpace.id))[0].some((c) => c.title === "shopping-list"));
+});
+
+await scenario("photos are encrypted end to end", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	const picture = path.join(tmp, `sunrise-${uid()}.jpg`);
+	const pictureBytes = Buffer.concat(Array.from({ length: 200 }, () => Buffer.from("\xff\xd8 JPEG CANARY-PHOTO ")));
+	fs.writeFileSync(picture, pictureBytes);
+	const [sent] = await a.run("photo", chat.id, picture, "Sunrise on the run");
+	assert.equal(sent.kind, "photo"); assert.equal(sent.body, "Sunrise on the run"); assert.ok(sent.photo.blob);
+	const [event] = (await z.run("sync")).filter((e) => e.event === "message");
+	assert.equal(event.message.photo.sha256, sent.photo.sha256);
+	const out = path.join(tmp, `got-${uid()}.jpg`);
+	await z.run("getphoto", event.message.id, out);
+	assert.deepEqual(fs.readFileSync(out), pictureBytes);
+	const bucket = await mf.getR2Bucket("FILES");
+	const list = await bucket.list();
+	const stored = [];
+	for (const obj of list.objects) if (obj.key.startsWith("blobs/")) { const got = await bucket.get(obj.key); if (got) stored.push(Buffer.from(await got.arrayBuffer())); }
+	const all = Buffer.concat(stored);
+	assert.ok(all.length > 0 && !all.includes(Buffer.from("CANARY-PHOTO")));
+});
+
+await scenario("reactions", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	const [sent] = await a.run("send", chat.id, "tacos tonight?");
+	await z.run("sync");
+	const [reacted] = await z.run("react", sent.id, "❤️");
+	assert.deepEqual(reacted.reactions, [{ emoji: "❤️", handles: [z.handle] }]);
+	const events = await a.run("sync");
+	assert.ok(events.some((e) => e.event === "reaction" && e.chat === chat.id && e.message === sent.id));
+	const [mine] = await a.run("messages", chat.id);
+	assert.deepEqual(mine[0].reactions, [{ emoji: "❤️", handles: [z.handle] }]);
+	assert.deepEqual((await a.run("messages", chat.id))[0].map((m) => m.body), ["tacos tonight?"]);
+	const [summary] = (await a.run("summaries"))[0];
+	assert.equal(summary.unread, 0); assert.equal(summary.last.body, "tacos tonight?");
+	assert.deepEqual((await z.run("react", sent.id, "❤️"))[0].reactions, []);
+	await a.run("sync");
+	assert.deepEqual((await a.run("messages", chat.id))[0][0].reactions, []);
+});
+
+await scenario("linking a second device", async () => {
+	const { a, z } = await pair();
+	const [dm] = await a.run("dm", z.handle);
+	const [space] = await a.run("space", "Household");
+	await a.run("invite", space.id, z.handle);
+	await z.run("sync");
+	const laptop = await makeDevice(a.handle, "laptop");
+	const [code] = await laptop.run("code");
+	assert.equal(code.awaiting, true); assert.equal(code.code.length, 7);
+	const [pending] = await a.run("devices");
+	assert.equal(pending.length, 1);
+	assert.equal(pending[0].code, code.code);
+	assert.equal(pending[0].platform, "cli");
+	await a.run("approve", pending[0].id);
+	assert.deepEqual(await a.run("devices"), [[]]);
+	await laptop.run("sync");
+	assert.equal((await laptop.run("code"))[0].awaiting, false);
+	const chats = Object.fromEntries((await laptop.run("chats"))[0].map((c) => [c.kind, c]));
+	assert.equal(chats.dm.peer_handle, z.handle);
+	assert.equal(chats.channel.title, "general");
+	await z.run("send", dm.id, "both of you?");
+	assert.deepEqual(bodies(await a.run("sync")), ["both of you?"]);
+	assert.deepEqual(bodies(await laptop.run("sync")), ["both of you?"]);
+	await laptop.run("send", dm.id, "yep, from the laptop");
+	assert.deepEqual(bodies(await z.run("sync")), ["yep, from the laptop"]);
+	const [event] = (await a.run("sync")).filter((e) => e.event === "message");
+	assert.equal(event.message.outgoing, true);
+});
+
+await scenario("not me signs the device out", async () => {
+	const { a, z } = await pair();
+	await a.run("dm", z.handle);
+	const intruder = await makeDevice(a.handle, "intruder");
+	await intruder.run("whoami");
+	const [pending] = await a.run("devices");
+	assert.equal(pending.length, 1);
+	await a.run("reject", pending[0].id);
+	const r = await intruder.raw("sync");
+	assert.notEqual(r.code, 0);
+});
+
+await scenario("approving before any chats then making a space", async () => {
+	const username = await freshUser("firstevening", "Aaron");
+	const phone = await makeDevice(username, "phone");
+	await phone.run("whoami");
+	const laptop = await makeDevice(username, "laptop");
+	assert.equal((await laptop.run("code"))[0].awaiting, true);
+	const [pending] = await phone.run("devices");
+	assert.equal(pending.length, 1);
+	await phone.run("approve", pending[0].id);
+	assert.equal((await laptop.run("code"))[0].awaiting, false);
+	const [space] = await phone.run("space", "CPU");
+	await laptop.run("sync");
+	assert.deepEqual((await laptop.run("chats"))[0].map((c) => [c.kind, c.title]), [["channel", "general"]]);
+	assert.deepEqual((await laptop.run("spaces"))[0].map((s) => s.title), ["CPU"]);
+	await laptop.run("channel", space.id, "builds");
+	await phone.run("sync");
+	assert.ok((await phone.run("chats"))[0].some((c) => c.title === "builds"));
+});
+
+await scenario("inviting someone before they install", async () => {
+	const { a } = await pair();
+	const [space] = await a.run("space", "Crowders");
+	assert.deepEqual(await a.run("invite", space.id, "Dad"), [{ added: false }]);
+	assert.deepEqual(await a.run("waiting", space.id), [["Dad"]]);
+	const [dm] = await a.run("dm", "Dad");
+	assert.equal(dm.peer_handle, "Dad");
+	await a.run("send", dm.id, "get vChat!");
+	const bad = await a.raw("invite", space.id, "nobody");
+	assert.notEqual(bad.code, 0);
+	const d = await makeDevice("Dad", "dad");
+	const [dw] = await d.run("whoami");
+	assert.equal(dw.handle, "Dad");
+	await a.run("sync");
+	assert.deepEqual(await a.run("waiting", space.id), [[]]);
+	await d.run("sync");
+	const kinds = (await d.run("chats"))[0].map((c) => [c.kind, c.title]);
+	assert.ok(kinds.some(([k, t]) => k === "channel" && t === "general"));
+	assert.deepEqual((await d.run("spaces"))[0].map((s) => s.title), ["Crowders"]);
+	assert.ok(kinds.some(([k]) => k === "dm"));
+	await a.run("send", dm.id, "there you are");
+	assert.deepEqual(bodies(await d.run("sync")), ["there you are"]);
+});
+
+await scenario("a chat missing your other device gets it", async () => {
+	const username = await freshUser("cpuuser", "Aaron");
+	const phone = await makeDevice(username, "phone");
+	await phone.run("whoami");
+	const laptop = await makeDevice(username, "laptop");
+	await laptop.run("whoami");
+	const [pending] = await phone.run("devices");
+	assert.equal(pending.length, 1);
+	await phone.run("space", "CPU");
+	await laptop.run("sync");
+	assert.deepEqual(await laptop.run("spaces"), [[]]);
+	const db = new DatabaseSync(path.join(phone.state, "vchat.db"));
+	db.prepare("UPDATE vchat_own_devices SET state = 'approved' WHERE device_id = ?").run(pending[0].id);
+	db.close();
+	await phone.run("sync");
+	await laptop.run("sync");
+	assert.deepEqual((await laptop.run("spaces"))[0].map((s) => s.title), ["CPU"]);
+	assert.deepEqual((await laptop.run("chats"))[0].map((c) => c.title), ["general"]);
+	assert.equal((await laptop.run("code"))[0].awaiting, false);
+});
+
+await scenario("leaving a space you are alone in", async () => {
+	const username = await freshUser("aloneuser", "Aaron");
+	const phone = await makeDevice(username, "phone");
+	await phone.run("whoami");
+	const laptop = await makeDevice(username, "laptop");
+	await laptop.run("whoami");
+	const [pending] = await phone.run("devices");
+	assert.equal(pending.length, 1);
+	await phone.run("approve", pending[0].id);
+	const [keep] = await phone.run("space", "CPU");
+	const [spare] = await phone.run("space", "CPU");
+	await laptop.run("sync");
+	assert.equal((await laptop.run("spaces"))[0].length, 2);
+	await phone.run("leave", spare.id);
+	assert.deepEqual((await phone.run("spaces"))[0].map((s) => s.id), [keep.id]);
+	assert.equal((await phone.run("chats"))[0].length, 1);
+	const events = await laptop.run("sync");
+	assert.equal(events.filter((e) => e.event === "chat_left").length, 2);
+	assert.deepEqual((await laptop.run("spaces"))[0].map((s) => s.id), [keep.id]);
+	assert.equal((await laptop.run("chats"))[0].length, 1);
+	await laptop.run("sync");
+	const rows = await query(`SELECT count(*) AS n FROM mls_group WHERE id='${spare.id}'`);
+	assert.equal(rows[0].n, 0);
+});
+
+await scenario("leaving a shared space", async () => {
+	const { a, z } = await pair();
+	const [space] = await a.run("space", "Household");
+	await a.run("invite", space.id, z.handle);
+	await z.run("sync");
+	const [general] = (await z.run("chats"))[0].filter((c) => c.kind === "channel");
+	await z.run("leave", space.id);
+	assert.deepEqual(await z.run("spaces"), [[]]);
+	await a.run("sync");
+	assert.deepEqual(await a.run("members", space.id), [[a.handle]]);
+	await a.run("send", general.id, "just me now");
+	assert.deepEqual(bodies(await z.run("sync")), []);
+});
+
+await scenario("a link card travels in the message", async () => {
+	const { a, z } = await pair();
+	const [dm] = await a.run("dm", z.handle);
+	await z.run("sync");
 	const card = { url: "https://youtu.be/x", title: "A " + "very ".repeat(100) + "long title", site: "YouTube", image: "AAAA" };
-	r = await a.run("send-card", chat.id, "watch https://youtu.be/x", JSON.stringify(card));
-	assert.equal(r.code, 0, r.stderr);
-	assert.equal(r.lines[0].link.site, "YouTube");
+	const [sent] = await a.run("send-card", dm.id, "watch https://youtu.be/x", JSON.stringify(card));
+	assert.equal(sent.link.site, "YouTube");
+	const [event] = (await z.run("sync")).filter((e) => e.event === "message");
+	const link = event.message.link;
+	assert.equal(link.url, "https://youtu.be/x"); assert.equal(link.image, "AAAA");
+	assert.equal([...link.title].length, 300); assert.ok(link.title.endsWith("…"));
+	const [noLink] = await a.run("send-card", dm.id, "no link here", JSON.stringify(card));
+	assert.equal(noLink.link, null);
+	const bad = { url: "javascript:alert(1)", title: "x" };
+	const [dropped] = await a.run("send-card", dm.id, "javascript:alert(1)", JSON.stringify(bad));
+	assert.equal(dropped.link, null);
 });
 
-await scenario("space, channels and mentions", async () => {
+await scenario("several photos in one message", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("space", "Household"); assert.equal(r.code, 0, r.stderr);
-	const space = r.lines[0];
-	r = await a.run("channels", space.id); assert.equal(r.code, 0, r.stderr);
-	const general = r.lines[0][0];
-	assert.equal(general.title, "general");
-	r = await a.run("invite", space.id, "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
+	const [chat] = await a.run("dm", z.handle);
+	const files = [];
+	for (let n = 0; n < 3; n++) {
+		const picture = path.join(tmp, `zoo${n}-${uid()}.jpg`);
+		fs.writeFileSync(picture, Buffer.from(`JPEG ZOO-${n} `.repeat(100)));
+		files.push(picture);
+	}
+	const [sent] = await a.run("photos", chat.id, ...files, "--", "Zoo day");
+	assert.equal(sent.body, "Zoo day"); assert.equal(sent.photos.length, 3);
+	assert.deepEqual(sent.photo, sent.photos[0]);
+	const [event] = (await z.run("sync")).filter((e) => e.event === "message");
+	const got = event.message;
+	assert.deepEqual(got.photos.map((p) => p.sha256), sent.photos.map((p) => p.sha256));
+	for (let n = 0; n < files.length; n++) {
+		const out = path.join(tmp, `gotzoo${n}-${uid()}.jpg`);
+		await z.run("getphoto", got.id, out, String(n));
+		assert.deepEqual(fs.readFileSync(out), fs.readFileSync(files[n]));
+	}
+});
+
+await scenario("a reply quotes the message", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	const [question] = await a.run("send", chat.id, "Pizza Friday or the new Thai place? " + "x".repeat(100));
 	await z.run("sync");
-	r = await z.run("spaces"); assert.equal(r.code, 0, r.stderr);
-	assert.ok(r.lines[0].some((s) => s.title === "Household"));
-	r = await a.run("send", general.id, "dinner? @AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	const event = r.lines.find((e) => e.event === "message");
-	assert.deepEqual(event.message.mentions, ["AveryQuinn"]);
+	const [reply] = await z.run("reply", chat.id, question.id, "Thai!");
+	assert.equal(reply.reply_to, question.id);
+	assert.equal(reply.reply_preview.sender, a.handle);
+	assert.ok(reply.reply_preview.text.startsWith("Pizza Friday")); assert.equal([...reply.reply_preview.text].length, 80);
+	const [event] = (await a.run("sync")).filter((e) => e.event === "message");
+	assert.equal(event.message.reply_to, question.id);
+	assert.deepEqual(event.message.reply_preview, reply.reply_preview);
+	assert.equal(event.message.reply_found, true);
+	const [msgs] = await a.run("messages", chat.id);
+	assert.deepEqual(msgs.map((m) => m.reply_found), [false, true]);
+	const [plain] = await z.run("reply", chat.id, "no-such-message", "hm");
+	assert.equal(plain.reply_to, null); assert.equal(plain.reply_preview, null); assert.equal(plain.reply_found, false);
+});
+
+await scenario("delivered marks", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	const [sent] = await a.run("send", chat.id, "on my way");
+	assert.equal(sent.state, "sent"); assert.equal(sent.delivered, false);
+	assert.deepEqual(await a.run("delivered"), []);
+	await z.run("sync");
+	const del = await query(`SELECT message_id, group_id FROM mls_delivery WHERE message_id='${sent.id}'`);
+	assert.equal(del[0].message_id, sent.id);
+	assert.deepEqual(await a.run("delivered"), [{ event: "delivered", chat: chat.id, message: sent.id }]);
+	const [mine] = await a.run("messages", chat.id);
+	assert.equal(mine[0].delivered, true);
+	assert.deepEqual(await a.run("delivered"), []);
+	await z.run("send", chat.id, "drive safe");
+	await z.run("react", sent.id, "❤️");
+	const events = await a.run("sync");
+	assert.ok(!events.some((e) => e.event === "delivered"));
+	const count = await query(`SELECT count(*) AS n FROM mls_delivery WHERE group_id='${del[0].group_id}'`);
+	assert.equal(count[0].n, 2);
+	const [again] = await a.run("send", chat.id, "see you soon");
+	await z.run("sync");
+	assert.ok((await a.run("sync")).some((e) => e.event === "delivered" && e.chat === chat.id && e.message === again.id));
+});
+
+await scenario("typing is accepted and never stored", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	await z.run("sync");
+	const before = (await query(`SELECT count(*) AS n FROM mls_envelope WHERE recipient_id='${z.id}'`))[0].n;
+	await z.run("typing", chat.id);
+	const after = (await query(`SELECT count(*) AS n FROM mls_envelope WHERE recipient_id='${z.id}'`))[0].n;
+	assert.equal(after, before);
+});
+
+await scenario("a signed out device is taken out of the chats", async () => {
+	const { a, z } = await pair();
+	const [chat] = await a.run("dm", z.handle);
+	await a.run("send", "@" + z.handle, "hi");
+	await z.run("sync");
+	const laptop = await makeDevice(a.handle, "laptop");
+	await laptop.run("whoami");
+	const [pending] = await a.run("devices");
+	assert.equal(pending.length, 1);
+	const pendingId = pending[0].id;
+	await a.run("approve", pendingId);
+	await laptop.run("sync");
+	await z.run("sync");
+	const [before] = await a.run("epoch", chat.id);
+	assert.equal((await query(`SELECT count(*) AS n FROM mls_groupmember WHERE device_id='${pendingId}'`))[0].n, 1);
+	await a.run("reject", pendingId);
+	await a.run("sync");
+	assert.equal((await query(`SELECT count(*) AS n FROM mls_groupmember WHERE device_id='${pendingId}'`))[0].n, 0);
+	assert.equal((await a.run("epoch", chat.id))[0].epoch, before.epoch + 1);
+	await a.run("sync");
+	assert.equal((await a.run("epoch", chat.id))[0].epoch, before.epoch + 1);
+	await a.run("send", chat.id, "still here");
+	assert.deepEqual(bodies(await z.run("sync")), ["still here"]);
+	assert.equal((await query(`SELECT count(*) AS n FROM mls_envelope WHERE recipient_id='${pendingId}' AND kind='application' AND epoch > ${before.epoch}`))[0].n, 0);
 });
 
 await scenario("cursor 50000 after sequence-seeded move", async () => {
 	const { a, z } = await pair();
-	let r = await a.run("dm", "AveryQuinn"); assert.equal(r.code, 0, r.stderr);
-	const chat = r.lines[0];
-	r = await a.run("send", chat.id, "before the move"); assert.equal(r.code, 0, r.stderr);
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	// Simulate the migrated object: all waiting envelopes acked/deleted, source sequence says 50000.
-	for (const sql of ["DELETE FROM mls_envelope", "DELETE FROM mls_delivery"]) {
-		const res = await fetch(base + "/api/_test/exec", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql }) });
-		assert.equal(res.status, 200, await res.text());
-	}
+	const [chat] = await a.run("dm", z.handle);
+	await a.run("send", chat.id, "before the move");
+	await z.run("sync");
+	await exec("DELETE FROM mls_envelope");
+	await exec("DELETE FROM mls_delivery");
 	let res = await fetch(base + "/api/_load/step", {
 		method: "POST", headers: { "content-type": "application/json", "x-load-key": "test-load-key" },
 		body: JSON.stringify({ table: "sequences", after: "", rows: [{ name: "mls_envelope_id_seq", last_value: 50000, is_called: 1 }] }),
 	});
 	assert.equal(res.status, 200, await res.text());
-	// The recipient's local cursor is at 50000 (no waiting envelopes) while the server sequence is 50000.
-	const db = path.join(z.state, "vchat.db");
-	const local = new DatabaseSync(db);
+	const local = new DatabaseSync(path.join(z.state, "vchat.db"));
 	local.prepare("INSERT INTO vchat_meta (key, value) VALUES ('cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(Buffer.from("50000"));
 	local.close();
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	// Send a new message; server assigns id 50001; the device asking after 50000 must receive it.
-	r = await a.run("send", chat.id, "after the move"); assert.equal(r.code, 0, r.stderr);
-	r = await z.run("sync"); assert.equal(r.code, 0, r.stderr);
-	const got = r.lines.find((e) => e.event === "message" && e.message.body === "after the move");
-	assert.ok(got, JSON.stringify(r.lines));
-	// Server envelope id is strictly above the old cursor.
-	const q = await fetch(base + "/api/_test/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: "SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'" }) });
-	const seq = (await q.json())[0].seq;
-	assert.ok(seq > 50000, `sequence ${seq}`);
+	await z.run("sync");
+	await a.run("send", chat.id, "after the move");
+	const got = (await z.run("sync")).find((e) => e.event === "message" && e.message.body === "after the move");
+	assert.ok(got);
+	const seq = (await query("SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'"))[0].seq;
+	assert.ok(seq > 50000);
 });
 
 console.log(results.map((r) => r.join(" ")).join("\n"));
