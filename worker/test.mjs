@@ -2170,13 +2170,18 @@ section("C6 prune cutoff, rollback, idempotence and concurrency", async () => {
 		const bucket = await mf.getR2Bucket("FILES");
 		const manifestObj = await bucket.get(`exports/${ex.json.run}/manifest.json`);
 		assert.ok(manifestObj, "manifest missing");
-		const manifest = JSON.parse(await manifestObj.text());
+		const manifestText = await manifestObj.text();
+		const manifest = JSON.parse(manifestText);
 		assert.equal(manifest.created_at, isoAt(fixedNow));
 		assert.ok(Array.isArray(manifest.tables) && manifest.tables.some((t) => t.table === "accounts"));
-		assert.ok(manifest.tables.find((t) => t.table === "accounts").sha256.length === 64);
+		assert.ok(manifest.tables.find((t) => t.table === "accounts").row_digest.length === 64);
+		assert.equal(manifest.tables.find((t) => t.table === "accounts").sha256, undefined);
 		const latest = JSON.parse(await (await bucket.get("exports/latest.json")).text());
+		assert.equal(latest.version, 1);
 		assert.equal(latest.run, ex.json.run);
 		assert.equal(latest.manifest, `exports/${ex.json.run}/manifest.json`);
+		assert.equal(latest.manifest_sha256, crypto.createHash("sha256").update(manifestText).digest("hex"));
+		assert.equal(latest.sha256, undefined);
 	} finally { await mf.dispose(); }
 });
 
@@ -2223,7 +2228,8 @@ section("EXPORT-1 nightly export (including sequences) reloads into an empty obj
 		assert.ok(tables.indexOf("accounts") < tables.indexOf("account_links"));
 		const seqEntry = manifest.tables.find((t) => t.table === "sequences");
 		assert.equal(seqEntry.rows, 10);
-		assert.match(seqEntry.sha256, /^[0-9a-f]{64}$/);
+		assert.match(seqEntry.row_digest, /^[0-9a-f]{64}$/);
+		assert.equal(seqEntry.sha256, undefined);
 		// Load every table into the empty object from the export files and verify/finalize.
 		for (const entry of manifest.tables) {
 			let text = "";
@@ -2234,14 +2240,15 @@ section("EXPORT-1 nightly export (including sequences) reloads into an empty obj
 				assert.ok(obj, `missing piece ${piece.key}`);
 				const buf = Buffer.from(await obj.arrayBuffer());
 				assert.equal(buf.length, piece.bytes, `piece bytes ${piece.key}`);
-				assert.equal(crypto.createHash("sha256").update(buf).digest("hex"), piece.sha256, `piece sha ${piece.key}`);
+				assert.equal(crypto.createHash("sha256").update(buf).digest("hex"), piece.file_sha256, `piece sha ${piece.key}`);
+				assert.equal(piece.sha256, undefined);
 				const t = buf.toString("utf8");
 				pieceRows += t.split("\n").filter(Boolean).length;
 				text += t;
 			}
 			assert.equal(pieceRows, entry.rows, `piece rows for ${entry.table}`);
 			const rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-			const lr = await loadCall(dst.call, "/api/_load/step", { table: entry.table, after: "", rows, source_rows: entry.rows, digest: entry.sha256 });
+			const lr = await loadCall(dst.call, "/api/_load/step", { table: entry.table, after: "", rows, source_rows: entry.rows, digest: entry.row_digest });
 			assert.equal(lr.status, 200, `${entry.table}: ${lr.text}`);
 		}
 		r = await loadCall(dst.call, "/api/_load/verify", { finalize: true });
@@ -3510,9 +3517,13 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
 			const runs = [["r50", 50, true], ["r45", 45, true], ["r40", 40, true], ["r35", 35, true], ["r20", 20, true], ["rinv36", 36, false]];
 			for (const [run, days, valid] of runs) {
-				const key = `exports/${run}/accounts.ndjson`;
-				if (valid) await bucket.put(key, Buffer.from('{"id":1}\n'));
-				const manifest = { created_at: isoAt(base - days * 86400000), rows: 1, tables: [{ table: "accounts", rows: 1, sha256: "a".repeat(64), key }] };
+				const key = `exports/${run}/accounts-0.ndjson`;
+				const data = Buffer.from('{"id":1}\n');
+				if (valid) await bucket.put(key, data);
+				const manifest = {
+					version: 2, run, created_at: isoAt(base - days * 86400000), rows: 1,
+					tables: [{ table: "accounts", rows: 1, row_digest: "a".repeat(64), pieces: [{ key, rows: 1, bytes: data.length, file_sha256: crypto.createHash("sha256").update(data).digest("hex") }] }],
+				};
 				await bucket.put(`exports/${run}/manifest.json`, Buffer.from(JSON.stringify(manifest)));
 			}
 			await bucket.put("exports/latest.json", Buffer.from('{"run":"r20"}'));
@@ -3521,11 +3532,11 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			assert.equal(r.json.deleted, 0, "export files must not be handled as orphan R2 data");
 			for (const keep of ["r40", "r35", "r20"]) {
 				assert.ok(await bucket.get(`exports/${keep}/manifest.json`), `${keep} kept`);
-				assert.ok(await bucket.get(`exports/${keep}/accounts.ndjson`), `${keep} data kept`);
+				assert.ok(await bucket.get(`exports/${keep}/accounts-0.ndjson`), `${keep} data kept`);
 			}
 			for (const gone of ["r50", "r45"]) {
 				assert.ok(!(await bucket.get(`exports/${gone}/manifest.json`)), `${gone} valid but outside 30 days/top3 removed`);
-				assert.ok(!(await bucket.get(`exports/${gone}/accounts.ndjson`)), `${gone} data removed`);
+				assert.ok(!(await bucket.get(`exports/${gone}/accounts-0.ndjson`)), `${gone} data removed`);
 			}
 			assert.ok(!(await bucket.get("exports/rinv36/manifest.json")), "invalid export outside 30 days removed");
 			assert.ok(await bucket.get("exports/latest.json"), "latest pointer kept");
@@ -3921,6 +3932,57 @@ section("SCHEMA-1 numbered schema migrations run once and restore v1 objects on 
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+// ---------------------------------------------------------------------------
+section("EXPORT-FMT check_export.py passes nightly export; export changes nothing outside exports/", async () => {
+	const { mf, call } = await start();
+	try {
+		const bucket = await mf.getR2Bucket("FILES");
+		const sentinels = {
+			"blobs/sentinel-blob": Buffer.from("sentinel photo bytes"),
+			"releases/android/sentinel.apk": Buffer.from("sentinel release bytes"),
+			"other/keep-me": Buffer.from("untouched other prefix"),
+			"misc/nested/keep": Buffer.from("nested"),
+		};
+		for (const [k, v] of Object.entries(sentinels)) await bucket.put(k, v);
+		const snapshotOutside = async () => {
+			const listed = await bucket.list();
+			const out = {};
+			for (const o of listed.objects) {
+				if (o.key.startsWith("exports/")) continue;
+				const obj = await bucket.get(o.key);
+				out[o.key] = { size: o.size, etag: o.etag ?? o.httpEtag, bytes: Buffer.from(await obj.arrayBuffer()).toString("base64") };
+			}
+			return out;
+		};
+		const before = await snapshotOutside();
+		assert.deepEqual(Object.keys(before).sort(), Object.keys(sentinels).sort());
+		const ex = await cron(call, "export", { testNowMs: 1800000000000 });
+		assert.equal(ex.status, 200, ex.text);
+		assert.deepEqual(await snapshotOutside(), before, "successful export must not delete/rewrite/create non-export keys");
+		const failed = await cron(call, "export", { testNowMs: 1800000000001, fault: "fail:mid" });
+		assert.ok(failed.status >= 500, `${failed.status} ${failed.text}`);
+		assert.deepEqual(await snapshotOutside(), before, "failed export must not delete/rewrite/create non-export keys");
+		// Validate the nightly export with the shared checker from common/backup/FORMAT.md.
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vchat-export-check-"));
+		try {
+			const listed = await bucket.list();
+			for (const o of listed.objects) {
+				if (!o.key.startsWith("exports/")) continue;
+				const obj = await bucket.get(o.key);
+				const p = path.join(tmpRoot, ...o.key.split("/"));
+				fs.mkdirSync(path.dirname(p), { recursive: true });
+				fs.writeFileSync(p, Buffer.from(await obj.arrayBuffer()));
+			}
+			const script = path.resolve(root, "..", "..", "vSuite-blood", "common", "backup", "check_export.py");
+			const chk = spawnSync("python3", [script, tmpRoot, "--prefix", "exports/", "--app", "vchat"], { encoding: "utf8" });
+			assert.equal(chk.status, 0, `${chk.stdout}\n${chk.stderr}`);
+			assert.match(chk.stdout, /export ok:/);
+		} finally {
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	} finally { await mf.dispose(); }
 });
 
 // ---------------------------------------------------------------------------

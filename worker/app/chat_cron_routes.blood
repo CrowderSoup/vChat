@@ -52,7 +52,7 @@ pub fn Core_export_put_piece(prefix: str, table: str, idx: u64, content: str, ro
             if obj.size.to_i64() != bytes_len || got_sha != sha {
                 return Core_PieceRes { ok: false, manifest: "", key: key.clone(), err: "export piece read mismatch".clone() }
             }
-            let manifest = "{\"key\":${Core_quote(key.clone())},\"rows\":$rows,\"bytes\":$bytes_len,\"sha256\":${Core_quote(sha)}}"
+            let manifest = "{\"key\":${Core_quote(key.clone())},\"rows\":$rows,\"bytes\":$bytes_len,\"file_sha256\":${Core_quote(sha)}}"
             Core_PieceRes { ok: true, manifest: manifest, key: key.clone(), err: "".clone() }
         },
     }
@@ -200,7 +200,7 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
             break
         }
         let pieces_json = std.text.join(piece_parts, ",")
-        manifest_parts.push("{\"table\":${Core_quote(table.clone())},\"rows\":$table_rows,\"sha256\":${Core_quote(digest)},\"pieces\":[$pieces_json]}")
+        manifest_parts.push("{\"table\":${Core_quote(table.clone())},\"rows\":$table_rows,\"row_digest\":${Core_quote(digest)},\"pieces\":[$pieces_json]}")
         total_rows += table_rows
     }
     if failed {
@@ -226,7 +226,7 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
     if Core_hash_text(mback.clone())? != mhash || mback.len().to_i64() != mlen {
         return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "manifest readback mismatch")
     }
-    let latest = "{\"run\":${Core_quote(run.clone())},\"manifest\":${Core_quote(mkey.clone())},\"sha256\":${Core_quote(mhash)},\"created_at\":${Core_quote(now_s)}}"
+    let latest = "{\"version\":1,\"run\":${Core_quote(run.clone())},\"manifest\":${Core_quote(mkey.clone())},\"manifest_sha256\":${Core_quote(mhash)},\"created_at\":${Core_quote(now_s)}}"
     let _ = Files.put("exports/latest.json", std.bytes.of_str(latest.clone()), "application/json")?
     let lback = match Files.get("exports/latest.json")? {
         .None => { return Core_resp_error(503, "latest readback missing") },
@@ -398,45 +398,47 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
                 let mt = std.text.from_utf8_lossy(mobj.body.clone())
                 if Core_parse(mt) is .Some(mv) {
                     mut_created = Core_text_at(mv.clone(), "created_at") ?? ""
-                    if mut_created.len() > 0 && Core_list_at(mv.clone(), "tables") is .Some(tables) {
+                    let version = Core_int_at(mv.clone(), "version") ?? 0
+                    let run_field = Core_text_at(mv.clone(), "run") ?? ""
+                    if mut_created.len() > 0 && version == 2 && run_field == run && Core_list_at(mv.clone(), "tables") is .Some(tables) {
                         mut_ok = true
+                        let total_rows: i64 = 0
+                        let manifest_rows = Core_int_at(mv.clone(), "rows") ?? -1
+                        let seen_tables: Vec<str> = []
                         for t in tables {
-                            if Core_list_at(t.clone(), "pieces") is .Some(pieces) {
-                                let trows = Core_int_at(t.clone(), "rows") ?? -1
-                                let sum_rows: i64 = 0
-                                let pok = true
-                                for pc in pieces {
-                                    let Some(pk) = Core_text_at(pc.clone(), "key") else { pok = false; break }
-                                    let prows = Core_int_at(pc.clone(), "rows") ?? -1
-                                    let pbytes = Core_int_at(pc.clone(), "bytes") ?? -1
-                                    let psha = Core_text_at(pc.clone(), "sha256") ?? ""
-                                    match Files.get(pk.clone())? {
-                                        .None => { pok = false; break },
-                                        .Some(obj) => {
-                                            let content = std.text.from_utf8_lossy(obj.body.clone())
-                                            if prows < 0 || Core_count_lines(content.clone()) != prows { pok = false; break }
-                                            if pbytes >= 0 && obj.size.to_i64() != pbytes { pok = false; break }
-                                            if psha.len() > 0 && Core_hash_text(content.clone())? != psha { pok = false; break }
-                                            sum_rows += prows
-                                        },
-                                    }
-                                }
-                                if !pok || trows < 0 || sum_rows != trows { mut_ok = false; break }
-                            } else {
-                                let Some(key) = Core_text_at(t.clone(), "key") else { mut_ok = false; break }
-                                let rows = Core_int_at(t.clone(), "rows") ?? -1
-                                match Files.get(key.clone())? {
-                                    .None => { if rows > 0 { mut_ok = false; break } },
+                            let tname = Core_text_at(t.clone(), "table") ?? ""
+                            if tname.len() == 0 || seen_tables.contains(tname.clone()) { mut_ok = false; break }
+                            seen_tables.push(tname)
+                            let trows = Core_int_at(t.clone(), "rows") ?? -1
+                            let row_digest = Core_text_at(t.clone(), "row_digest") ?? ""
+                            if trows < 0 || row_digest.len() != 64 { mut_ok = false; break }
+                            let Some(pieces) = Core_list_at(t.clone(), "pieces") else { mut_ok = false; break }
+                            if trows > 0 && pieces.len() == 0 { mut_ok = false; break }
+                            let sum_rows: i64 = 0
+                            let seen_keys: Vec<str> = []
+                            let pok = true
+                            for pc in pieces {
+                                let Some(pk) = Core_text_at(pc.clone(), "key") else { pok = false; break }
+                                if !pk.starts_with("exports/${run}/") || seen_keys.contains(pk.clone()) { pok = false; break }
+                                seen_keys.push(pk.clone())
+                                let prows = Core_int_at(pc.clone(), "rows") ?? -1
+                                let pbytes = Core_int_at(pc.clone(), "bytes") ?? -1
+                                let psha = Core_text_at(pc.clone(), "file_sha256") ?? ""
+                                if prows < 0 || pbytes < 0 || psha.len() != 64 { pok = false; break }
+                                match Files.get(pk.clone())? {
+                                    .None => { pok = false; break },
                                     .Some(obj) => {
                                         let content = std.text.from_utf8_lossy(obj.body.clone())
-                                        if rows >= 0 && Core_count_lines(content.clone()) != rows { mut_ok = false; break }
-                                        if Core_text_at(t.clone(), "file_sha256") is .Some(fh) {
-                                            if Core_hash_text(content.clone())? != fh { mut_ok = false; break }
-                                        }
+                                        if obj.size.to_i64() != pbytes || Core_count_lines(content.clone()) != prows { pok = false; break }
+                                        if Core_hash_text(content.clone())? != psha { pok = false; break }
+                                        sum_rows += prows
                                     },
                                 }
                             }
+                            if !pok || sum_rows != trows { mut_ok = false; break }
+                            total_rows += trows
                         }
+                        if mut_ok && manifest_rows != total_rows { mut_ok = false }
                     }
                 }
             },
