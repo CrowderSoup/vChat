@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -835,12 +836,30 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.final_chat_epoch = ea
         self.checks.append("post-switch changes made: new group, add/remove member, key update, Antigen signup, new/revoked devices, photo, waiting message, spent key package")
 
+    def leave_stale_name(self):
+        """M7: before its fix a sign-in with another name changed first_name only. The app can't make such an account
+        any more, so it is put into the stopped object's own database, as the unfixed app would have left it."""
+        self.stop_harness(self.worker_a)
+        found = []
+        for f in (self.tmp / "worker-a-state").rglob("*.sqlite"):
+            with sqlite3.connect(f) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'mls_envelope'").fetchone():
+                    found.append(db.execute("UPDATE accounts SET first_name = 'Erinna' WHERE username = 'erin' AND display_name = first_name").rowcount)
+        assert found == [1], found
+        self.worker_a = self.start_harness("a")
+
     def back_dry_and_back(self, state):
         old_s3 = s3_client(self.old_s3_endpoint, MINIO_USER, MINIO_PASS)
         before_keys = sorted(o["Key"] for o in old_s3.list_objects_v2(Bucket=OLD_BUCKET).get("Contents", []))
         with psycopg.connect(self.db_url) as conn:
             before_counts = conn.execute("SELECT (SELECT count(*) FROM mls_envelope), (SELECT count(*) FROM users_user), (SELECT count(*) FROM mls_group)").fetchone()
         self.run_move(self.worker_a, state, "close")
+        # M13: closing doesn't make the app a started load again; by the tool and by the route itself.
+        res = self.run_move(self.worker_a, state, "reset", check=False)
+        assert res.returncode != 0 and "finalized" in res.stderr, (res.returncode, res.stderr)
+        st, _, _, body = http_req("POST", self.worker_a["worker_url"] + "/api/_load/reset", {}, {"x-load-key": LOAD_KEY})
+        assert st == 503 and "closed" in body, (st, body)
+        self.checks.append("M13: reset is refused after close, by the tool and by the object")
         orphan_key = "blobs/orphan-after-close"
         new_s3 = s3_client(self.worker_a["s3_endpoint"], "move-r2-key", "move-r2-secret")
         new_s3.put_object(Bucket=R2_BUCKET, Key=orphan_key, Body=b"orphan after close")
@@ -872,8 +891,8 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         with psycopg.connect(self.db_url) as conn:
             newbie = conn.execute("SELECT id FROM users_user WHERE username='newbie'").fetchone()
             assert newbie is not None
-            names = dict(conn.execute("SELECT username, first_name FROM users_user WHERE username IN ('alice', 'carol')").fetchall())
-            assert names == {"alice": "Alicia", "carol": "Carol\u2028Line\u0085Two"}, names
+            names = dict(conn.execute("SELECT username, first_name FROM users_user WHERE username IN ('alice', 'carol', 'erin')").fetchall())
+            assert names == {"alice": "Alicia", "erin": "Erinna", "carol": "Carol\u2028Line\u0085Two"}, names
             temp_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.temp_id,)).fetchone()
             assert temp_rev and temp_rev[0] is not None
             extra_rev = conn.execute("SELECT revoked_at FROM devices_device WHERE id=%s", (self.extra_id,)).fetchone()
@@ -1080,6 +1099,7 @@ def main():
         st, _, _, body = http_req("GET", r.worker_a["worker_url"] + "/api/me")
         assert st == 401, (st, body)
         r.step("post-switch changes (all kinds) on new app", lambda: r.post_switch_changes(state))
+        r.step("an account whose name the unfixed app left half-changed", r.leave_stale_name)
         r.step("close, back dry-run, pg_dump, back transaction, Spaces copy, both-way verify", lambda: r.back_dry_and_back(state))
         r.step("chat after back on real old Django", r.chat_after_back)
         r.step("reopen new app after back with its state", lambda: r.reopen_after_back(state))

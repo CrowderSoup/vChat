@@ -2585,6 +2585,17 @@ section("D3 sequence seed, load verification failures and finalization", async (
 		r = await loadCall(call, "/api/_load/verify", {});
 		assert.equal(r.status, 200, r.text);
 		assert.deepEqual(r.json, { status: "verified", finalized: false });
+		// M13: once finalized, nothing empties the object any more; closing the app doesn't change that.
+		const rowsNow = () => query(call, "SELECT (SELECT count(*) FROM accounts) AS a, (SELECT count(*) FROM mls_envelope) AS e, (SELECT count(*) FROM import_state) AS s, (SELECT seq FROM sqlite_sequence WHERE name='mls_envelope') AS q");
+		const kept = await rowsNow();
+		for (const step of [null, "/api/_load/close"]) {
+			if (step) { r = await loadCall(call, step, {}); assert.equal(r.status, 200, r.text); }
+			r = await loadCall(call, "/api/_load/reset", {});
+			assert.equal(r.status, step ? 503 : 409, r.text);
+			assert.deepEqual(await rowsNow(), kept, `reset emptied the object ${step ?? "while open"}`);
+		}
+		r = await loadCall(call, "/api/_load/reopen", {});
+		assert.equal(r.status, 200, r.text);
 		// sequence seed makes the next envelope id > old max 5000
 		r = await call("POST", "/api/groups/messages", { group_id: gid, epoch: 1, data: b64("next") }, { token: "vct_d31" });
 		assert.equal(r.status, 200, r.text);
