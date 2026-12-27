@@ -156,7 +156,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if method != "POST" { return Core_405("POST") }
         let expected = artery.Vars.get("RELEASE_UPLOAD_KEY") ?? ""
         let given = req.header("x-release-key") ?? ""
-        if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
+        if expected.len() == 0 || given.len() == 0 || !Core_const_eq(given, expected) { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
         let ct = req.header("content-type") ?? ""
         let parts = Core_multipart_parts(ct, req.body)
         let platform = Core_trim(Core_part_text(parts.clone(), "platform"))
@@ -184,9 +184,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         return webres
     }
     if path == "/api/_inside/events" {
-        let expected = artery.Vars.get("SIGNING_KEY") ?? ""
-        let given = req.header("x-vchat-inside") ?? ""
-        if expected.len() == 0 || given != expected { return Core_not_found() }
+        if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
         if method != "GET" { return Core_405("GET") }
         let th = Core_bearer_hash(req)?
         let args = Core_make_args(th, now_s, now_sec, now_ms, rid, fault, "", origin, "")
@@ -364,35 +362,27 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
     }
     if path == "/api/_cron" {
         if method != "POST" { return Core_405("POST") }
-        let expected = artery.Vars.get("CRON_KEY") ?? ""
-        let given = req.header("x-cron-key") ?? ""
-        if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
+        if !Core_internal_key_ok(req.clone(), "x-cron-key", "CRON_KEY") { return Core_not_found() }
         let v = Core_body_object(body.clone())
         let action = Core_text_at(v, "action") ?? ""
         return Core_cron_route(action, now_s, now_sec, now_ms, rid, fault, origin, body)?
     }
     if path == "/api/_load/step" || path == "/api/_load/email-link" {
         if method != "POST" { return Core_405("POST") }
-        let expected = artery.Vars.get("LOAD_KEY") ?? ""
-        let given = req.header("x-load-key") ?? ""
-        if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
         let op = if path == "/api/_load/step" { "load_step" } else { "load_link_email" }
         return Core_call(op, base_args, origin, now_ms)?
     }
     if path == "/api/_load/verify" {
         if method != "POST" { return Core_405("POST") }
-        let expected = artery.Vars.get("LOAD_KEY") ?? ""
-        let given = req.header("x-load-key") ?? ""
-        if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
         let v = Core_body_object(body.clone())
         let fin = Core_bool_at(v, "finalize") ?? false
         return Core_load_verify(fin, now_s, now_sec, now_ms, rid, fault, origin, body)?
     }
     if path == "/api/_load/digest" {
         if method != "POST" { return Core_405("POST") }
-        let expected = artery.Vars.get("LOAD_KEY") ?? ""
-        let given = req.header("x-load-key") ?? ""
-        if expected.len() == 0 || given != expected { return artery.Response.json(401, Core_spaced_json("{\"error\":\"unauthorized\"}")) }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
         let v = Core_body_object(body.clone())
         let table = Core_text_at(v, "table") ?? ""
         let extra = "\"table\":${Core_quote(table)}"
@@ -401,6 +391,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
     }
     if path.starts_with("/api/_test/") {
         if !Core_test_mode() { return Core_not_found() }
+        if !Core_internal_key_ok(req.clone(), "x-test-key", "TEST_KEY") { return Core_not_found() }
         if method != "POST" { return Core_405("POST") }
         if path == "/api/_test/seed-account" { return Core_call("test_seed_account", base_args, origin, now_ms)? }
         if path == "/api/_test/approve-login" { return Core_call("test_approve_login", base_args, origin, now_ms)? }

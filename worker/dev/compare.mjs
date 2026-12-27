@@ -33,6 +33,7 @@ async function start() {
 					RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
 					LOAD_KEY: { type: "text", value: "test-load-key" },
 					CRON_KEY: { type: "text", value: "test-cron-key" },
+					TEST_KEY: { type: "text", value: "test-test-key" },
 				},
 				exports: { Store: { type: "durable-object", storage: "sqlite" } },
 				manifest: {
@@ -51,6 +52,7 @@ async function start() {
 	});
 	async function call(method, url, body, token) {
 		const headers = {};
+		if (url.startsWith("/api/_test/")) headers["x-test-key"] = "test-test-key";
 		if (body !== undefined) headers["content-type"] = "application/json";
 		if (token) headers.authorization = `Bearer ${token}`;
 		const res = await mf.dispatchFetch("http://localhost:8000" + url, {

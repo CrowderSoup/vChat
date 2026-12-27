@@ -1,6 +1,26 @@
 /// Shared helpers for the Worker routes and Store operations.
 namespace vchat
 
+/// Constant-time string equality (length difference still sets a difference bit).
+pub fn Core_const_eq(a: str, b: str) -> bool {
+    let n: u64 = if a.len() > b.len() { a.len() } else { b.len() }
+    let diff: u64 = if a.len() == b.len() { 0 } else { 1 }
+    for i in 0..n {
+        let ca: u64 = if i < a.len() { a.byte(i).to_u64() } else { 0 }
+        let cb: u64 = if i < b.len() { b.byte(i).to_u64() } else { 0 }
+        diff |= ca ^ cb
+    }
+    diff == 0
+}
+
+pub fn Core_internal_key_ok(req: artery.Request, header: str, binding: str) -> bool needs { artery.RequestData, artery.Vars } {
+    let expected = artery.Vars.get(binding) ?? ""
+    if expected.len() == 0 { return false }
+    let given = req.header(header) ?? ""
+    if given.len() == 0 { return false }
+    Core_const_eq(given, expected)
+}
+
 pub fn Core_t(s: str) -> artery.Value { artery.Value.Text { value: s.clone() } }
 pub fn Core_i(n: i64) -> artery.Value { artery.Value.Int { value: n } }
 pub fn Core_b(bytes: Vec<u8>) -> artery.Value { artery.Value.Blob { value: bytes.clone() } }

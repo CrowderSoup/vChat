@@ -27,6 +27,7 @@ const mf = new Miniflare({
 				RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
 				LOAD_KEY: { type: "text", value: "test-load-key" },
 				CRON_KEY: { type: "text", value: "test-cron-key" },
+				TEST_KEY: { type: "text", value: "test-test-key" },
 			},
 			exports: { Store: { type: "durable-object", storage: "sqlite" } },
 			manifest: {

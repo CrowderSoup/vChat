@@ -32,6 +32,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 		RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
 		LOAD_KEY: { type: "text", value: "test-load-key" },
 		CRON_KEY: { type: "text", value: "test-cron-key" },
+		TEST_KEY: { type: "text", value: "test-test-key" },
 	};
 	for (const [k, v] of Object.entries(envExtra ?? {})) env[k] = { type: "text", value: String(v) };
 	const opts = {
@@ -69,6 +70,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 		if (o.requestId) headers["x-vchat-test-request-id"] = o.requestId;
 		if (o.drop) headers["x-vchat-test-drop"] = o.drop;
 		if (o.fault) headers["x-vchat-test-fault"] = o.fault;
+		if (url.startsWith("/api/_test/") && !("x-test-key" in headers)) headers["x-test-key"] = "test-test-key";
 		let payload;
 		if (o.raw !== undefined) payload = o.raw;
 		else if (body !== undefined) payload = typeof body === "string" ? body : JSON.stringify(body);
@@ -2397,6 +2399,62 @@ section("C3 SSE wake before and after object eviction, no polling", async () => 
 		const envs = await sync(call, B.token, 0);
 		assert.equal(envs.status, 200);
 	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FIX4 secrets bindings and internal routes: 404 on empty/missing keys, constant time, no outside header", async () => {
+	const cfg = read("cloudflare.config.ts");
+	for (const name of ["SIGNING_KEY", "FCM_SERVICE_ACCOUNT", "RELEASE_UPLOAD_KEY", "LOAD_KEY", "CRON_KEY", "OIDC_CLIENT_SECRET", "TEST_KEY"]) {
+		assert.match(cfg, new RegExp(`${name}: bindings\\.secret\\(\\)`), `${name} must be a secret binding`);
+	}
+	assert.ok(!/SIGNING_KEY: bindings\.text|FCM_SERVICE_ACCOUNT: bindings\.text|RELEASE_UPLOAD_KEY: bindings\.text|LOAD_KEY: bindings\.text|CRON_KEY: bindings\.text|OIDC_CLIENT_SECRET: bindings\.text/.test(cfg));
+	// Every internal route refuses with its key empty (404, not 401/200).
+	{
+		const { mf, call } = await start({ envExtra: { CRON_KEY: "", LOAD_KEY: "", TEST_KEY: "", SIGNING_KEY: "" } });
+		try {
+			let r = await call("POST", "/api/_cron", { action: "prune" }, { headers: { "x-cron-key": "" } });
+			assert.equal(r.status, 404, `cron empty: ${r.status} ${r.text}`);
+			r = await call("POST", "/api/_cron", { action: "prune" }, { headers: { "x-cron-key": "anything" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/step", { table: "accounts", rows: [] }, { headers: { "x-load-key": "" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/verify", {}, { headers: { "x-load-key": "" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/digest", { table: "accounts" }, { headers: { "x-load-key": "" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/email-link", { issuer: "i", sub: "s", email: "a@b.c" }, { headers: { "x-load-key": "" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_test/seed-account", { username: "x" }, { headers: { "x-test-key": "" } });
+			assert.equal(r.status, 404, `test empty: ${r.status} ${r.text}`);
+			r = await call("POST", "/api/_test/query", { sql: "SELECT 1 AS x" }, { headers: { "x-test-key": "" } });
+			assert.equal(r.status, 404);
+			r = await call("GET", "/api/_inside/events", undefined, { headers: { "x-vchat-inside": "" } });
+			assert.equal(r.status, 404);
+		} finally { await mf.dispose(); }
+	}
+	// With real keys: wrong keys are 404, outside spoofed internal headers never authenticate.
+	{
+		const { mf, call } = await start();
+		try {
+			let r = await call("POST", "/api/_cron", { action: "prune" }, { headers: { "x-cron-key": "wrong" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/step", { table: "accounts", rows: [] }, { headers: { "x-load-key": "wrong" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_load/verify", {}, { headers: { "x-load-key": "wrong" } });
+			assert.equal(r.status, 404);
+			r = await call("POST", "/api/_test/query", { sql: "SELECT 1 AS x" }, { headers: { "x-test-key": "wrong" } });
+			assert.equal(r.status, 404);
+			r = await call("GET", "/api/_inside/events", undefined, { headers: { "x-vchat-inside": "test-signing-key-0123456789abcdef0123456789abcdef" } });
+			assert.equal(r.status, 404, `spoofed inside header: ${r.status} ${r.text}`);
+			// Correct test key still works.
+			r = await call("POST", "/api/_test/query", { sql: "SELECT 1 AS x" });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json[0].x, 1);
+			// Correct cron key still works.
+			r = await call("POST", "/api/_cron", { action: "dispatch" }, { headers: { "x-cron-key": "test-cron-key" } });
+			assert.equal(r.status, 200, r.text);
+		} finally { await mf.dispose(); }
+	}
 });
 
 // ---------------------------------------------------------------------------
