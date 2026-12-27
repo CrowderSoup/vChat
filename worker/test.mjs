@@ -1203,6 +1203,49 @@ async function call1Wait(call, method, url, body, token) {
 }
 
 // ---------------------------------------------------------------------------
+section("FIX1 large backlog sync in bounded pages", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "form-large", [B]);
+		await clearInbox(call, B.token);
+		const big = Buffer.alloc(256 * 1024, 0x61).toString("base64");
+		const body = { group_id: gid, epoch: 1, data: big };
+		for (let i = 0; i < 300; i++) {
+			const r = await call("POST", "/api/groups/messages", body, { token: A.token });
+			assert.equal(r.status, 200, `${i}: ${r.status} ${r.text.slice(0, 200)}`);
+		}
+		const ids = [];
+		let after = 0;
+		let pages = 0;
+		while (true) {
+			const s = await sync(call, B.token, after);
+			assert.equal(s.status, 200, s.text.slice(0, 500));
+			assert.ok(s.text.length <= 6 * 1024 * 1024, `page too big: ${s.text.length}`);
+			const envs = s.json.envelopes;
+			if (envs.length === 0) break;
+			pages++;
+			assert.ok(envs.length <= 100);
+			for (const e of envs) {
+				assert.ok(e.id > after, `id ${e.id} <= ${after}`);
+				assert.equal(e.kind, "application");
+				assert.equal(e.data, big);
+				ids.push(e.id);
+				after = e.id;
+			}
+			const a = await ack(call, B.token, after);
+			assert.equal(a.status, 200, a.text);
+		}
+		assert.ok(pages > 3, `expected multiple bounded pages, got ${pages}`);
+		assert.equal(ids.length, 300);
+		for (let i = 1; i < ids.length; i++) assert.ok(ids[i] > ids[i - 1]);
+		const left = await query(call, `SELECT count(*) AS n FROM mls_envelope WHERE recipient_id='${B.id}'`);
+		assert.equal(left[0].n, 0);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 build();
 let failed = 0;
 for (const [name, fn] of sections) {

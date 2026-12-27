@@ -219,9 +219,32 @@ pub fn Mls_parse_after(raw: str) -> i64 {
     if n < 0 { 0 } else { n }
 }
 
+const SYNC_MAX_RAW_BYTES: i64 = 4 * 1024 * 1024
+
 pub fn Mls_sync(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let after = Mls_parse_after(Core_arg_text(args, "after"))
-    let rows = o.sql("SELECT e.id, e.group_id, e.kind, e.epoch, e.sender_id, e.data, u.username FROM mls_envelope e LEFT JOIN devices_device d ON d.id = e.sender_id LEFT JOIN accounts u ON u.id = d.user_id WHERE e.recipient_id = ? AND e.id > ? ORDER BY e.id ASC LIMIT 100", [Core_t(a.device_id.clone()), Core_i(after)])?
+    // Read only metadata first: choose the longest prefix of up to 100 envelopes
+    // (always at least one) whose raw ciphertext totals about 4 MiB, so the
+    // response, object call and SQLite row all stay well inside 8 MiB limits.
+    let meta = o.sql("SELECT id, length(data) AS n FROM mls_envelope WHERE recipient_id = ? AND id > ? ORDER BY id ASC LIMIT 100", [Core_t(a.device_id.clone()), Core_i(after)])?
+    let total: i64 = 0
+    let taking: bool = true
+    let chosen: bool = false
+    let last_id: i64 = 0
+    for m in meta {
+        if taking {
+            let n = m.int("n")
+            if chosen && total + n > SYNC_MAX_RAW_BYTES {
+                taking = false
+            } else {
+                total += n
+                last_id = m.int("id")
+                chosen = true
+            }
+        }
+    }
+    if !chosen { return Core_ok("{\"envelopes\":[]}") }
+    let rows = o.sql("SELECT e.id, e.group_id, e.kind, e.epoch, e.sender_id, e.data, u.username FROM mls_envelope e LEFT JOIN devices_device d ON d.id = e.sender_id LEFT JOIN accounts u ON u.id = d.user_id WHERE e.recipient_id = ? AND e.id > ? AND e.id <= ? ORDER BY e.id ASC", [Core_t(a.device_id.clone()), Core_i(after), Core_i(last_id)])?
     let parts: Vec<str> = []
     for r in rows {
         let sender_device = Core_row_opt_text(r, "sender_id")
