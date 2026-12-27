@@ -1,5 +1,8 @@
 # vChat HTTP contract
 
+> Addresses: old references to `vchat.crowdersoup.com` / `chat.crowdersoup.com` below are the reference
+> deployment; the moved addresses and old/new host routing are in `ADDRESSES.md`.
+
 Source of truth for this document is the Django code in `server/` (branch `blood`) and the clients in
 `core/` and `app/`. Nothing in `server/` was changed. Routes and counts below were obtained by running
 Django's own URL resolver (`django.urls.get_resolver().url_patterns`, recursively) with
