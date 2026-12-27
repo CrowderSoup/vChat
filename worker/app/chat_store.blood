@@ -6,12 +6,19 @@ pub service Store {
     fn init(o: artery.Durable) fails { artery.BindingError };
     fn arm(o: artery.Durable) fails { artery.BindingError };
     fn alarm(o: artery.Durable) fails { artery.BindingError };
+    fn run_due(o: artery.Durable) fails { artery.BindingError };
+    fn run_alarm(o: artery.Durable) fails { artery.BindingError };
+    fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError };
+    fn live_flush(o: artery.Durable) fails { artery.BindingError };
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError };
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
 
     @artery.atomic
     fn write(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
 }
 
-pub layer Store.Live: Store needs { artery.Storage } {
+pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, artery.Sockets } {
     fn init(o: artery.Durable) fails { artery.BindingError } {
         let _ = o.exec("PRAGMA foreign_keys = ON", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, handle_fold TEXT NOT NULL UNIQUE, first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', password TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 1, is_staff INTEGER NOT NULL DEFAULT 0, is_superuser INTEGER NOT NULL DEFAULT 0, date_joined TEXT NOT NULL, last_login TEXT)", [])?
@@ -33,7 +40,7 @@ pub layer Store.Live: Store needs { artery.Storage } {
         let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_envelope_group ON mls_envelope(group_id)", [])?
         let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_envelope_delivery ON mls_envelope(delivery_id) WHERE delivery_id IS NOT NULL", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_waiting (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, waiter_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, target_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, UNIQUE (waiter_id, target_id))", [])?
-        let _ = o.exec("CREATE TABLE IF NOT EXISTS push_notice (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, claimed_at TEXT)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS push_notice (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, claimed_at TEXT, timer_id INTEGER UNIQUE)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS push_timers (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, due_at_ms INTEGER NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, done_at TEXT)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS blobs_blob (id TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), created_at TEXT NOT NULL, uploader_id TEXT REFERENCES devices_device(id) ON DELETE SET NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS releases_release (id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL CHECK (platform IN ('android','macos','linux-x86_64','linux-aarch64')), version TEXT NOT NULL, version_code INTEGER NOT NULL CHECK (version_code >= 0), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, blob_key TEXT NOT NULL, created_at TEXT NOT NULL, filename TEXT NOT NULL, UNIQUE (platform, version))", [])?
@@ -41,40 +48,60 @@ pub layer Store.Live: Store needs { artery.Storage } {
         let _ = o.exec("CREATE TABLE IF NOT EXISTS work_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL CHECK (json_valid(payload)), created_at TEXT NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, done_at TEXT, last_error TEXT NOT NULL DEFAULT '')", [])?
         let _ = o.exec("CREATE INDEX IF NOT EXISTS work_pending ON work_outbox(done_at, due_at_ms, id)", [])?
         vsuite.receipt_init(o)?
-        let _ = o.exec("CREATE VIEW IF NOT EXISTS receipts AS SELECT substr(id, 1, instr(id, '|') - 1) AS op, substr(id, instr(id, '|') + 1) AS id, answer, strftime('%Y-%m-%dT%H:%M:%SZ', made_at, 'unixepoch') AS created_at FROM vsuite_receipts WHERE instr(id, '|') > 0", [])?
+        let _ = o.exec("DROP VIEW IF EXISTS receipts", [])?
+        let _ = o.exec("CREATE VIEW receipts AS SELECT id, op, answer, strftime('%Y-%m-%dT%H:%M:%SZ', made_at, 'unixepoch') AS created_at FROM vsuite_receipts", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS typing_rate (device_id TEXT NOT NULL, group_id TEXT NOT NULL, last_ms INTEGER NOT NULL, PRIMARY KEY (device_id, group_id))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS live_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", [])?
         let _ = o.exec("CREATE TABLE IF NOT EXISTS import_state (table_name TEXT PRIMARY KEY, last_key TEXT NOT NULL DEFAULT '', rows_loaded INTEGER NOT NULL DEFAULT 0, source_rows INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', '1')", [])?
         let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('boot', '0')", [])?
         let _ = o.exec("UPDATE meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'boot'", [])?
+        vsuite.live_init(o)?
     }
 
     fn arm(o: artery.Durable) fails { artery.BindingError } {
-        let rows = o.sql("SELECT MIN(made_at) AS m FROM vsuite_receipts", [])?
-        if rows.len() > 0 && !rows[0].is_null("m") {
-            let due = ((rows[0].int("m") + 600) * 1000).to_u64()
-            let current = o.alarm_at()?
-            let need = match current {
-                .None => true,
-                .Some(t) => t > due,
-            }
-            if need { o.set_alarm(due)? }
-        } else {
-            if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
-        }
+        Core_arm_next(o)?
     }
 
     fn alarm(o: artery.Durable) fails { artery.BindingError } {
-        let nowrows = o.sql("SELECT CAST(strftime('%s','now') AS INTEGER) AS sec", [])?
-        let now_sec: i64 = if nowrows.len() > 0 { nowrows[0].int("sec") } else { 0 }
-        // RULES: receipts expire after ten minutes (common RECEIPT_TTL is one day).
-        let _ = vsuite.receipt_prune(o, now_sec + 85800)?
-        let rows = o.sql("SELECT MIN(made_at) AS m FROM vsuite_receipts", [])?
-        if rows.len() > 0 && !rows[0].is_null("m") {
-            let due = ((rows[0].int("m") + 600) * 1000).to_u64()
-            o.set_alarm(due)?
+        Ops_alarm(o)?
+    }
+
+    fn run_due(o: artery.Durable) fails { artery.BindingError } {
+        let now_ms = Core_clock_ms(o)?
+        Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
+    }
+
+    fn run_alarm(o: artery.Durable) fails { artery.BindingError } {
+        Ops_alarm(o)?
+    }
+
+    fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError } {
+        let run = o.exec(sql, [])?
+        run.changes.to_i64()
+    }
+
+    fn live_flush(o: artery.Durable) fails { artery.BindingError } {
+        let rows = o.sql("SELECT id, channel, data FROM live_queue ORDER BY id LIMIT 200", [])?
+        for r in rows {
+            let _ = vsuite.live_publish(o, r.text("channel"), r.text("data"))?
+            let _ = o.exec("DELETE FROM live_queue WHERE id = ?", [Core_i(r.int("id"))])?
         }
+    }
+
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError } {
+        vsuite.live_on_connect(o, socket)?
+    }
+
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        vsuite.live_on_message(o, socket, text)?
+    }
+
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        vsuite.live_on_close(o, socket, code, reason)?
     }
 
     fn write(o: artery.Durable, op: str, args_text: str) -> str fails { artery.BindingError } {
@@ -82,14 +109,23 @@ pub layer Store.Live: Store needs { artery.Storage } {
         let args = Core_Args { value: parsed }
         let rid = Core_arg_text(args, "request_id")
         let save_receipt = rid.len() > 0 && !Core_op_skips_receipt(op)
-        let receipt_key = "$op|$rid"
         if save_receipt {
-            let prior = vsuite.receipt_lookup(o, receipt_key.clone())?
+            let prior = vsuite.receipt_lookup(o, op.clone(), rid.clone())?
             if prior is .Some(answer) { return answer }
         }
         Core_fault_at(args, "check")?
         let env: str = if op == "login_start" || op == "login_poll" || op == "me" || op == "sign_out" || op == "register_key" || op == "keypackages_get" || op == "keypackages_post" || op == "keypackages_other" || op == "claim" || op == "user" || op == "revoke_sibling" || op == "approve_sibling" || op == "wait" {
             Device_store(o, op, args)?
+        } else if op == "push_set_token" || op == "push_test" || op == "notices_claim" {
+            Push_store(o, op, args)?
+        } else if op == "blob_create" || op == "blob_get" {
+            Blobs_store(o, op, args)?
+        } else if op == "release_upsert" || op == "dl_index" || op == "dl_file" {
+            Releases_store(o, op, args)?
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_rows" || op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" {
+            Ops_store(o, op, args)?
+        } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
+            Web_store(o, op, args)?
         } else if op == "create_group" || op == "commit" || op == "message" || op == "leave" || op == "sync" || op == "ack" || op == "delivered" || op == "typing" || op == "events_hello" {
             Mls_store(o, op, args)?
         } else if op.starts_with("test_") {
@@ -100,9 +136,8 @@ pub layer Store.Live: Store needs { artery.Storage } {
         Core_fault_at(args, "after")?
         if save_receipt {
             let now_sec = Core_arg_i64(args, "now_sec")
-            let _ = vsuite.receipt_store(o, receipt_key.clone(), env.clone(), now_sec)?
-            // RULES ten-minute receipts; common receipt_prune defaults to a day.
-            let _ = vsuite.receipt_prune(o, now_sec + 85800)?
+            let _ = vsuite.receipt_store(o, op.clone(), rid.clone(), env.clone(), now_sec)?
+            let _ = vsuite.receipt_prune(o, now_sec)?
         }
         env
     }

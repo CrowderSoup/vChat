@@ -1,0 +1,185 @@
+/// Web sign-in/session/link-page/app-page operations.
+namespace vchat
+
+pub fn Web_trim_len(s: str, max: u64) -> str {
+    let t = Core_trim(s)
+    if t.len() > max { t[0..max].clone() } else { t }
+}
+
+pub fn Web_ensure_username(o: artery.Durable, wanted: str, sub: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let base0 = Web_trim_len(wanted, 150)
+    let base: str = if base0.len() == 0 { Web_trim_len("antigen-$sub", 150) } else { base0 }
+    let mut_name = base.clone()
+    let mut_n: i64 = 1
+    while true {
+        let fold = Core_lower(mut_name.clone())
+        let rows = o.sql("SELECT id FROM accounts WHERE handle_fold = ? LIMIT 1", [Core_t(fold)])?
+        if rows.len() == 0 { return mut_name }
+        mut_n += 1
+        mut_name = Web_trim_len("${base}-${mut_n}", 150)
+    }
+    base
+}
+
+pub fn Web_profile_update(o: artery.Durable, uid: i64, given: str, family: str, email: str) needs { artery.Storage } fails { artery.BindingError } {
+    if given.len() > 0 { let _ = o.exec("UPDATE accounts SET first_name = ? WHERE id = ?", [Core_t(Web_trim_len(given, 150)), Core_i(uid)])? }
+    if family.len() > 0 { let _ = o.exec("UPDATE accounts SET last_name = ? WHERE id = ?", [Core_t(Web_trim_len(family, 150)), Core_i(uid)])? }
+    if email.len() > 0 { let _ = o.exec("UPDATE accounts SET email = ? WHERE id = ?", [Core_t(Web_trim_len(email, 150)), Core_i(uid)])? }
+}
+
+pub fn Web_account_json(o: artery.Durable, uid: i64) -> (bool, str) needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT id, username, first_name, is_active FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
+    if rows.len() == 0 || rows[0].int("is_active") != 1 { return (false, "") }
+    let r = rows[0]
+    (true, "{\"account_id\":${r.int("id")},\"username\":${Core_quote(r.text("username"))},\"first_name\":${Core_quote(r.text("first_name"))}}")
+}
+
+pub fn Web_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "web_read_session" {
+        let h = Core_arg_text(args, "sess_hash")
+        if h.len() == 0 { return Core_unauthorized() }
+        let now_s = Core_arg_text(args, "now")
+        let rows = o.sql("SELECT a.id, a.username, a.first_name FROM sessions s JOIN accounts a ON a.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND a.is_active = 1 LIMIT 1", [Core_t(h), Core_t(now_s)])?
+        if rows.len() == 0 { return Core_unauthorized() }
+        let r = rows[0]
+        return Core_ok("{\"account_id\":${r.int("id")},\"username\":${Core_quote(r.text("username"))},\"first_name\":${Core_quote(r.text("first_name"))}}")
+    }
+    if op == "web_create_session" {
+        let h = Core_arg_text(args, "sess_hash")
+        let uid = Core_arg_i64(args, "user_id")
+        let exp = Core_arg_text(args, "expires_at")
+        let now_s = Core_arg_text(args, "now")
+        if h.len() == 0 || uid == 0 { return Core_json_err(400, "bad session") }
+        let _ = o.exec("INSERT OR REPLACE INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)", [Core_t(h), Core_i(uid), Core_t(now_s), Core_t(exp)])?
+        return Core_ok("{\"status\":\"ok\"}")
+    }
+    if op == "web_delete_session" {
+        let h = Core_arg_text(args, "sess_hash")
+        if h.len() > 0 { let _ = o.exec("DELETE FROM sessions WHERE token_hash = ?", [Core_t(h)])? }
+        return Core_ok("{\"status\":\"ok\"}")
+    }
+    if op == "web_sign_in" {
+        let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+        if !okj { return Core_bad(errj) }
+        let issuer = Core_text_at(v, "issuer") ?? ""
+        let sub = Core_text_at(v, "sub") ?? ""
+        let verified = Core_text_at(v, "verified_email") ?? ""
+        let unverified = Core_text_at(v, "unverified_email") ?? ""
+        let username = Core_text_at(v, "username") ?? ""
+        let given = Core_text_at(v, "given_name") ?? ""
+        let family = Core_text_at(v, "family_name") ?? ""
+        let email_raw = Core_text_at(v, "email_raw") ?? ""
+        let now_s = Core_arg_text(args, "now")
+        if issuer.len() == 0 || sub.len() == 0 { return Core_json_err(400, "bad sign-in") }
+        let linked = o.sql("SELECT a.id, a.is_active FROM account_links l JOIN accounts a ON a.id = l.account_id WHERE l.issuer = ? AND l.sub = ? LIMIT 1", [Core_t(issuer.clone()), Core_t(sub.clone())])?
+        if linked.len() > 0 {
+            let uid = linked[0].int("id")
+            if linked[0].int("is_active") != 1 { return Core_json_err(403, "locked") }
+            Web_profile_update(o, uid, given, family, email_raw)?
+            let (_, body) = Web_account_json(o, uid)?
+            return Core_ok(body)
+        }
+        let mut_uid: i64 = 0
+        if verified.len() > 0 {
+            let accts = o.sql("SELECT id, email, is_active FROM accounts ORDER BY id", [])?
+            let matches: Vec<i64> = []
+            for a in accts {
+                let e = Core_trim(a.text("email"))
+                if e.len() > 0 && Core_lower(e) == Core_lower(verified.clone()) { matches.push(a.int("id")) }
+            }
+            if matches.len() > 1 { return Core_json_err(409, "email_ambiguous") }
+            if matches.len() == 1 {
+                let uid = matches[0]
+                let already = o.sql("SELECT sub FROM account_links WHERE issuer = ? AND account_id = ? LIMIT 1", [Core_t(issuer.clone()), Core_i(uid)])?
+                if already.len() > 0 { return Core_json_err(409, "email_linked_other") }
+                let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(issuer.clone()), Core_t(sub.clone()), Core_i(uid)])?
+                Web_profile_update(o, uid, given, family, email_raw)?
+                let (_, body) = Web_account_json(o, uid)?
+                return Core_ok(body)
+            }
+        } else if unverified.len() > 0 {
+            let accts = o.sql("SELECT id, email FROM accounts ORDER BY id", [])?
+            for a in accts {
+                let e = Core_trim(a.text("email"))
+                if e.len() > 0 && Core_lower(e) == Core_lower(unverified.clone()) { return Core_json_err(409, "email_unverified") }
+            }
+        }
+        // Create a new account for an unknown verified/unverified sign-in.
+        let uname = Web_ensure_username(o, username, sub.clone())?
+        let email = if email_raw.len() > 0 { Core_trim(email_raw) } else if verified.len() > 0 { Core_trim(verified) } else { Core_trim(unverified) }
+        let first = Web_trim_len(given, 150)
+        let last = Web_trim_len(family, 150)
+        let display: str = if first.len() > 0 { first.clone() } else { uname.clone() }
+        let run = o.exec("INSERT INTO accounts (username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined, last_login) VALUES (?, ?, ?, ?, ?, ?, '', 1, 0, 0, ?, NULL)", [Core_t(uname.clone()), Core_t(Core_lower(uname.clone())), Core_t(first), Core_t(last), Core_t(display), Core_t(email), Core_t(now_s)])?
+        mut_uid = run.last_row_id
+        let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(issuer), Core_t(sub), Core_i(mut_uid)])?
+        Core_fault_at(args, "mid")?
+        let (_, body) = Web_account_json(o, mut_uid)?
+        return Core_ok(body)
+    }
+    if op == "web_read_login" {
+        let code = Core_normalize_user_code(Core_arg_text(args, "code"))
+        if code.len() == 0 { return Core_ok("{\"ok\":false,\"invalid\":true}") }
+        let now_s = Core_arg_text(args, "now")
+        let rows = o.sql("SELECT id, user_code, name, platform, status, expires_at, idle_hours FROM devices_devicelogin WHERE user_code = ? LIMIT 1", [Core_t(code)])?
+        if rows.len() == 0 { return Core_ok("{\"ok\":false,\"invalid\":false}") }
+        let r = rows[0]
+        if r.text("status") != "pending" || r.text("expires_at") <= now_s {
+            return Core_ok("{\"ok\":false,\"invalid\":false,\"name\":${Core_quote(r.text("name"))},\"platform\":${Core_quote(r.text("platform"))}}")
+        }
+        return Core_ok("{\"ok\":true,\"code\":${Core_quote(r.text("user_code"))},\"name\":${Core_quote(r.text("name"))},\"platform\":${Core_quote(r.text("platform"))}}")
+    }
+    if op == "web_approve_login" {
+        let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+        if !okj { return Core_bad(errj) }
+        let code = Core_normalize_user_code(Core_text_at(v, "code") ?? "")
+        let decision = Core_text_at(v, "decision") ?? ""
+        let uid = Core_arg_i64(args, "user_id")
+        let now_s = Core_arg_text(args, "now")
+        let rows = o.sql("SELECT id, user_code, name, platform, status, expires_at FROM devices_devicelogin WHERE user_code = ? LIMIT 1", [Core_t(code)])?
+        if rows.len() == 0 { return Core_ok("{\"found\":false}") }
+        let r = rows[0]
+        let name = r.text("name")
+        let platform = r.text("platform")
+        let status = r.text("status")
+        if status == "pending" && r.text("expires_at") > now_s {
+            if decision == "approve" {
+                let _ = o.exec("UPDATE devices_devicelogin SET status = 'approved', approved_by_id = ? WHERE id = ? AND status = 'pending'", [Core_i(uid), Core_i(r.int("id"))])?
+                Core_fault_at(args, "mid")?
+                return Core_ok("{\"found\":true,\"status\":\"approved\",\"name\":${Core_quote(name)},\"platform\":${Core_quote(platform)}}")
+            } else {
+                let _ = o.exec("UPDATE devices_devicelogin SET status = 'denied' WHERE id = ? AND status = 'pending'", [Core_i(r.int("id"))])?
+                Core_fault_at(args, "mid")?
+                return Core_ok("{\"found\":true,\"status\":\"denied\",\"name\":${Core_quote(name)},\"platform\":${Core_quote(platform)}}")
+            }
+        }
+        return Core_ok("{\"found\":true,\"status\":${Core_quote(status)},\"name\":${Core_quote(name)},\"platform\":${Core_quote(platform)}}")
+    }
+    if op == "web_app_info" {
+        let uid = Core_arg_i64(args, "user_id")
+        let now_s = Core_arg_text(args, "now")
+        let token = Core_arg_text(args, "new_token")
+        let rows = o.sql("SELECT token FROM releases_downloadlink WHERE user_id = ? LIMIT 1", [Core_i(uid)])?
+        let mut_token = token.clone()
+        if rows.len() > 0 { mut_token = rows[0].text("token") }
+        else { let _ = o.exec("INSERT INTO releases_downloadlink (user_id, token, created_at) VALUES (?, ?, ?)", [Core_i(uid), Core_t(mut_token.clone()), Core_t(now_s)])? }
+        let platforms = ["android", "macos", "linux-x86_64", "linux-aarch64"]
+        let labels = ["Android", "macOS (Apple silicon)", "Linux (x86_64)", "Linux (ARM)"]
+        let parts: Vec<str> = []
+        for i in 0..4 {
+            let p = platforms[i]
+            let rel = o.sql("SELECT version, filename, blob_key FROM releases_release WHERE platform = ? ORDER BY version_code DESC, id DESC LIMIT 1", [Core_t(p.clone())])?
+            if rel.len() > 0 {
+                parts.push("{\"platform\":${Core_quote(p.clone())},\"label\":${Core_quote(labels[i].clone())},\"version\":${Core_quote(rel[0].text("version"))},\"filename\":${Core_quote(rel[0].text("filename"))},\"blob_key\":${Core_quote(rel[0].text("blob_key"))}}")
+            }
+        }
+        return Core_ok("{\"token\":${Core_quote(mut_token)},\"releases\":[${std.text.join(parts, ",")}]}")
+    }
+    if op == "web_read_latest" {
+        let platform = Core_arg_text(args, "platform")
+        let rel = o.sql("SELECT version, filename, blob_key FROM releases_release WHERE platform = ? ORDER BY version_code DESC, id DESC LIMIT 1", [Core_t(platform)])?
+        if rel.len() == 0 { return Core_json_err(404, "not found") }
+        return Core_ok("{\"version\":${Core_quote(rel[0].text("version"))},\"filename\":${Core_quote(rel[0].text("filename"))},\"blob_key\":${Core_quote(rel[0].text("blob_key"))}}")
+    }
+    Core_json_err(404, "not found")
+}

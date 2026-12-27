@@ -12,7 +12,7 @@ pub fn Mls_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "ack" { return Mls_ack(o, args, a)? }
     if op == "delivered" { return Mls_delivered(o, args, a)? }
     if op == "typing" { return Mls_typing(o, args, a)? }
-    if op == "events_hello" { return Core_ok("{\"ok\":true}") }
+    if op == "events_hello" { return Core_ok("{\"ok\":true,\"device_id\":${Core_quote(a.device_id)}}") }
     Core_json_err(404, "not found")
 }
 

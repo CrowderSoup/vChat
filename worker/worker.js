@@ -2,12 +2,22 @@
 // CORS/security headers Artery 0.3 has no hook for, and local test hooks.
 import app, { Store } from "./build/worker.js";
 import { withRetry } from "./edge/retry.mjs";
+import { openSse } from "./vendor/vsuite/js/sse.mjs";
 
 export { Store };
 
+
+function allowedOrigin(env, origin) {
+	if (!origin) return false;
+	if (env.WEB_ORIGIN && origin === env.WEB_ORIGIN) return true;
+	const extra = (env.WEB_ORIGINS ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+	if (extra.includes(origin)) return true;
+	return origin === "https://chat.crowdersoup.com" || origin === "https://chat.crowder.cloud";
+}
+
 function addSecurity(headers, url) {
 	headers.set("x-content-type-options", "nosniff");
-	headers.set("referrer-policy", "strict-origin-when-cross-origin");
+	if (!headers.has("referrer-policy")) headers.set("referrer-policy", "strict-origin-when-cross-origin");
 	headers.set("cross-origin-opener-policy", "same-origin");
 	headers.set("x-frame-options", "DENY");
 	if (url.protocol === "https:") headers.set("strict-transport-security", "max-age=31536000");
@@ -16,28 +26,26 @@ function addSecurity(headers, url) {
 function wrapResponse(original, response, env, url) {
 	const out = new Headers(response.headers);
 	out.delete("x-vchat-retry");
-	const allowed = env.WEB_ORIGIN ?? "";
-	const api = url.pathname.startsWith("/api/") || url.pathname.startsWith("/_local_blobs/");
+	const api = url.pathname.startsWith("/api/") || url.pathname.startsWith("/_local_blobs/") || url.pathname.startsWith("/files/");
 	if (api) {
 		const vary = out.get("vary");
 		out.set("vary", vary ? `${vary}, Origin` : "Origin");
 		const origin = original.headers.get("origin");
-		if (allowed && origin === allowed) out.set("access-control-allow-origin", allowed);
+		if (allowedOrigin(env, origin)) out.set("access-control-allow-origin", origin);
 	}
 	addSecurity(out, url);
 	return new Response(response.body, { status: response.status, statusText: response.statusText, headers: out });
 }
 
 function preflight(request, env, url) {
-	const allowed = env.WEB_ORIGIN ?? "";
 	const origin = request.headers.get("origin");
 	const method = request.headers.get("access-control-request-method");
 	const headers = new Headers({ vary: "Origin", "content-type": "text/html; charset=utf-8" });
-	if (allowed && origin === allowed && method && ["GET", "POST", "PUT"].includes(method)) {
+	if (allowedOrigin(env, origin) && method && ["GET", "POST", "PUT"].includes(method)) {
 		headers.set("access-control-allow-methods", "GET, POST, PUT");
 		headers.set("access-control-allow-headers", "Authorization, Content-Type");
 		headers.set("access-control-max-age", "7200");
-		headers.set("access-control-allow-origin", allowed);
+		headers.set("access-control-allow-origin", origin);
 	}
 	addSecurity(headers, url);
 	return new Response("", { status: 204, headers });
@@ -50,7 +58,7 @@ function forwardedHeaders(request, env, requestId) {
 	const fault = test ? request.headers.get("x-vchat-test-fault") : null;
 	const headers = new Headers(request.headers);
 	for (const name of [
-		"x-vchat-now", "x-vchat-now-ms", "x-vchat-request-id", "x-vchat-fault", "x-vchat-allow-origin",
+		"x-vchat-now", "x-vchat-now-ms", "x-vchat-request-id", "x-vchat-fault", "x-vchat-allow-origin", "x-vchat-inside",
 		"x-vchat-test-now", "x-vchat-test-now-ms", "x-vchat-test-request-id", "x-vchat-test-fault", "x-vchat-test-drop",
 		"x-vchat-test-transient", "x-vchat-test-transient-after",
 	]) headers.delete(name);
@@ -63,13 +71,124 @@ function forwardedHeaders(request, env, requestId) {
 	return headers;
 }
 
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+function b64urlDecode(s) {
+	const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+	const b64 = s.replaceAll("-", "+").replaceAll("_", "/") + pad;
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+function hexBytes(hex) {
+	if (!/^[0-9a-f]+$/.test(hex) || hex.length % 2) return null;
+	const out = new Uint8Array(hex.length / 2);
+	for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+	return out;
+}
+async function verifyFileToken(env, token) {
+	const dot = token.indexOf(".");
+	if (dot < 1 || dot >= token.length - 1) return null;
+	const body = token.slice(0, dot), macHex = token.slice(dot + 1);
+	const mac = hexBytes(macHex);
+	if (!mac || mac.length !== 32) return null;
+	const secret = env.SIGNING_KEY ?? "";
+	if (secret.length < 32) return null;
+	const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+	const ok = await crypto.subtle.verify("HMAC", key, mac, enc.encode(body));
+	if (!ok) return null;
+	let payload;
+	try { payload = JSON.parse(dec.decode(b64urlDecode(body))); } catch { return null; }
+	if (!payload || typeof payload.key !== "string" || typeof payload.op !== "string") return null;
+	if (!Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+	return payload;
+}
+async function serveFile(request, env, url) {
+	const token = decodeURIComponent(url.pathname.slice("/files/".length));
+	const payload = await verifyFileToken(env, token);
+	if (!payload) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+	if (!env.FILES) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+	if (payload.op === "put") {
+		if (request.method !== "PUT") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "PUT" } });
+		const bytes = await request.arrayBuffer();
+		if (payload.size !== undefined && bytes.byteLength !== payload.size) {
+			return new Response("Bad Request\n", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
+		}
+		await env.FILES.put(payload.key, bytes, { httpMetadata: { contentType: "application/octet-stream" } });
+		return new Response("", { status: 200 });
+	}
+	if (payload.op === "get") {
+		if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "GET" } });
+		const obj = await env.FILES.get(payload.key);
+		if (!obj) return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+		const headers = new Headers();
+		headers.set("content-type", obj.httpMetadata?.contentType ?? "application/octet-stream");
+		headers.set("content-length", String(obj.size));
+		if (payload.name) headers.set("content-disposition", `attachment; filename="${payload.name}"`);
+		headers.set("cache-control", "private, max-age=300");
+		return new Response(request.method === "HEAD" ? null : obj.body, { status: 200, headers });
+	}
+	return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+}
+
+async function handleEvents(request, env, ctx, url) {
+	const auth = request.headers.get("authorization");
+	const nowMs = Date.now();
+	const headers = new Headers();
+	if (auth) headers.set("authorization", auth);
+	headers.set("x-vchat-inside", env.SIGNING_KEY ?? "");
+	headers.set("x-vchat-now", String(Math.floor(nowMs / 1000)));
+	headers.set("x-vchat-now-ms", String(nowMs));
+	headers.set("x-vchat-request-id", crypto.randomUUID());
+	const authRes = await app.fetch(new Request("http://vchat/api/_inside/events", { method: "GET", headers }), env, ctx);
+	if (authRes.status !== 200) return wrapResponse(request, authRes, env, url);
+	let deviceId;
+	try { deviceId = (await authRes.json()).device_id; } catch { deviceId = ""; }
+	if (!deviceId) return wrapResponse(request, new Response("{\"error\":\"unauthorized\"}", { status: 401, headers: { "content-type": "application/json" } }), env, url);
+	const ns = env.STORE ?? ctx.exports?.Store;
+	if (!ns) return wrapResponse(request, new Response("live updates aren't available\n", { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } }), env, url);
+	const stub = ns.getByName("global");
+	const streamRes = await openSse(request, stub, { channel: deviceId, sseEvent: "wake", heartbeatMs: 25000, maxMs: 300000, retryMs: 5000 });
+	if (streamRes.status !== 200 || !streamRes.body) return wrapResponse(request, streamRes, env, url);
+	const reader = streamRes.body.getReader();
+	const stream = new ReadableStream({
+		async start(controller) {
+			try { controller.enqueue(enc.encode("event: wake\ndata: {}\n\n")); } catch {}
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					controller.enqueue(value);
+				}
+			} catch {}
+			try { controller.close(); } catch {}
+		},
+		cancel() { try { reader.cancel(); } catch {} },
+	});
+    const out = new Response(stream, { status: 200, headers: streamRes.headers });
+	return wrapResponse(request, out, env, url);
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		if (url.pathname === "/healthz") {
 			return new Response("ok", { status: 200, headers: { "content-type": "text/plain" } });
 		}
-		if (request.method === "OPTIONS" && (url.pathname.startsWith("/api/") || url.pathname.startsWith("/_local_blobs/"))) {
+		if (url.pathname === "/api/events") {
+			return handleEvents(request, env, ctx, url);
+		}
+		if (url.pathname.startsWith("/files/")) {
+			try {
+				const res = await serveFile(request, env, url);
+				return wrapResponse(request, res, env, url);
+			} catch (error) {
+				const res = new Response("Internal Server Error\n", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
+				return wrapResponse(request, res, env, url);
+			}
+		}
+		if (request.method === "OPTIONS" && (url.pathname.startsWith("/api/") || url.pathname.startsWith("/_local_blobs/") || url.pathname.startsWith("/files/"))) {
 			return preflight(request, env, url);
 		}
 		const test = env.TEST_MODE === "1";
@@ -118,5 +237,16 @@ export default {
 			});
 		}
 		return wrapResponse(request, response, env, url);
+	},
+	scheduled(event, env, ctx) {
+		const headers = {
+			"content-type": "application/json",
+			"x-cron-key": env.CRON_KEY ?? "",
+			"x-vchat-now": String(Math.floor(Date.now() / 1000)),
+			"x-vchat-now-ms": String(Date.now()),
+			"x-vchat-request-id": crypto.randomUUID(),
+		};
+		const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action: "alarm" }) });
+		return app.fetch(request, env, ctx);
 	},
 };

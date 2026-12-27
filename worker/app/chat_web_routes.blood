@@ -1,0 +1,399 @@
+/// Browser sign-in, /link approval pages, home/app pages and old-address redirects.
+namespace vchat
+
+pub struct Web_User {
+    pub id: i64
+    pub username: str
+    pub first_name: str
+}
+
+pub fn Web_page(title: str, inner: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${vsuite.html_escape(title)} · vChat</title></head><body><main>${inner}</main></body></html>"
+}
+
+pub fn Web_http_html(status: u16, html: str) -> artery.Response {
+    let res = artery.Response.text(status, html)
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res
+}
+
+pub fn Web_noun(platform: str) -> str {
+    if platform == "android" || platform == "ios" { "phone" } else if platform == "web" { "browser" } else { "computer" }
+}
+
+pub fn Web_platform_label(p: str) -> str {
+    if p == "android" { "Android" } else if p == "ios" { "iOS" } else if p == "macos" { "macOS" } else if p == "linux" { "Linux" } else if p == "cli" { "Command line" } else if p == "web" { "Browser" } else { "Other" }
+}
+
+pub fn Web_oidc_issuer() -> str needs { artery.Vars } {
+    let a = artery.Vars.get("OIDC_ISSUER") ?? ""
+    if a.len() > 0 { a } else { artery.Vars.get("POCKET_ID_URL") ?? "" }
+}
+pub fn Web_oidc_client() -> str needs { artery.Vars } {
+    let a = artery.Vars.get("OIDC_CLIENT_ID") ?? ""
+    if a.len() > 0 { a } else { artery.Vars.get("POCKET_ID_CLIENT_ID") ?? "" }
+}
+pub fn Web_oidc_secret() -> str needs { artery.Vars } {
+    let a = artery.Vars.get("OIDC_CLIENT_SECRET") ?? ""
+    if a.len() > 0 { a } else { artery.Vars.get("POCKET_ID_CLIENT_SECRET") ?? "" }
+}
+
+pub fn Web_trip_key() -> Vec<u8> needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let secret = artery.Vars.get("SIGNING_KEY") ?? ""
+    if secret.len() < 32 { fail artery.BindingError { binding: "SIGNING_KEY", reason: "needs at least 32 bytes" } }
+    artery.sha256_of(std.bytes.of_str(secret))?
+}
+
+pub fn Web_store_call(op: str, extra: str, body: str, origin: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> (u16, str) needs { Store } fails { artery.BindingError } {
+    let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+    let env = Store.write(Store.named("global"), op, args)?
+    Core_env_split(env)
+}
+
+pub fn Web_session_of(req: artery.Request, origin: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> Option<Web_User> needs { Store, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    let cname = vsuite.session_cookie_name(origin)
+    let Some(token) = req.cookie(cname) else { return .None }
+    if token.len() == 0 { return .None }
+    let h = Core_hash_text(token)?
+    let (status, body) = Web_store_call("web_read_session", "\"sess_hash\":${Core_quote(h)}", "", origin, now_s, now_sec, now_ms, rid, fault)?
+    if status != 200 { return .None }
+    let Some(v) = Core_parse(body) else { return .None }
+    let id = Core_int_at(v.clone(), "account_id") ?? 0
+    if id == 0 { return .None }
+    .Some(Web_User { id: id, username: Core_text_at(v.clone(), "username") ?? "", first_name: Core_text_at(v, "first_name") ?? "" })
+}
+
+pub fn Web_csrf_token(req: artery.Request, origin: str) -> (str, bool) needs { artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    let cname = vsuite.csrf_cookie_name(origin)
+    let got = req.cookie(cname) ?? ""
+    if got.len() >= 32 && got.len() <= 128 { return (got, false) }
+    let token = vsuite.new_csrf_token()?
+    (token, true)
+}
+
+pub fn Web_login_redirect(path: str, query: str) -> artery.Response {
+    let target = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
+    let next = artery.url_encode(target)
+    let res = artery.Response.redirect("/login/?next=${next}")
+    res.status = 302
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res
+}
+
+pub fn Web_app_start_oidc(req: artery.Request, origin: str, method: str, query: str, now_sec: i64, now_ms: i64, body: str) -> (bool, artery.Response) needs { artery.Crypto, artery.Vars, artery.Fetch } fails { artery.BindingError } {
+    let issuer = Web_oidc_issuer()
+    let client = Web_oidc_client()
+    let secret = Web_oidc_secret()
+    if issuer.len() == 0 || client.len() == 0 || secret.len() == 0 {
+        if method == "POST" { let _ = body }
+        return (true, Web_http_html(404, Web_page("Not Found", "<h1>404</h1>")))
+    }
+    let back = artery.Request.query(req.clone(), "next") ?? vsuite.safe_next("", "/")
+    let safe_back = vsuite.safe_next(back, "/")
+    let key = Web_trip_key()?
+    let trip = vsuite.new_trip(safe_back, now_sec)?
+    let callback = "${origin}/accounts/oidc/pocketid/login/callback/"
+    let server = try { vsuite.discover(issuer)? } catch {
+        vsuite.Refused { .. } => { return (true, Web_http_html(200, Web_page("Couldn't sign in", "<h1>That didn't work</h1><p class=\"muted\">Signing in didn't finish. <a href=\"/login/\">Try again</a></p>"))) },
+        artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } },
+    }
+    let url = vsuite.authorize_url(server, client, callback, trip.clone())?
+    let sealed = vsuite.seal_trip(key, "vchat.oidc", trip)?
+    let res = artery.Response.redirect(url)
+    res.status = 302
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    let secure = vsuite.is_secure(origin)
+    res.headers.add("set-cookie", vsuite.cookie("vchat_oidc_trip", sealed, "/", 600, secure))
+    (true, res)
+}
+
+pub fn Web_oidc_callback(req: artery.Request, origin: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> artery.Response needs { Store, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } fails { artery.BindingError } {
+    let err_redirect = artery.Response.redirect("/accounts/3rdparty/login/error/")
+    err_redirect.status = 302
+    let state = artery.Request.query(req.clone(), "state") ?? ""
+    let code = artery.Request.query(req.clone(), "code") ?? ""
+    if code.len() == 0 || state.len() == 0 { return err_redirect }
+    let sealed = req.cookie("vchat_oidc_trip") ?? ""
+    let issuer = Web_oidc_issuer()
+    let client = Web_oidc_client()
+    let secret = Web_oidc_secret()
+    let key = Web_trip_key()?
+    let Some(trip) = vsuite.open_trip(key, "vchat.oidc", sealed, state, now_sec)? else { return err_redirect }
+    let server = try { vsuite.discover(issuer.clone())? } catch { vsuite.Refused { .. } => { return err_redirect }, artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } } }
+    let callback = "${origin}/accounts/oidc/pocketid/login/callback/"
+    let token_json = try { vsuite.redeem_code(server.clone(), client.clone(), secret.clone(), code, callback, trip.verifier.clone())? } catch {
+        vsuite.Refused { .. } => { return err_redirect },
+        artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } },
+    }
+    let id_token = Core_text_at(token_json.clone(), "id_token") ?? ""
+    if id_token.len() == 0 { return err_redirect }
+    let jwks_res = try { artery.fetch_url(server.jwks.clone())? } catch { artery.BindingError { .. } => { return err_redirect } }
+    let Some(keys) = Core_parse(jwks_res.text_body()) else { return err_redirect }
+    let sub = try { vsuite.check_id_token(id_token, keys, issuer.clone(), client.clone(), trip.nonce.clone(), now_sec)? } catch {
+        vsuite.Refused { .. } => { return err_redirect },
+        artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } },
+    }
+    let userinfo = try { vsuite.userinfo_for(server, token_json, sub.clone())? } catch {
+        vsuite.Refused { .. } => { return err_redirect },
+        artery.BindingError { binding, reason } => { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } },
+    }
+    let claims = vsuite.claims_of(sub.clone(), userinfo)
+    let sign_body = "{\"issuer\":${vsuite.quoted(issuer.clone())},\"sub\":${vsuite.quoted(sub.clone())},\"verified_email\":${vsuite.quoted(claims.email)},\"unverified_email\":${vsuite.quoted(claims.email_raw)},\"username\":${vsuite.quoted(claims.username)},\"name\":${vsuite.quoted(claims.name)},\"given_name\":${vsuite.quoted(claims.given_name)},\"family_name\":${vsuite.quoted(claims.family_name)},\"email_raw\":${vsuite.quoted(claims.email_raw)}}"
+    let (st, sb) = Web_store_call("web_sign_in", "", sign_body, origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
+    if st != 200 { return err_redirect }
+    let Some(sv) = Core_parse(sb) else { return err_redirect }
+    let uid = Core_int_at(sv, "account_id") ?? 0
+    if uid == 0 { return err_redirect }
+    let raw_session = vsuite.new_secret()?
+    let sh = Core_hash_text(raw_session.clone())?
+    let expires = Core_timestamp(now_ms + vsuite.SESSION_SECONDS * 1000)
+    let extra = "\"sess_hash\":${Core_quote(sh)},\"user_id\":$uid,\"expires_at\":${Core_quote(expires)}"
+    let (st2, _) = Web_store_call("web_create_session", extra, "", origin.clone(), now_s, now_sec, now_ms, rid, fault)?
+    if st2 != 200 { return err_redirect }
+    let res = artery.Response.redirect(trip.back)
+    res.status = 302
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    let secure = vsuite.is_secure(origin)
+    res.headers.add("set-cookie", vsuite.session_cookie(origin.clone(), raw_session))
+    res.headers.add("set-cookie", vsuite.cookie("vchat_oidc_trip", "", "/", 0, secure))
+    res
+}
+
+pub fn Web_render_login(req: artery.Request, origin: str, body: str, method: str) -> artery.Response needs { artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let configured = Web_oidc_issuer().len() > 0 && Web_oidc_client().len() > 0 && Web_oidc_secret().len() > 0
+    let next = artery.Request.query(req.clone(), "next") ?? ""
+    let safe_next = vsuite.safe_next(next, "")
+    let start = if safe_next.len() > 0 { "/accounts/oidc/pocketid/login/?next=${artery.url_encode(safe_next)}" } else { "/accounts/oidc/pocketid/login/".clone() }
+    let (csrf, _) = Web_csrf_token(req, origin.clone())?
+    let inner: str = if configured {
+        "<h1>Sign in</h1><p class=\"muted\">To approve vChat on your phone, sign in with your vSuite account.</p><form method=\"post\" action=\"${start}\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\"><button class=\"button primary\" type=\"submit\">Sign in with Pocket ID</button></form>"
+    } else {
+        "<h1>Sign in</h1><p class=\"notice\">Sign-in isn't set up here (POCKET_ID_* settings). For local development, use <code>manage.py createsuperuser</code> and <a href=\"/admin/login/?next=/link\">the admin sign-in</a>.</p>"
+    }
+    let _ = body
+    let _ = method
+    let out = Web_http_html(200, Web_page("Sign in", inner))
+    out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
+    out
+}
+
+pub fn Web_link_form(origin: str, csrf: str, error: str, code: str) -> artery.Response {
+    let err: str = if error.len() > 0 { "<p class=\"notice error\">${vsuite.html_escape(error)}</p>" } else { "" }
+    let inner = "<h1>Sign in a device</h1>${err}<p class=\"muted\">Type the code vChat shows on the phone or computer.</p><form method=\"get\"><input type=\"text\" name=\"code\" value=\"${vsuite.html_escape(code)}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"9\"><button class=\"button primary\" type=\"submit\">Continue</button></form>"
+    let out = Web_http_html(200, Web_page("Sign in a device", inner))
+    out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
+    out
+}
+
+pub fn Web_html_link_approve(origin: str, csrf: str, user: Web_User, code: str, name: str, platform: str) -> artery.Response {
+    let noun = Web_noun(platform.clone())
+    let inner = "<h1>Sign in this ${noun}?</h1><div class=\"code\">${code}</div><p class=\"muted\">Check that your ${noun} shows the same code. Only approve one that's in front of you.</p><div class=\"who\"><div><b>${vsuite.html_escape(name)}</b><span class=\"small\">${Web_platform_label(platform)} · will sign in as @${vsuite.html_escape(user.username.clone())}</span></div></div><form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\"><input type=\"hidden\" name=\"code\" value=\"${code}\"><div class=\"row\"><button class=\"button\" type=\"submit\" name=\"decision\" value=\"deny\">Not me</button><button class=\"button primary\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button></div></form><p class=\"small\">Signed in as @${vsuite.html_escape(user.username)}.</p>"
+    let out = Web_http_html(200, Web_page("Sign in a device", inner))
+    out.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf))
+    out
+}
+
+pub fn Web_link_done(login_name: str, login_status: str, platform: str) -> artery.Response {
+    let noun = Web_noun(platform.clone())
+    let tail: str = if platform == "web" { "Your browser finishes on its own. Then open vChat on your phone: it asks about the new device, and adds it to your chats.".clone() } else { "Switch back to the app on your ${noun}. It finishes on its own.".clone() }
+    let inner: str = if login_status == "approved" || login_status == "consumed" {
+        "<p class=\"notice ok\">${vsuite.html_escape(login_name)} is signed in.</p><h1>Go back to vChat</h1><p class=\"muted\">${tail}</p>"
+    } else {
+        "<p class=\"notice error\">You didn't approve ${vsuite.html_escape(login_name)}.</p><p class=\"muted\">It won't be signed in. If that was you, start again on the ${noun}.</p>"
+    }
+    Web_http_html(200, Web_page("Done", inner))
+}
+
+pub fn Web_handle_link(req: artery.Request, origin: str, method: str, body: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> artery.Response needs { Store, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
+        let q = artery.Request.query_string(req.clone())
+        return Web_login_redirect("/link", q)
+    }
+    if method == "POST" {
+        if !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
+    }
+    let cname = vsuite.csrf_cookie_name(origin.clone())
+    let token0 = req.cookie(cname) ?? ""
+    let csrf: str = if token0.len() >= 32 && token0.len() <= 128 { token0 } else { vsuite.new_csrf_token()? }
+    let raw_code: str = if method == "POST" { artery.form_param(body.clone(), "code") ?? "" } else { artery.Request.query(req.clone(), "code") ?? "" }
+    let has_code = if method == "POST" { body.contains("code=") } else { artery.Request.query(req.clone(), "code") is .Some(_) }
+    let code = Core_normalize_user_code(raw_code.clone())
+    if !has_code {
+        return Web_link_form(origin, csrf, "", "");
+    }
+    if code.len() == 0 {
+        return Web_link_form(origin, csrf, "Codes look like KXQF-7M2P.", raw_code);
+    }
+    let (st, lb) = Web_store_call("web_read_login", "\"code\":${Core_quote(code.clone())}", "", origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
+    let _ = st
+    let Some(lv) = Core_parse(lb) else { return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code) }
+    let ok = Core_bool_at(lv.clone(), "ok") ?? false
+    if !ok {
+        return Web_link_form(origin, csrf, "That code didn't work. It may have expired: start again on the device.", code);
+    }
+    let name = Core_text_at(lv.clone(), "name") ?? ""
+    let platform = Core_text_at(lv, "platform") ?? ""
+    if method != "POST" {
+        return Web_html_link_approve(origin, csrf, user, code, name, platform);
+    }
+    let decision = artery.form_param(body, "decision") ?? ""
+    let body_in = "{\"code\":${Core_quote(code.clone())},\"decision\":${Core_quote(decision)}}"
+    let extra_in = "\"user_id\":${user.id}"
+    let (st2, db) = Web_store_call("web_approve_login", extra_in, body_in, origin.clone(), now_s, now_sec, now_ms, rid, fault)?
+    let _ = st2
+    let Some(dv) = Core_parse(db) else { return Web_link_done(name, "denied", platform) }
+    Web_link_done(Core_text_at(dv.clone(), "name") ?? name, Core_text_at(dv, "status") ?? "denied", platform)
+}
+
+pub fn Web_old_host_redirect(req: artery.Request, method: str, path: str) -> Option<artery.Response> needs { artery.Vars } {
+    let old_api = artery.Vars.get("VCHAT_OLD_API_ORIGIN") ?? ""
+    let new_api = artery.Vars.get("VCHAT_NEW_API_ORIGIN") ?? ""
+    let old_name = if old_api.len() > 0 { old_api } else { "https://vchat.crowdersoup.com".clone() }
+    let new_name = if new_api.len() > 0 { new_api } else { "https://chat-api.crowder.cloud".clone() }
+    let apps = vsuite.AppAddresses { app: "vchat", main: new_name.clone(), old: [old_name] }
+    let rules: Vec<vsuite.PathRule> = []
+    let keep = ["/api", "/dl", "/healthz", "/app/latest", "/accounts/oidc", "/.well-known", "/_local_blobs", "/files"]
+    for p in keep { rules.push(vsuite.PathRule { path: p.clone(), exact: false, methods: [] }) }
+    rules.push(vsuite.PathRule { path: "/healthz", exact: true, methods: [] })
+    let policy = vsuite.AddressPolicy { app: apps, known: [], keep_old: rules, permanent: false }
+    let choice = vsuite.choice_for_request(req.url.clone(), method, policy, false)
+    if choice == "send_on" {
+        let main = if new_name.len() > 0 { new_name } else { "" }
+        if main.len() == 0 { return .None }
+        return .Some(vsuite.redirect_response(main, req.url.clone(), false))
+    }
+    .None
+}
+
+pub fn Core_web_route(req: artery.Request, path: str, method: str, body: str, origin: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str) -> Option<artery.Response> needs { Store, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } fails { artery.BindingError } {
+    if Web_old_host_redirect(req.clone(), method.clone(), path.clone()) is .Some(redir) { return .Some(redir) }
+    if path == "/" {
+        let html = Web_page("vChat", "<h1>Family chat that only family can read.</h1><p><a href=\"/app\">Get vChat</a> · <a href=\"/link\">Sign in a device</a></p>")
+        return .Some(Web_http_html(200, html))
+    }
+    if path == "/login/" {
+        let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
+            return .Some(Web_render_login(req, origin, body, method)?)
+        }
+        let res = artery.Response.redirect("/")
+        res.status = 302
+        res.headers.set("content-type", "text/html; charset=utf-8")
+        return .Some(res)
+    }
+    if path == "/logout/" {
+        if method != "POST" { return .Some(Core_405("POST")) }
+        if !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
+        let cname = vsuite.session_cookie_name(origin.clone())
+        if req.cookie(cname) is .Some(tok) {
+            if tok.len() > 0 {
+                let h = Core_hash_text(tok)?
+                let _ = Web_store_call("web_delete_session", "\"sess_hash\":${Core_quote(h)}", "", origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
+            }
+        }
+        let res = artery.Response.redirect("/login/")
+        res.status = 302
+        res.headers.set("content-type", "text/html; charset=utf-8")
+        res.headers.add("set-cookie", vsuite.clear_session_cookie(origin.clone()))
+        return .Some(res)
+    }
+    if path == "/accounts/login/" {
+        let q = artery.Request.query_string(req.clone())
+        let loc = if q.len() > 0 { "/login/?$q" } else { "/login/" }
+        let res = artery.Response.redirect(loc)
+        res.status = 302
+        res.headers.set("content-type", "text/html; charset=utf-8")
+        return .Some(res)
+    }
+    if path == "/accounts/logout/" {
+        if method == "POST" {
+            if !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
+            let cname = vsuite.session_cookie_name(origin.clone())
+            if req.cookie(cname) is .Some(tok) {
+                if tok.len() > 0 {
+                    let h = Core_hash_text(tok)?
+                    let _ = Web_store_call("web_delete_session", "\"sess_hash\":${Core_quote(h)}", "", origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())?
+                }
+            }
+            let res = artery.Response.redirect("/login/")
+            res.status = 302
+            res.headers.add("set-cookie", vsuite.clear_session_cookie(origin.clone()))
+            return .Some(res)
+        }
+        return .Some(Web_http_html(200, Web_page("Sign out", "<h1>Sign out</h1><form method=\"post\"><button type=\"submit\">Sign out</button></form>")))
+    }
+    if path == "/link" {
+        return .Some(Web_handle_link(req, origin, method, body, now_s, now_sec, now_ms, rid, fault)?)
+    }
+    if path == "/accounts/oidc/pocketid/login/" {
+        let (_, res) = Web_app_start_oidc(req, origin, method, artery.Request.query_string(req.clone()), now_sec, now_ms, body)?
+        return .Some(res)
+    }
+    if path == "/accounts/oidc/pocketid/login/callback/" {
+        return .Some(Web_oidc_callback(req, origin, now_s, now_sec, now_ms, rid, fault)?)
+    }
+    if path == "/accounts/inactive/" {
+        return .Some(Web_http_html(200, Web_page("Account inactive", "<h1>Account inactive</h1><p class=\"muted\">This account is inactive.</p>")))
+    }
+    if path == "/accounts/3rdparty/login/cancelled/" {
+        return .Some(Web_http_html(200, Web_page("Sign-in cancelled", "<h1>Sign-in cancelled</h1><p class=\"muted\">You can sign in whenever you're ready.</p><a class=\"button primary wide\" href=\"/login/\">Sign in</a>")))
+    }
+    if path == "/accounts/3rdparty/login/error/" {
+        return .Some(Web_http_html(200, Web_page("Couldn't sign in", "<h1>That didn't work</h1><p class=\"muted\">Signing in with Pocket ID didn't finish. It may have timed out, or been cancelled.</p><a class=\"button primary wide\" href=\"/login/\">Try again</a>")))
+    }
+    if path == "/accounts/3rdparty/signup/" || path == "/accounts/3rdparty/" {
+        return .Some(Web_http_html(200, Web_page("Connections", "<h1>Connections</h1><p class=\"muted\">Sign in to manage connections.</p>")))
+    }
+    if path.starts_with("/accounts/social/") {
+        let rest = path[19..].clone()
+        let map = "/accounts/3rdparty/${rest}"
+        let res = artery.Response.redirect(map)
+        res.status = 301
+        return .Some(res)
+    }
+    if path == "/app" {
+        let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
+            return .Some(Web_login_redirect("/app", ""));
+        }
+        let token = vsuite.new_token(24)?
+        let extra = "\"user_id\":${user.id},\"new_token\":${Core_quote(token)}"
+        let (st, ib) = Web_store_call("web_app_info", extra, "", origin.clone(), now_s, now_sec, now_ms, rid, fault)?
+        let _ = st
+        let Some(v) = Core_parse(ib) else { return .Some(Web_http_html(500, Web_page("vChat", "<h1>Get vChat</h1>"))) }
+        let link = Core_text_at(v.clone(), "token") ?? token
+        let rels = Core_list_at(v, "releases") ?? []
+        let android: Option<std.json.Value> = .None
+        let desktop: Vec<str> = []
+        for r in rels {
+            let p = Core_text_at(r.clone(), "platform") ?? ""
+            let ver = Core_text_at(r.clone(), "version") ?? ""
+            let label = Core_text_at(r.clone(), "label") ?? ""
+            if p == "android" { android = .Some(r.clone()) }
+            else { desktop.push("<li><a href=\"/app/latest/${p}\">${vsuite.html_escape(label.clone())}</a> ${vsuite.html_escape(ver.clone())}</li>") }
+        }
+        let notice = match android {
+            .Some(a) => "<p>Latest version: ${vsuite.html_escape(Core_text_at(a.clone(), "version") ?? "")} <a href=\"/app/latest.apk\">Download</a></p>",
+            .None => "<p>No Android app has been published here yet.</p>",
+        }
+        let inner = "<h1>Get vChat</h1>${notice}<p>Obtainium link: <code>${vsuite.html_escape(origin.clone())}/dl/${vsuite.html_escape(link)}/</code></p><ul>${std.text.join(desktop, "")}</ul>"
+        return .Some(Web_http_html(200, Web_page("Get vChat", inner)))
+    }
+    if path == "/app/latest.apk" || path.starts_with("/app/latest/") {
+        let Some(user) = Web_session_of(req.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? else {
+            return .Some(Web_login_redirect(path.clone(), ""));
+        }
+        let _ = user
+        let platform: str = if path == "/app/latest.apk" { "android".clone() } else { path[12..].clone() }
+        let extra = "\"platform\":${Core_quote(platform.clone())}"
+        let (st, lb) = Web_store_call("web_read_latest", extra, "", origin.clone(), now_s, now_sec, now_ms, rid, fault)?
+        if st != 200 { return .Some(Web_http_html(404, Web_page("Not Found", "<h1>404</h1>"))) }
+        let Some(lv) = Core_parse(lb) else { return .Some(Web_http_html(404, Web_page("Not Found", "<h1>404</h1>"))) }
+        let key = Core_text_at(lv.clone(), "blob_key") ?? ""
+        let filename = Core_text_at(lv, "filename") ?? ""
+        let url = Core_sign_file_url(origin, "get", key, .None, filename, now_sec + 300)?
+        let res = artery.Response.redirect(url)
+        res.status = 302
+        res.headers.set("content-type", "text/html; charset=utf-8")
+        return .Some(res)
+    }
+    .None
+}

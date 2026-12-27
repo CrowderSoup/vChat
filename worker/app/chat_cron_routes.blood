@@ -1,0 +1,178 @@
+/// Worker-side cron (prune, cleanup, dispatch, export) and load verification/export helpers.
+namespace vchat
+
+pub fn Core_count_lines(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() { if s.byte(i) == 10 { n += 1 } }
+    n
+}
+
+pub fn Core_read_rows(op: str, args: str) -> str needs { Store } fails { artery.BindingError } {
+    let env = Store.write(Store.named("global"), op, args)?
+    let (status, body) = Core_env_split(env)
+    let _ = status
+    body
+}
+
+pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    if action == "prune" {
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body.clone(), origin, "")
+        let env = Store.write(Store.named("global"), "ops_prune", args)?
+        if !Core_op_skips_receipt("ops_prune") { Store.arm(Store.named("global"))? }
+        let (status, resp) = Core_env_split(env)
+        return artery.Response.json(status, Core_spaced_json(resp))
+    }
+    if action == "dispatch" {
+        Store.run_due(Store.named("global"))?
+        Store.arm(Store.named("global"))?
+        return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
+    }
+    if action == "alarm" {
+        Store.run_alarm(Store.named("global"))?
+        return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
+    }
+    if action == "cleanup" {
+        let refs_body = Core_read_rows("ops_read_r2_refs", Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), ""))?
+        let ref_keys: Vec<str> = []
+        if Core_parse(refs_body) is .Some(rv) {
+            if Core_list_at(rv, "keys") is .Some(items) {
+                for x in items {
+                    match x {
+                        .Str { value } => ref_keys.push(value.clone()),
+                        _ => {},
+                    }
+                }
+            }
+        }
+        let cursor = ""
+        let deleted: i64 = 0
+        let checked: i64 = 0
+        while true {
+            let page = Files.list(artery.R2List { prefix: "", cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                checked += 1
+                let up = obj.uploaded.to_i64()
+                if up > 0 && now_ms > up + 86400000 && !ref_keys.contains(obj.key.clone()) {
+                    Files.delete(obj.key.clone())?
+                    deleted += 1
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { break }
+        }
+        return artery.Response.json(200, Core_spaced_json("{\"deleted\":$deleted,\"checked\":$checked}"))
+    }
+    if action == "export" {
+        let tables = ["accounts", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice"]
+        let run = "$now_ms"
+        let prefix = "exports/$run"
+        let manifest_parts: Vec<str> = []
+        let total_rows: i64 = 0
+        for table in tables {
+            let content = ""
+            let after = ""
+            while true {
+                let extra = "\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":50"
+                let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), extra)
+                let rb = Core_read_rows("ops_read_rows", args)?
+                let Some(rv) = Core_parse(rb) else { break }
+                let piece = Core_text_at(rv, "ndjson") ?? ""
+                let last = Core_text_at(rv, "last") ?? ""
+                if piece.len() == 0 { break }
+                content.push(piece.clone())
+                if last.len() == 0 || last == after { break }
+                after = last.clone()
+            }
+            let count = Core_count_lines(content.clone())
+            total_rows += count
+            let key = "$prefix/${table}.ndjson"
+            if content.len() > 0 {
+                let _ = Files.put(key.clone(), std.bytes.of_str(content.clone()), "application/x-ndjson")?
+            }
+            let hash = Core_hash_text(content)?
+            manifest_parts.push("{\"table\":${Core_quote(table.clone())},\"rows\":$count,\"sha256\":${Core_quote(hash)},\"key\":${Core_quote(key)}}")
+        }
+        let manifest = "{\"created_at\":${Core_quote(now_s.clone())},\"tables\":[${std.text.join(manifest_parts, ",")}],\"rows\":$total_rows}"
+        let mhash = Core_hash_text(manifest.clone())?
+        let final_manifest = "{\"created_at\":${Core_quote(now_s.clone())},\"tables\":${Core_quote("")},\"rows\":$total_rows}"
+        let _ = mhash
+        // write manifest last, then the latest pointer
+        let mkey = "$prefix/manifest.json"
+        let _ = Files.put(mkey.clone(), std.bytes.of_str(manifest.clone()), "application/json")?
+        let latest = "{\"run\":\"$run\",\"manifest\":${Core_quote(mkey)}}"
+        let _ = Files.put("exports/latest.json".clone(), std.bytes.of_str(latest), "application/json")?
+        return artery.Response.json(200, Core_spaced_json("{\"run\":\"$run\",\"rows\":$total_rows,\"manifest\":${Core_quote(mkey)}}"))
+    }
+    artery.Response.json(400, Core_spaced_json("{\"error\":\"unknown cron action\"}"))
+}
+
+pub fn Core_load_digest(table: str, now_s: str, now_sec: i64, now_ms: i64, origin: str) -> (str, i64) needs { Store, artery.Crypto } fails { artery.BindingError } {
+    let content = ""
+    let after = ""
+    let total: i64 = 0
+    while true {
+        let extra = "\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":50"
+        let args = Core_make_args("", now_s.clone(), now_sec, now_ms, "load-digest", "", "", origin.clone(), extra)
+        let rb = Core_read_rows("ops_read_rows", args)?
+        let Some(rv) = Core_parse(rb) else { break }
+        let piece = Core_text_at(rv, "ndjson") ?? ""
+        let last = Core_text_at(rv, "last") ?? ""
+        if piece.len() == 0 { break }
+        content.push(piece.clone())
+        total += Core_count_lines(piece)
+        if last.len() == 0 || last == after { break }
+        after = last.clone()
+    }
+    (Core_hash_text(content)?, total)
+}
+
+pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body, origin.clone(), "")
+    let env = Store.write(Store.named("global"), "load_read_verify", args)?
+    let (_, vb) = Core_env_split(env)
+    let failures: Vec<str> = []
+    if Core_parse(vb.clone()) is .Some(v) {
+        if Core_list_at(v.clone(), "failures") is .Some(items) {
+            for x in items {
+                match x {
+                    .Str { value } => failures.push(value.clone()),
+                    _ => {},
+                }
+            }
+        }
+        if Core_list_at(v.clone(), "digests") is .Some(items) {
+            for x in items {
+                if Core_is_obj(x.clone()) {
+                    let table = Core_text_at(x.clone(), "table") ?? ""
+                    let expected = Core_text_at(x.clone(), "digest") ?? ""
+                    let (got, _) = Core_load_digest(table.clone(), now_s.clone(), now_sec, now_ms, origin.clone())?
+                    if got != expected { failures.push("digest mismatch $table") }
+                }
+            }
+        }
+        if Core_list_at(v.clone(), "releases") is .Some(items) {
+            for x in items {
+                if Core_is_obj(x.clone()) {
+                    let key = Core_text_at(x.clone(), "blob_key") ?? ""
+                    let size = Core_int_at(x.clone(), "size") ?? 0
+                    match Files.head(key.clone())? {
+                        .None => failures.push("missing R2 release $key"),
+                        .Some(info) => if info.size.to_i64() != size { failures.push("R2 release size mismatch $key") },
+                    }
+                }
+            }
+        }
+    }
+    if failures.len() > 0 {
+        return artery.Response.json(409, Core_spaced_json("{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}"))
+    }
+    let finalized = false
+    if finalize {
+        let fargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        let _ = Store.write(Store.named("global"), "load_finalize", fargs)?
+        Store.arm(Store.named("global"))?
+        finalized = true
+    }
+    artery.Response.json(200, Core_spaced_json("{\"status\":\"verified\",\"finalized\":${if finalized { "true" } else { "false" }}}"))
+}

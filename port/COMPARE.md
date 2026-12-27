@@ -35,3 +35,22 @@ Known differences by design or remaining work:
 * Not yet ported here (common package / later slices): Antigen sign-in and `/link` approval page,
   sessions/CSRF, SSE streaming `/api/events` (currently one initial `wake` frame), push/FCM,
   blobs/releases/R2, migration load/verify, prune/cron, admin 404s/pages and old-address redirects.
+
+## Later build checks (same session)
+
+- `cd worker && node test.mjs`: **29/29 sections pass**, including fixes 1–5, C4 push/timers/outbox,
+  C5 blobs/releases/R2 crash windows, C6 prune/export, D1–D3 load/verify/mapping, OIDC sign-in and
+  `/link`, old/new address redirects/CORS, and C3 SSE wake across object eviction.
+- `node dev/compare.mjs`: **43/43 Django steps still match**.
+- Old Django suite with the built real CLI (`VCHAT_CLI=core/target/debug/vchat` on Postgres):
+  **23/23 contract tests pass**; base suite unchanged (83 passed, 23 skipped).
+- Port with the real CLI (`cd worker && VCHAT_CLI=../core/target/debug/vchat node dev/contract_port.mjs`):
+  **6/6 adapted contract scenarios pass** (dm/send/sync/epoch, two-way messages and delivered marks,
+  racing commits and offline catch-up, encrypted photo upload/download and typing, reactions and link
+  cards, space/channel/mention flow). The remaining original contract tests still create fixtures
+  through Django ORM, so they were not run unmodified against the Worker.
+- Known remaining differences/limits: FCM uses a stand-in access token (no Google service-account
+  JWT exchange yet), release multipart is buffered through the Worker rather than streamed, and the
+  Worker-side retry wrapper stays JS for thrown `app.fetch` errors while object receipts use the
+  vendored `vsuite` helpers. Old-browser static app/notice, admin-replacement commands, R2 API error
+  injection and the full nightly cron wiring are still slices to finish.

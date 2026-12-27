@@ -15,7 +15,7 @@ pub service App {
     fn delete(req: artery.Request, path: str) -> artery.Response
 }
 
-pub layer App.Live: App needs { Store, artery.RequestData, artery.Crypto, artery.Vars } {
+pub layer App.Live: App needs { Store, Files, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } {
     fn get(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
     fn post(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
     fn put(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }

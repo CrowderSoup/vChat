@@ -22,23 +22,32 @@ function build() {
 	if (r.status !== 0) throw new Error(`artery build failed:\n${r.stdout}\n${r.stderr}`);
 }
 
-async function start({ persist } = {}) {
+async function start({ persist, outbound, envExtra } = {}) {
 	const rootJs = read("worker.js").replace("./build/worker.js", "./generated.js");
+	const env = {
+		WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
+		TEST_MODE: { type: "text", value: "1" },
+		FILES: { type: "r2", name: "vchat-files" },
+		SIGNING_KEY: { type: "text", value: "test-signing-key-0123456789abcdef0123456789abcdef" },
+		RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
+		LOAD_KEY: { type: "text", value: "test-load-key" },
+		CRON_KEY: { type: "text", value: "test-cron-key" },
+	};
+	for (const [k, v] of Object.entries(envExtra ?? {})) env[k] = { type: "text", value: String(v) };
 	const opts = {
 		workers: [{
+			dev: outbound ? { outboundService: { type: "fetcher", handler: outbound } } : undefined,
 			config: {
 				name: "vchat",
 				compatibilityDate: "2026-12-22",
-				env: {
-					WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
-					TEST_MODE: { type: "text", value: "1" },
-				},
+				env,
 				exports: { Store: { type: "durable-object", storage: "sqlite" } },
 				manifest: {
 					mainModule: "worker.js",
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
+						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
 						"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
 						"app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
@@ -51,7 +60,7 @@ async function start({ persist } = {}) {
 	const mf = new Miniflare(opts);
 	async function call(method, url, body, o = {}) {
 		const headers = { ...(o.headers ?? {}) };
-		if (body !== undefined) {
+		if (body !== undefined && o.raw === undefined) {
 			headers["content-type"] = headers["content-type"] ?? "application/json";
 		}
 		if (o.token) headers.authorization = `Bearer ${o.token}`;
@@ -60,8 +69,10 @@ async function start({ persist } = {}) {
 		if (o.requestId) headers["x-vchat-test-request-id"] = o.requestId;
 		if (o.drop) headers["x-vchat-test-drop"] = o.drop;
 		if (o.fault) headers["x-vchat-test-fault"] = o.fault;
-		const payload = body === undefined ? undefined : (typeof body === "string" ? body : JSON.stringify(body));
-		const res = await mf.dispatchFetch("http://vchat" + url, { method, headers, body: payload });
+		let payload;
+		if (o.raw !== undefined) payload = o.raw;
+		else if (body !== undefined) payload = typeof body === "string" ? body : JSON.stringify(body);
+		const res = await mf.dispatchFetch("http://vchat" + url, { method, headers, body: payload, redirect: "manual" });
 		const text = await res.text();
 		let json = null;
 		try { json = JSON.parse(text); } catch {}
@@ -162,6 +173,57 @@ async function loginWeb(call, username, remember = false, name = "Browser") {
 	assert.equal(poll.status, 200, poll.text);
 	assert.equal(poll.json.status, "approved", poll.text);
 	return { token: poll.json.token, device: poll.json.device, user: poll.json.user, start: st.json };
+}
+
+
+async function cron(call, action, o = {}) {
+	return call("POST", "/api/_cron", { action }, { headers: { "x-cron-key": "test-cron-key" }, ...o });
+}
+async function loadCall(call, path, body, o = {}) {
+	return call("POST", path, body, { headers: { "x-load-key": "test-load-key" }, ...o });
+}
+
+
+function multipartBody(parts) {
+	const boundary = "----vchat-test-boundary";
+	const chunks = [];
+	for (const part of parts) {
+		chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${part.name}"${part.filename !== undefined ? `; filename="${part.filename}"` : ""}\r\n${part.contentType ? `Content-Type: ${part.contentType}\r\n` : ""}\r\n`));
+		chunks.push(Buffer.isBuffer(part.data) ? part.data : Buffer.from(String(part.data)));
+		chunks.push(Buffer.from("\r\n"));
+	}
+	chunks.push(Buffer.from(`--${boundary}--\r\n`));
+	return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+async function uploadRelease(call, opts = {}) {
+	const parts = [];
+	if (opts.version !== undefined) parts.push({ name: "version", data: opts.version });
+	if (opts.version_code !== undefined) parts.push({ name: "version_code", data: opts.version_code });
+	if (opts.platform !== undefined) parts.push({ name: "platform", data: opts.platform });
+	if (opts.apk !== false) parts.push({ name: "apk", filename: opts.filename ?? "x.apk", contentType: "application/octet-stream", data: opts.data ?? Buffer.from("PK-fake-apk") });
+	const { body, contentType } = multipartBody(parts);
+	const headers = { "content-type": contentType, "x-release-key": opts.key ?? "test-release-key" };
+	if (opts.fault) headers["x-vchat-test-fault"] = opts.fault;
+	return call("POST", "/api/releases", undefined, { raw: body, headers });
+}
+
+
+function isoAt(ms) {
+	return new Date(ms).toISOString().slice(0, 23) + "000+00:00";
+}
+
+
+function setCookies(res) {
+	const h = res.headers;
+	if (typeof h.getSetCookie === "function") return h.getSetCookie();
+	const one = h.get("set-cookie");
+	return one ? [one] : [];
+}
+function cookieValue(res, name) {
+	for (const c of setCookies(res)) {
+		if (c.startsWith(name + "=")) return c.slice(name.length + 1).split(";")[0];
+	}
+	return "";
 }
 
 const sections = [];
@@ -1262,10 +1324,17 @@ section("FIX2 receipts: reads excluded, op-scoped, 10-minute alarm", async () =>
 			await sync(call, A.token, 0),
 			await delivered(call, A.token, []),
 			await call("GET", "/api/keypackages", undefined, { token: A.token }),
-			await call("GET", "/api/events", undefined, { token: A.token }),
 			await call("POST", "/api/_test/query", { sql: "SELECT 1 AS one" }),
 		];
 		for (const r of reads) assert.equal(r.status, 200, `${r.status} ${r.text}`);
+		{
+			const evRes = await mf.dispatchFetch("http://vchat/api/events", { headers: { authorization: `Bearer ${A.token}` } });
+			assert.equal(evRes.status, 200);
+			const evReader = evRes.body.getReader();
+			const first = await evReader.read();
+			assert.ok(new TextDecoder().decode(first.value).includes("event: wake"));
+			await evReader.cancel();
+		}
 		const userRead = await call("GET", "/api/users/alice", undefined, { token: A.token });
 		assert.ok(userRead.status === 200 || userRead.status === 404);
 		const afterIds = (await query(call, "SELECT id FROM receipts ORDER BY id")).map((r) => r.id);
@@ -1274,16 +1343,16 @@ section("FIX2 receipts: reads excluded, op-scoped, 10-minute alarm", async () =>
 		const sent = await message(call, A.token, gid, 1, "scope", "fix2-scope", { requestId: "same-request-id" });
 		assert.equal(sent.status, 200, sent.text);
 		assert.deepEqual(sent.json, { status: "sent" });
+		// An id used by another operation is refused, never answered with the old operation's answer.
 		const typed = await call("POST", "/api/typing", { group_id: gid }, { token: A.token, requestId: "same-request-id" });
-		assert.equal(typed.status, 200, typed.text);
-		assert.deepEqual(typed.json, { status: "ok" });
+		assert.equal(typed.status, 500, typed.text);
 		const sentAgain = await message(call, A.token, gid, 1, "scope", "fix2-scope", { requestId: "same-request-id" });
 		assert.deepEqual(sentAgain.json, { status: "sent" });
 		const readAgain = await sync(call, A.token, 0, { requestId: "same-request-id" });
 		assert.equal(readAgain.status, 200);
 		assert.ok(Array.isArray(readAgain.json.envelopes));
 		const rows = await query(call, "SELECT id, op, answer FROM receipts WHERE id='same-request-id' ORDER BY op");
-		assert.deepEqual(rows.map((r) => r.op).sort(), ["message", "typing"]);
+		assert.deepEqual(rows.map((r) => r.op), ["message"]);
 		// Ten-minute expiry by alarm even when nobody writes; token must disappear.
 		const realNow = Math.floor(Date.now() / 1000);
 		const oldNow = realNow - 597;
@@ -1439,6 +1508,811 @@ section("FIX5 args JSON parsed once per Store call", async () => {
 		assert.equal(s.status, 200);
 		assert.equal(s.json.envelopes.length, 1);
 		assert.equal(s.json.envelopes[0].data, big);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("C4 push stand-in, notices, timers, outbox/alarm retries", async () => {
+	let fcmStatus = 200;
+	let calls = [];
+	const outbound = async (request) => {
+		const body = await request.text();
+		calls.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
+		return new Response(fcmStatus === 200 ? "{}" : "boom", { status: fcmStatus });
+	};
+	const { mf, call } = await start({
+		outbound,
+		envExtra: { FCM_SERVICE_ACCOUNT: JSON.stringify({ project_id: "vchat-test", access_token: "access-1" }) },
+	});
+	try {
+		await seedUser(call, "pushuser"); await seedUser(call, "p2");
+		const D1 = await newDevice(call, "pushuser", "One");
+		const D2 = await newDevice(call, "pushuser", "Two");
+		const O = await newDevice(call, "p2");
+		let r = await call("POST", "/api/devices/current/push", { fcm_token: "fcm-1" }, { token: D1.token });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "ok", push: true });
+		assert.ok((await query(call, `SELECT fcm_token, fcm_token_updated_at FROM devices_device WHERE id='${D1.id}'`))[0].fcm_token_updated_at.includes("."));
+		r = await call("POST", "/api/devices/current/push", { fcm_token: "fcm-1" }, { token: D2.token });
+		assert.equal(r.json.push, true);
+		assert.equal((await query(call, `SELECT fcm_token FROM devices_device WHERE id='${D1.id}'`))[0].fcm_token, "");
+		assert.equal((await query(call, `SELECT fcm_token FROM devices_device WHERE id='${D2.id}'`))[0].fcm_token, "fcm-1");
+		// clear FCM token length limit and method check
+		assert.equal((await call("POST", "/api/devices/current/push", { fcm_token: "x".repeat(4097) }, { token: D1.token })).status, 400);
+		assert.equal((await call("GET", "/api/devices/current/push", undefined, { token: D1.token })).status, 405);
+		// immediate test push: notice + data-only FCM wake synchronously
+		calls = [];
+		r = await call("POST", "/api/push/test", { delay_seconds: 0 }, { token: D2.token });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { scheduled_in: 0, push: true });
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].url, "https://fcm.googleapis.com/v1/projects/vchat-test/messages:send");
+		assert.equal(calls[0].headers.authorization, "Bearer access-1");
+		const sent = JSON.parse(calls[0].body);
+		assert.deepEqual(sent, { message: { token: "fcm-1", data: { t: "wake" }, android: { priority: "HIGH", ttl: "600s", collapse_key: "wake" } } });
+		assert.ok(!calls[0].body.includes("vChat") && !calls[0].body.includes("Push works"));
+		let claim = await call("POST", "/api/notices/claim", {}, { token: D2.token });
+		assert.equal(claim.status, 200, claim.text);
+		assert.equal(claim.json.notices.length, 1);
+		assert.equal(claim.json.notices[0].title, "vChat");
+		assert.equal(claim.json.notices[0].body, "Push works! This arrived while vChat was closed.");
+		assert.deepEqual(Object.keys(claim.json.notices[0]), ["id", "title", "body", "created_at"]);
+		assert.deepEqual((await call("POST", "/api/notices/claim", {}, { token: D2.token })).json, { notices: [] });
+		// notices belong to their device
+		assert.deepEqual((await call("POST", "/api/notices/claim", {}, { token: O.token })).json, { notices: [] });
+		// unregistered token is forgotten
+		fcmStatus = 404; calls = [];
+		r = await call("POST", "/api/push/test", { delay_seconds: 0 }, { token: D2.token });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(calls.length, 1);
+		assert.equal((await query(call, `SELECT fcm_token FROM devices_device WHERE id='${D2.id}'`))[0].fcm_token, "");
+		await call("POST", "/api/devices/current/push", { fcm_token: "fcm-retry" }, { token: D2.token });
+		// FCM error leaves work_outbox pending with attempts/last_error, retry succeeds later
+		fcmStatus = 500; calls = [];
+		r = await call("POST", "/api/push/test", { delay_seconds: 0 }, { token: D2.token });
+		assert.equal(r.status, 200, r.text);
+		const pending = await query(call, "SELECT id, attempts, done_at, last_error, due_at_ms FROM work_outbox WHERE kind='wake' AND done_at IS NULL ORDER BY id DESC LIMIT 1");
+		assert.equal(pending.length, 1);
+		assert.equal(pending[0].attempts, 1);
+		assert.ok(pending[0].last_error.includes("500"));
+		assert.ok(pending[0].due_at_ms > 0);
+		fcmStatus = 200; calls = [];
+		let retried = false;
+		for (let i = 0; i < 80; i++) {
+			await new Promise((res) => setTimeout(res, 50));
+			const row = (await query(call, `SELECT done_at, attempts FROM work_outbox WHERE id=${pending[0].id}`))[0];
+			if (row.done_at !== null) { retried = true; break; }
+		}
+		if (!retried) {
+			assert.equal((await cron(call, "dispatch")).status, 200);
+			retried = (await query(call, `SELECT done_at FROM work_outbox WHERE id=${pending[0].id}`))[0].done_at !== null;
+		}
+		assert.ok(retried, "failed outbox row was not retried");
+		assert.ok(calls.length >= 1);
+		assert.equal(JSON.parse(calls[calls.length - 1].body).message.token, "fcm-retry");
+		assert.ok((await query(call, `SELECT attempts FROM work_outbox WHERE id=${pending[0].id}`))[0].attempts >= 2);
+		// cron fallback picks pending work even if no alarm was scheduled
+		await call("POST", "/api/_test/exec", { sql: `INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[\"${D2.id}\"]', '${new Date().toISOString()}', 0, 0, NULL, '')` });
+		calls = [];
+		r = await cron(call, "dispatch");
+		assert.equal(r.status, 200, r.text);
+		assert.equal(calls.length, 1);
+		// delayed timer: alarm fires with no writes, creates notice once, wakes with no content
+		calls = [];
+		await call("POST", "/api/devices/current/push", { fcm_token: "fcm-delay" }, { token: O.token });
+		r = await call("POST", "/api/push/test", { delay_seconds: 1 }, { token: O.token });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { scheduled_in: 1, push: true });
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE device_id='" + O.id + "'"))[0].n, 0);
+		let got = null;
+		for (let i = 0; i < 40; i++) {
+			await new Promise((res) => setTimeout(res, 100));
+			claim = await call("POST", "/api/notices/claim", {}, { token: O.token });
+			if (claim.json.notices.length) { got = claim.json.notices[0]; break; }
+		}
+		assert.ok(got, "delayed notice did not arrive via alarm");
+		assert.equal(got.title, "vChat");
+		assert.ok(calls.length >= 1);
+		assert.equal(JSON.parse(calls[0].body).message.data.t, "wake");
+		// alarm retry/duplicate dispatch does not duplicate the Notice (timer_id marker)
+		const tid = (await query(call, "SELECT id FROM push_timers WHERE device_id='" + O.id + "' ORDER BY id DESC LIMIT 1"))[0].id;
+		await call("POST", "/api/_test/exec", { sql: `UPDATE push_timers SET done_at=NULL WHERE id=${tid}` });
+		await cron(call, "alarm");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE timer_id=" + tid))[0].n, 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("C5 blobs and releases on R2 with signed URLs and crash windows", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice");
+		const A = await newDevice(call, "alice");
+		const bucket = await mf.getR2Bucket("FILES");
+		// photo signed PUT/GET
+		let r = await call("POST", "/api/blobs", { size: 1234 }, { token: A.token });
+		assert.equal(r.status, 201, r.text);
+		const blobId = r.json.id;
+		assert.match(blobId, /^[0-9a-f-]{36}$/);
+		assert.ok(r.json.put_url.startsWith("http://vchat/files/"));
+		const bytes = Buffer.alloc(1234, 7);
+		let res = await mf.dispatchFetch(r.json.put_url, { method: "PUT", body: bytes });
+		assert.equal(res.status, 200, await res.text());
+		let stored = await bucket.get(`blobs/${blobId}`);
+		assert.ok(stored);
+		assert.deepEqual(Buffer.from(await stored.arrayBuffer()), bytes);
+		res = await mf.dispatchFetch(r.json.put_url, { method: "PUT", body: Buffer.alloc(5) });
+		assert.equal(res.status, 400);
+		assert.equal((await call("POST", "/api/blobs", { size: 0 }, { token: A.token })).status, 400);
+		assert.equal((await call("POST", "/api/blobs", { size: 16 * 1024 * 1024 }, { token: A.token })).status, 400);
+		assert.deepEqual((await call("POST", "/api/blobs", {}, { token: A.token })).json, { error: "size is required" });
+		assert.equal((await call("POST", "/api/blobs", { size: 1 })).status, 401);
+		assert.equal((await call("GET", "/api/blobs/not-a-uuid", undefined, { token: A.token })).status, 404);
+		r = await call("GET", `/api/blobs/${blobId}`, undefined, { token: A.token });
+		assert.equal(r.status, 200, r.text);
+		res = await mf.dispatchFetch(r.json.get_url);
+		assert.equal(res.status, 200);
+		assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes);
+		assert.equal(res.headers.get("content-type"), "application/octet-stream");
+		// second device may read too
+		await seedUser(call, "bob"); const B = await newDevice(call, "bob");
+		assert.equal((await call("GET", `/api/blobs/${blobId}`, undefined, { token: B.token })).status, 200);
+		// expired and unknown get 404
+		assert.equal((await call("GET", "/api/blobs/00000000-0000-0000-0000-000000000000", undefined, { token: A.token })).status, 404);
+		r = await call("POST", "/api/blobs", { size: 10 }, { token: A.token });
+		const oldId = r.json.id;
+		await call("POST", "/api/_test/exec", { sql: `UPDATE blobs_blob SET created_at='2020-01-01T00:00:00.000000+00:00' WHERE id='${oldId}'` });
+		assert.equal((await call("GET", `/api/blobs/${oldId}`, undefined, { token: A.token })).status, 404);
+		// row exists but bytes never PUT: URL still returned, GET of it 404
+		r = await call("POST", "/api/blobs", { size: 30 }, { token: A.token });
+		const noBytesId = r.json.id;
+		const g = await call("GET", `/api/blobs/${noBytesId}`, undefined, { token: A.token });
+		assert.equal(g.status, 200);
+		assert.equal((await mf.dispatchFetch(g.json.get_url)).status, 404);
+		// quota: 33 x 15 MiB plus a little; next fails 429
+		for (let i = 0; i < 33; i++) {
+			assert.equal((await call("POST", "/api/blobs", { size: 15 * 1024 * 1024 }, { token: A.token })).status, 201);
+		}
+		r = await call("POST", "/api/blobs", { size: 15 * 1024 * 1024 }, { token: A.token });
+		assert.equal(r.status, 429, r.text);
+		assert.deepEqual(r.json, { error: "slow_down" });
+		// releases
+		assert.equal((await uploadRelease(call, { version: "0.1.30", version_code: 30, key: "wrong" })).status, 401);
+		assert.equal((await uploadRelease(call, { version: "0.1.30", version_code: 30, platform: "windows" })).json.error, "unknown platform");
+		assert.equal((await uploadRelease(call, { version: "0.1.30", apk: false })).json.error, "apk, version and version_code are required");
+		const apkBytes = Buffer.from("PK-fake-apk");
+		r = await uploadRelease(call, { version: "0.1.30", version_code: 30, data: apkBytes });
+		assert.equal(r.status, 201, r.text);
+		assert.deepEqual(r.json, { version: "0.1.30", sha256: crypto.createHash("sha256").update(apkBytes).digest("hex") });
+		stored = await bucket.get("releases/android/vchat-0.1.30.apk");
+		assert.ok(stored);
+		assert.deepEqual(Buffer.from(await stored.arrayBuffer()), apkBytes);
+		// repeat upload is idempotent (single row)
+		r = await uploadRelease(call, { version: "0.1.30", version_code: 31, data: apkBytes });
+		assert.equal(r.status, 201);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE platform='android' AND version='0.1.30'"))[0].n, 1);
+		// metadata upsert fails after R2 PUT: orphan bytes remain, retry succeeds
+		const bad = await uploadRelease(call, { version: "0.1.31", version_code: 31, data: Buffer.from("next-apk"), fault: "trap:after" });
+		assert.equal(bad.status, 500, bad.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.31'"))[0].n, 0);
+		assert.ok(await bucket.get("releases/android/vchat-0.1.31.apk"));
+		const good = await uploadRelease(call, { version: "0.1.31", version_code: 31, data: Buffer.from("next-apk") });
+		assert.equal(good.status, 201, good.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.31'"))[0].n, 1);
+		// desktop release filename sanitize
+		r = await uploadRelease(call, { version: "0.1.50", version_code: 50, platform: "macos", filename: "vChat-0.1.50-arm64.dmg", data: Buffer.from("dmg") });
+		assert.equal(r.status, 201, r.text);
+		assert.ok(await bucket.get("releases/macos/vChat-0.1.50-arm64.dmg"));
+		// download link pages
+		assert.equal((await call("GET", "/dl/tok/")).status, 404);
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO releases_downloadlink (user_id, token, created_at) VALUES (1, 'tok', '2026-01-01T00:00:00.000000+00:00')" });
+		r = await call("GET", "/dl/tok/");
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.text.includes('<a href="vchat-0.1.31.apk">vchat-0.1.31.apk</a>'), r.text);
+		assert.equal(r.headers.get("x-robots-tag"), "noindex");
+		assert.equal(r.headers.get("referrer-policy"), "no-referrer");
+		r = await call("GET", "/dl/tok/vchat-0.1.30.apk");
+		assert.equal(r.status, 302, r.text);
+		const loc = r.headers.get("location");
+		assert.ok(loc.startsWith("http://vchat/files/"));
+		res = await mf.dispatchFetch(loc);
+		assert.equal(res.status, 200);
+		assert.deepEqual(Buffer.from(await res.arrayBuffer()), apkBytes);
+		assert.equal(res.headers.get("content-disposition"), 'attachment; filename="vchat-0.1.30.apk"');
+		assert.equal((await call("GET", "/dl/tok/missing.apk")).status, 404);
+		// R2 orphan cleanup: young objects are kept, referenced kept, >1 day orphans removed
+		await bucket.put("blobs/young-orphan", Buffer.from("orphan"));
+		await bucket.put("releases/android/orphan.apk", Buffer.from("orphan"));
+		let c = await cron(call, "cleanup");
+		assert.equal(c.status, 200, c.text);
+		assert.ok(await bucket.get("blobs/young-orphan"));
+		assert.ok(await bucket.get("blobs/" + blobId));
+		const futureMs = Date.now() + 25 * 3600 * 1000;
+		c = await cron(call, "cleanup", { testNowMs: futureMs });
+		assert.equal(c.status, 200, c.text);
+		assert.ok(!(await bucket.get("blobs/young-orphan")), "old orphan blob should be deleted");
+		assert.ok(!(await bucket.get("releases/android/orphan.apk")), "old orphan release object should be deleted");
+		assert.ok(await bucket.get("blobs/" + blobId), "referenced blob must remain");
+		assert.ok(await bucket.get("releases/android/vchat-0.1.30.apk"), "referenced release must remain");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='0.1.30'"))[0].n, 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("C6 prune cutoff, rollback, idempotence and concurrency", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "c6-g", [B]);
+		await clearInbox(call, B.token);
+		const fixedNow = 1800000000000;
+		const cutoff = fixedNow - 30 * 86400000;
+		const old = isoAt(cutoff - 1000), at = isoAt(cutoff), fresh = isoAt(cutoff + 1000);
+		const seed = async (base) => {
+			const sqls = [
+				`INSERT INTO mls_envelope (id, recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (${base}1, '${B.id}', '${gid}', 'application', 1, '${A.id}', X'01', NULL, '${old}')`,
+				`INSERT INTO mls_envelope (id, recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (${base}2, '${B.id}', '${gid}', 'application', 1, '${A.id}', X'01', NULL, '${at}')`,
+				`INSERT INTO mls_envelope (id, recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (${base}3, '${B.id}', '${gid}', 'application', 1, '${A.id}', X'01', NULL, '${fresh}')`,
+				`INSERT INTO mls_delivery (id, group_id, message_id, sender_id, waiting, reached, delivered_at, created_at) VALUES (${base}1, '${gid}', 'c6-${base}-old', 1, '[]', 0, NULL, '${old}')`,
+				`INSERT INTO mls_delivery (id, group_id, message_id, sender_id, waiting, reached, delivered_at, created_at) VALUES (${base}2, '${gid}', 'c6-${base}-at', 1, '[]', 0, NULL, '${at}')`,
+				`INSERT INTO mls_delivery (id, group_id, message_id, sender_id, waiting, reached, delivered_at, created_at) VALUES (${base}3, '${gid}', 'c6-${base}-new', 1, '[]', 0, NULL, '${fresh}')`,
+				`INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES ('c6-${base}-old', 10, '${old}', '${A.id}')`,
+				`INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES ('c6-${base}-at', 10, '${at}', '${A.id}')`,
+				`INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES ('c6-${base}-new', 10, '${fresh}', '${A.id}')`,
+				`INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES ('${A.id}', 't', 'b', '${old}', '${old}')`,
+				`INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES ('${A.id}', 't', 'b', '${at}', '${at}')`,
+				`INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES ('${A.id}', 't', 'b', '${fresh}', '${fresh}')`,
+				`INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES ('${A.id}', 'unclaimed', 'b', '${old}', NULL)`,
+				`INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', '[]', '${old}', 9999999999999, 0, NULL, '')`,
+				`INSERT INTO import_state (table_name, last_key, rows_loaded, source_rows, digest, done, updated_at) VALUES ('c6${base}', '', 1, 1, '', 0, '${old}') ON CONFLICT(table_name) DO UPDATE SET updated_at=excluded.updated_at`,
+				`INSERT INTO releases_release (platform, version, version_code, size, sha256, blob_key, created_at, filename) VALUES ('android', 'c6-${base}', 1, 1, 'x', 'releases/android/x.apk', '${old}', 'x.apk')`,
+			];
+			for (const sql of sqls) {
+				const r = await call("POST", "/api/_test/exec", { sql });
+				assert.equal(r.status, 200, r.text);
+			}
+		};
+		await seed(900);
+		// trap mid-prune rolls back all deletes
+		let r = await cron(call, "prune", { testNowMs: fixedNow, fault: "trap:mid" });
+		assert.equal(r.status, 500, r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE id IN (9001,9002,9003)"))[0].n, 3);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE id IN (9001,9002,9003)"))[0].n, 3);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM blobs_blob WHERE id LIKE 'c6-900-%'"))[0].n, 3);
+		// normal prune removes only strictly older rows
+		r = await cron(call, "prune", { testNowMs: fixedNow });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { deleted_envelopes: 1, deleted_deliveries: 1, deleted_blobs: 1, deleted_notices: 1 });
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE id IN (9001,9002,9003)"))[0].n, 2);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_delivery WHERE id IN (9001,9002,9003)"))[0].n, 2);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM blobs_blob WHERE id LIKE 'c6-900-%'"))[0].n, 2);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE device_id='" + A.id + "'"))[0].n, 3); // at, fresh, unclaimed
+		assert.equal((await query(call, "SELECT count(*) AS n FROM push_notice WHERE device_id='" + A.id + "' AND claimed_at IS NOT NULL"))[0].n, 2);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM work_outbox WHERE payload='[]' AND done_at IS NULL"))[0].n, 1);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM import_state WHERE table_name='c6900'"))[0].n, 1);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM releases_release WHERE version='c6-900'"))[0].n, 1);
+		// immediate repeat changes nothing and returns zero counts
+		r = await cron(call, "prune", { testNowMs: fixedNow });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { deleted_envelopes: 0, deleted_deliveries: 0, deleted_blobs: 0, deleted_notices: 0 });
+		// ack of a pruned envelope returns 0 / handled
+		assert.equal((await ack(call, B.token, 9001)).json.deleted, 0);
+		// concurrent prune with a new message: new envelope survives
+		const msgP = message(call, A.token, gid, 1, "fresh-message", "c6-fresh", { testNowMs: fixedNow });
+		const pruneP = cron(call, "prune", { testNowMs: fixedNow });
+		const [msg, pr] = await Promise.all([msgP, pruneP]);
+		assert.equal(msg.status, 200, msg.text);
+		assert.equal(pr.status, 200, pr.text);
+		const envNew = await query(call, `SELECT count(*) AS n FROM mls_envelope WHERE group_id='${gid}' AND kind='application' AND created_at >= '${fresh}'`);
+		assert.ok(envNew[0].n >= 1);
+		// seed again for prune after trap; already deleted mostly; insert one old each and verify retry
+		await seed(910);
+		assert.equal((await cron(call, "prune", { testNowMs: fixedNow })).json.deleted_envelopes, 1);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE id=9101"))[0].n, 0);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE id=9102"))[0].n, 1);
+		// nightly logical export writes bounded table files, manifest and latest pointer
+		const ex = await cron(call, "export", { testNowMs: fixedNow });
+		assert.equal(ex.status, 200, ex.text);
+		assert.ok(ex.json.run);
+		const bucket = await mf.getR2Bucket("FILES");
+		const manifestObj = await bucket.get(`exports/${ex.json.run}/manifest.json`);
+		assert.ok(manifestObj, "manifest missing");
+		const manifest = JSON.parse(await manifestObj.text());
+		assert.equal(manifest.created_at, isoAt(fixedNow));
+		assert.ok(Array.isArray(manifest.tables) && manifest.tables.some((t) => t.table === "accounts"));
+		assert.ok(manifest.tables.find((t) => t.table === "accounts").sha256.length === 64);
+		const latest = JSON.parse(await (await bucket.get("exports/latest.json")).text());
+		assert.equal(latest.run, ex.json.run);
+		assert.equal(latest.manifest, `exports/${ex.json.run}/manifest.json`);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("D1 repeatable load steps, lost answers, conflicts and rollback", async () => {
+	const { mf, call } = await start();
+	try {
+		const acct = (id, username, extra = {}) => ({
+			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+			email: `${username}@example.com`, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+			date_joined: "2025-01-01T00:00:00.123456+00:00", last_login: null, ...extra,
+		});
+		const rows = [acct(1, "alice"), acct(2, "bob")];
+		// lost response after commit, then resend same after with a new request id
+		let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows }, { drop: "external", requestId: "d1-rid" });
+		assert.equal(r.status, 500);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, 2);
+		let st1 = await query(call, "SELECT table_name, last_key, rows_loaded, source_rows, done FROM import_state WHERE table_name='accounts'");
+		assert.equal(st1.length, 1);
+		assert.equal(st1[0].rows_loaded, 2);
+		assert.equal(st1[0].source_rows, 2);
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { table: "accounts", inserted: 0, skipped: 2, next: "2", total: 2 });
+		let st2 = await query(call, "SELECT table_name, last_key, rows_loaded, source_rows, done FROM import_state WHERE table_name='accounts'");
+		assert.deepEqual(st2, st1);
+		// changed existing row fails with table/key/field and changes nothing
+		const changed = [acct(1, "alice"), acct(2, "bob", { first_name: "Changed" })];
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: changed });
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.json.error.includes("accounts/2/first_name"), r.text);
+		assert.equal((await query(call, "SELECT first_name FROM accounts WHERE id=2"))[0].first_name, "bob");
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, 2);
+		// a trap mid-step rolls back inserts and leaves the checkpoint unchanged
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [acct(3, "carol")] }, { fault: "trap:mid" });
+		assert.equal(r.status, 500, r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, 2);
+		assert.deepEqual(await query(call, "SELECT table_name, last_key, rows_loaded, source_rows, done FROM import_state WHERE table_name='accounts'"), st1);
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [acct(3, "carol")] });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.inserted, 1);
+		assert.equal(r.json.next, "3");
+		// duplicate key in a batch and missing/field-type validation
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [acct(4, "dave"), acct(4, "dave2")] });
+		assert.equal(r.status, 400);
+		assert.ok(r.json.error.includes("duplicate key"));
+		assert.equal((await query(call, "SELECT count(*) AS n FROM accounts WHERE id=4"))[0].n, 0);
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [{ id: 4, username: "dave" }] });
+		assert.equal(r.status, 400);
+		assert.ok(r.json.error.includes("handle_fold"), r.text);
+		// batch too large
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: Array.from({ length: 201 }, (_, i) => acct(100 + i, `u${i}`)) });
+		assert.equal(r.status, 400);
+		// lock/auth and disabled route when finalized
+		assert.equal((await call("POST", "/api/_load/step", { table: "accounts", after: "", rows: [] })).status, 401);
+		// import_state sequence checkpoint done
+		assert.equal((await query(call, "SELECT done, last_key FROM import_state WHERE table_name='accounts'"))[0].last_key, "3");
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("D2 four accounts, mapping, empty emails, preserved devices, email linking", async () => {
+	{
+		const { mf, call } = await start();
+		try {
+			const acct = (id, username, email) => ({
+				id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+				email, password: `pbkdf2-${id}`, is_active: 1, is_staff: 0, is_superuser: 0,
+				date_joined: "2025-01-01T00:00:00.123456+00:00", last_login: null,
+			});
+			const accts = [acct(1, "one", "one@example.com"), acct(2, "two", "two@example.com"), acct(3, "empty1", ""), acct(4, "empty2", "")];
+			let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: accts });
+			assert.equal(r.status, 200, r.text);
+			const issuer = "https://id.crowder.cloud";
+			const links = (n) => Array.from({ length: n }, (_, i) => ({ issuer, sub: `sub-${i + 1}`, account_id: i + 1 }));
+			r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: links(3) });
+			assert.equal(r.status, 400, r.text);
+			assert.ok(r.json.error.includes("unmapped accounts"), r.text);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 0);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM import_state WHERE table_name='account_links'"))[0].n, 0);
+			r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: links(4) });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.inserted, 4);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 4);
+			// two empty-email accounts keep their empty emails and their devices authenticate
+			const key = Buffer.alloc(65, 0x04).toString("base64");
+			const mkDev = (id, username, userId, token) => ({
+				id, user_id: userId, name: `Phone ${username}`, platform: "android", token_hash: sha(token),
+				created_at: "2025-02-03T04:05:06.789012+00:00", last_seen_at: null, revoked_at: null, fcm_token: "",
+				fcm_token_updated_at: null, signature_key: key, approved_at: null, idle_hours: null,
+			});
+			const dvs = [
+				mkDev("11111111-1111-4111-8111-111111111111", "empty1", 3, "vct_empty1"),
+				mkDev("22222222-2222-4222-8222-222222222222", "empty2", 4, "vct_empty2"),
+			];
+			r = await loadCall(call, "/api/_load/step", { table: "devices_device", after: "", rows: dvs });
+			assert.equal(r.status, 200, r.text);
+			assert.equal((await query(call, "SELECT email FROM accounts WHERE id=3"))[0].email, "");
+			assert.equal((await query(call, "SELECT email FROM accounts WHERE id=4"))[0].email, "");
+			let me = await call("GET", "/api/me", undefined, { token: "vct_empty1" });
+			assert.equal(me.status, 200, me.text);
+			assert.equal(me.json.user.handle, "empty1");
+			me = await call("GET", "/api/me", undefined, { token: "vct_empty2" });
+			assert.equal(me.json.user.handle, "empty2");
+			// loaded timestamps and keys are kept exactly
+			assert.equal((await query(call, "SELECT created_at FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].created_at, "2025-02-03T04:05:06.789012+00:00");
+			assert.equal((await query(call, "SELECT length(signature_key) AS n FROM devices_device WHERE id='11111111-1111-4111-8111-111111111111'"))[0].n, 65);
+			// verify and finalize; load steps then disabled; verification repeatable
+			r = await loadCall(call, "/api/_load/verify", { finalize: true });
+			assert.equal(r.status, 200, r.text);
+			assert.deepEqual(r.json, { status: "verified", finalized: true });
+			assert.equal((await query(call, "SELECT v FROM meta WHERE k='import_finalized'"))[0].v, "1");
+			r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [] });
+			assert.equal(r.status, 409, r.text);
+			r = await loadCall(call, "/api/_load/verify", {});
+			assert.equal(r.status, 200, r.text);
+			assert.deepEqual(r.json, { status: "verified", finalized: false });
+		} finally { await mf.dispose(); }
+	}
+	{
+		const { mf, call } = await start();
+		try {
+			const acct = (id, username, email) => ({
+				id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+				email, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+				date_joined: "2025-01-01T00:00:00.000000+00:00", last_login: null,
+			});
+			let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [
+				acct(1, "unique", "unique@example.com"), acct(2, "dup1", "dup@example.com"),
+				acct(3, "dup2", "dup@example.com"), acct(4, "noemail", ""),
+			] });
+			assert.equal(r.status, 200, r.text);
+			const issuer = "https://id.crowder.cloud";
+			r = await loadCall(call, "/api/_load/email-link", { issuer, sub: "sub-u", email: "unique@example.com" });
+			assert.equal(r.status, 200, r.text);
+			assert.deepEqual(r.json, { account_id: 1, username: "unique" });
+			assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 1);
+			r = await loadCall(call, "/api/_load/email-link", { issuer, sub: "sub-u", email: "unique@example.com" });
+			assert.equal(r.status, 200);
+			r = await loadCall(call, "/api/_load/email-link", { issuer, sub: "sub-v", email: "  UNIQUE@example.com " });
+			assert.equal(r.status, 409, r.text);
+			assert.ok(r.json.error.includes("already linked"));
+			r = await loadCall(call, "/api/_load/email-link", { issuer, sub: "sub-dup", email: "dup@example.com" });
+			assert.equal(r.status, 409, r.text);
+			assert.ok(r.json.error.includes("more than one"));
+			r = await loadCall(call, "/api/_load/email-link", { issuer, sub: "sub-empty", email: "" });
+			assert.equal(r.status, 409, r.text);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM account_links"))[0].n, 1);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM accounts"))[0].n, 4);
+		} finally { await mf.dispose(); }
+	}
+});
+
+// ---------------------------------------------------------------------------
+section("D3 sequence seed, load verification failures and finalization", async () => {
+	const { mf, call } = await start();
+	try {
+		const acct = (id, username) => ({
+			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
+			email: `${username}@example.com`, password: "", is_active: 1, is_staff: 0, is_superuser: 0,
+			date_joined: "2025-01-01T00:00:00.000000+00:00", last_login: null,
+		});
+		const issuer = "https://id.crowder.cloud";
+		const accounts = [acct(1, "a1"), acct(2, "a2"), acct(3, "a3"), acct(4, "a4")];
+		let r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: accounts });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: accounts.map((a) => ({ issuer, sub: `s${a.id}`, account_id: a.id })) });
+		assert.equal(r.status, 200, r.text);
+		const key = Buffer.alloc(65, 4).toString("base64");
+		const dev = (id, token) => ({
+			id, user_id: 1, name: "D", platform: "android", token_hash: sha(token),
+			created_at: "2025-02-03T04:05:06.000000+00:00", last_seen_at: null, revoked_at: null, fcm_token: "",
+			fcm_token_updated_at: null, signature_key: key, approved_at: null, idle_hours: null,
+		});
+		const dev1 = dev("33333333-3333-4333-8333-333333333331", "vct_d31");
+		const dev2 = dev("33333333-3333-4333-8333-333333333332", "vct_d32");
+		r = await loadCall(call, "/api/_load/step", { table: "devices_device", after: "", rows: [dev1, dev2] });
+		assert.equal(r.status, 200, r.text);
+		const gid = b64("d3-group");
+		r = await loadCall(call, "/api/_load/step", { table: "mls_group", after: "", rows: [{ id: gid, epoch: 1, created_by_id: dev1.id, created_at: "2025-03-03T00:00:00.000000+00:00" }] });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "mls_groupmember", after: "", rows: [
+			{ id: 1, group_id: gid, device_id: dev1.id }, { id: 2, group_id: gid, device_id: dev2.id },
+		] });
+		assert.equal(r.status, 200, r.text);
+		const envRow = (id, at) => ({
+			id, recipient_id: dev2.id, group_id: gid, kind: "application", epoch: 1, sender_id: dev1.id,
+			data: b64("hi"), delivery_id: null, created_at: at,
+		});
+		r = await loadCall(call, "/api/_load/step", { table: "mls_envelope", after: "", rows: [
+			envRow(10, "2025-04-01T00:00:00.000000+00:00"),
+			envRow(4999, "2025-04-02T00:00:00.000000+00:00"),
+			envRow(5000, "2025-04-03T00:00:00.000000+00:00"),
+		] });
+		assert.equal(r.status, 200, r.text);
+		assert.ok((await query(call, "SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'"))[0].seq >= 5000);
+		const rel = {
+			id: 1, platform: "android", version: "d3", version_code: 1, size: 3,
+			sha256: crypto.createHash("sha256").update("apk").digest("hex"),
+			blob_key: "releases/android/d3.apk", created_at: "2025-05-01T00:00:00.000000+00:00", filename: "d3.apk",
+		};
+		r = await loadCall(call, "/api/_load/step", { table: "releases_release", after: "", rows: [rel] });
+		assert.equal(r.status, 200, r.text);
+		// missing R2 release fails verification closed
+		r = await loadCall(call, "/api/_load/verify", { finalize: false });
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("missing R2 release releases/android/d3.apk"), r.text);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
+		const bucket = await mf.getR2Bucket("FILES");
+		await bucket.put(rel.blob_key, Buffer.from("apk"));
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 200, r.text);
+		// digest mismatch detection
+		r = await loadCall(call, "/api/_load/digest", { table: "mls_envelope" });
+		assert.equal(r.status, 200, r.text);
+		const digest = r.json.digest;
+		assert.match(digest, /^[0-9a-f]{64}$/);
+		await call("POST", "/api/_test/exec", { sql: `UPDATE import_state SET digest='${digest}' WHERE table_name='mls_envelope'` });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 200, r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE mls_envelope SET data=X'6868' WHERE id=5000" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("digest mismatch mls_envelope"), r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE mls_envelope SET data=X'6869' WHERE id=5000" });
+		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
+		// count mismatch detection
+		await call("POST", "/api/_test/exec", { sql: "UPDATE import_state SET source_rows=2 WHERE table_name='mls_envelope'" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("mls_envelope count 3 != 2"), r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE import_state SET source_rows=3 WHERE table_name='mls_envelope'" });
+		// unmapped account detection and repair through repeatable links step
+		await call("POST", "/api/_test/exec", { sql: "DELETE FROM account_links WHERE account_id=4" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("unmapped accounts"), r.text);
+		r = await loadCall(call, "/api/_load/step", { table: "account_links", after: "", rows: accounts.map((a) => ({ issuer, sub: `s${a.id}`, account_id: a.id })) });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
+		// wrong sequence detection
+		await call("POST", "/api/_test/exec", { sql: "UPDATE sqlite_sequence SET seq=4999 WHERE name='mls_envelope'" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("mls_envelope sequence below max 5000"), r.text);
+		await call("POST", "/api/_test/exec", { sql: "UPDATE sqlite_sequence SET seq=5000 WHERE name='mls_envelope'" });
+		// orphan FK detection
+		await call("POST", "/api/_test/direct", { sql: "PRAGMA foreign_keys=OFF" });
+		await call("POST", "/api/_test/direct", { sql: `INSERT INTO mls_envelope (id, recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (7000, '00000000-0000-0000-0000-000000000000', '${gid}', 'application', 1, '${dev1.id}', X'01', NULL, '2025-01-01T00:00:00.000000+00:00')` });
+		await call("POST", "/api/_test/direct", { sql: "PRAGMA foreign_keys=ON" });
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("orphan foreign keys"), r.text);
+		await call("POST", "/api/_test/exec", { sql: "DELETE FROM mls_envelope WHERE id=7000" });
+		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
+		// finalize, disable load steps, verification stays read-only/repeatable
+		r = await loadCall(call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: true });
+		assert.equal((await query(call, "SELECT v FROM meta WHERE k='import_finalized'"))[0].v, "1");
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [] });
+		assert.equal(r.status, 409, r.text);
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: false });
+		// sequence seed makes the next envelope id > old max 5000
+		r = await call("POST", "/api/groups/messages", { group_id: gid, epoch: 1, data: b64("next") }, { token: "vct_d31" });
+		assert.equal(r.status, 200, r.text);
+		const newEnv = await query(call, `SELECT id FROM mls_envelope WHERE recipient_id='${dev2.id}' ORDER BY id DESC LIMIT 1`);
+		assert.ok(newEnv[0].id > 5000, `new envelope id ${newEnv[0].id} should exceed loaded max`);
+		assert.equal((await query(call, "SELECT count(*) AS n FROM mls_envelope WHERE id > 5000"))[0].n, 1);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("sign-in with OIDC, /link approval, session, logout and CSRF", async () => {
+	const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const jwk = publicKey.export({ format: "jwk" });
+	jwk.kid = "k1"; jwk.alg = "RS256"; jwk.use = "sig";
+	let nonce = "";
+	const hits = [];
+	const b64u = (x) => Buffer.from(x).toString("base64url");
+	const outbound = async (request) => {
+		const u = new URL(request.url);
+		hits.push(`${request.method} ${u.href}`);
+		if (u.hostname !== "id.example") return new Response("no", { status: 404 });
+		if (u.pathname === "/.well-known/openid-configuration") {
+			return Response.json({ issuer: "https://id.example", authorization_endpoint: "https://id.example/authorize", token_endpoint: "https://id.example/token", userinfo_endpoint: "https://id.example/userinfo", jwks_uri: "https://id.example/jwks.json" });
+		}
+		if (u.pathname === "/jwks.json") return Response.json({ keys: [jwk] });
+		if (u.pathname === "/token" && request.method === "POST") {
+			const form = new URLSearchParams(await request.text());
+			if (form.get("grant_type") !== "authorization_code" || form.get("code") !== "code-1" || !form.get("code_verifier")) return Response.json({ error: "bad" }, { status: 400 });
+			const now = Math.floor(Date.now() / 1000);
+			const head = b64u(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "k1" }));
+			const body = b64u(JSON.stringify({ iss: "https://id.example", aud: "vchat-client", iat: now, exp: now + 600, nonce, sub: "sub-alice", email: "alice@example.com", email_verified: true, name: "Alice", given_name: "Alice", preferred_username: "alice" }));
+			const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
+			return Response.json({ access_token: "access-1", token_type: "Bearer", id_token: `${head}.${body}.${sig}` });
+		}
+		if (u.pathname === "/userinfo") {
+			if (request.headers.get("authorization") !== "Bearer access-1") return new Response("{}", { status: 401 });
+			return Response.json({ sub: "sub-alice", email: "alice@example.com", email_verified: true, name: "Alice", given_name: "Alice", preferred_username: "alice" });
+		}
+		return new Response("no", { status: 404 });
+	};
+	const { mf, call } = await start({
+		outbound,
+		envExtra: {
+			OIDC_ISSUER: "https://id.example", OIDC_CLIENT_ID: "vchat-client", OIDC_CLIENT_SECRET: "secret",
+			VCHAT_OLD_API_ORIGIN: "https://vchat.crowdersoup.com", VCHAT_NEW_API_ORIGIN: "https://chat-api.crowder.cloud",
+		},
+	});
+	try {
+		await seedUser(call, "alice", "Alice", "alice@example.com");
+		let r = await call("GET", "/login/");
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.text.includes("Sign in with Pocket ID"));
+		const csrf = cookieValue(r, "csrftoken");
+		assert.ok(csrf.length >= 32);
+		r = await call("GET", "/accounts/login/?next=/link", undefined, { headers: { cookie: `csrftoken=${csrf}` } });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "/login/?next=/link");
+		// start sign-in
+		r = await call("POST", "/accounts/oidc/pocketid/login/?next=/", { csrfmiddlewaretoken: csrf }, { headers: { cookie: `csrftoken=${csrf}`, origin: "http://vchat" } });
+		assert.equal(r.status, 302, r.text);
+		const authorize = new URL(r.headers.get("location"));
+		assert.equal(authorize.origin + authorize.pathname, "https://id.example/authorize");
+		nonce = authorize.searchParams.get("nonce");
+		const state = authorize.searchParams.get("state");
+		assert.ok(nonce && state);
+		const trip = cookieValue(r, "vchat_oidc_trip");
+		assert.ok(trip.length > 20);
+		// callback
+		r = await call("GET", `/accounts/oidc/pocketid/login/callback/?code=code-1&state=${state}`, undefined, { headers: { cookie: `vchat_oidc_trip=${trip}` } });
+		assert.equal(r.status, 302, r.text);
+		assert.equal(r.headers.get("location"), "/", JSON.stringify(hits));
+		const session = cookieValue(r, "sessionid");
+		assert.ok(session.length >= 32);
+		// signed in: /login/ redirects home and session cookie expires in a year
+		r = await call("GET", "/login/", undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "/");
+		// approve a phone via /link with CSRF
+		const st = await loginStart(call, { name: "Pixel 8", platform: "android" });
+		assert.equal(st.status, 200, st.text);
+		r = await call("GET", `/link?code=${st.json.user_code.toLowerCase().replace("-", "")}`, undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.text.includes("Sign in this phone?") && r.text.includes("Pixel 8"), r.text);
+		const csrf2 = cookieValue(r, "csrftoken");
+		const hidden = r.text.match(/name="csrfmiddlewaretoken" value="([^"]+)"/)?.[1];
+		assert.equal(hidden, csrf2);
+		const form = `code=${encodeURIComponent(st.json.user_code)}&decision=approve&csrfmiddlewaretoken=${encodeURIComponent(hidden)}`;
+		// missing CSRF is 403
+		r = await call("POST", "/link", undefined, { raw: form, headers: { "content-type": "application/x-www-form-urlencoded", cookie: `sessionid=${session}`, origin: "http://vchat" } });
+		assert.equal(r.status, 403);
+		r = await call("POST", "/link", undefined, { raw: form, headers: { "content-type": "application/x-www-form-urlencoded", cookie: `sessionid=${session}; csrftoken=${csrf2}`, origin: "http://vchat" } });
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.text.includes("is signed in") && r.text.includes("Go back to vChat") && r.text.includes("Switch back to the app on your phone"), r.text);
+		const poll = await call("POST", "/api/login/poll", { device_code: st.json.device_code });
+		assert.equal(poll.json.status, "approved");
+		assert.equal((await call("GET", "/api/me", undefined, { token: poll.json.token })).status, 200);
+		// browser approval page wording
+		const web = await loginStart(call, { name: "Chrome", platform: "web" });
+		r = await call("GET", `/link?code=${web.json.user_code}`, undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.ok(r.text.includes("Sign in this browser?") && !r.text.includes("phone"), r.text);
+		const csrf3 = cookieValue(r, "csrftoken");
+		const webForm = `code=${encodeURIComponent(web.json.user_code)}&decision=approve&csrfmiddlewaretoken=${encodeURIComponent(csrf3)}`;
+		r = await call("POST", "/link", undefined, { raw: webForm, headers: { "content-type": "application/x-www-form-urlencoded", cookie: `sessionid=${session}; csrftoken=${csrf3}`, origin: "http://vchat" } });
+		assert.ok(r.text.includes("open vChat on your phone"), r.text);
+		// bad and expired codes
+		r = await call("GET", "/link?code=bad", undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.ok(r.text.includes("Codes look like KXQF-7M2P."), r.text);
+		r = await call("GET", "/link?code=ABCD-EFGH", undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.ok(r.text.includes("didn&#x27;t work"), r.text);
+		// unauthenticated /link redirects to login
+		r = await call("GET", `/link?code=${st.json.user_code}`);
+		assert.equal(r.status, 302);
+		assert.ok(r.headers.get("location").startsWith("/login/"));
+		// deny path
+		const deny = await loginStart(call, { name: "Denied Phone", platform: "android" });
+		r = await call("GET", `/link?code=${deny.json.user_code}`, undefined, { headers: { cookie: `sessionid=${session}` } });
+		const csrfD = cookieValue(r, "csrftoken");
+		const dform = `code=${encodeURIComponent(deny.json.user_code)}&decision=deny&csrfmiddlewaretoken=${encodeURIComponent(csrfD)}`;
+		r = await call("POST", "/link", undefined, { raw: dform, headers: { "content-type": "application/x-www-form-urlencoded", cookie: `sessionid=${session}; csrftoken=${csrfD}`, origin: "http://vchat" } });
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.text.includes("didn't approve Denied Phone"), r.text);
+		assert.equal((await call("POST", "/api/login/poll", { device_code: deny.json.device_code })).json.status, "denied");
+		// logout needs CSRF and clears session
+		assert.equal((await call("POST", "/logout/", {}, { headers: { cookie: `sessionid=${session}; csrftoken=${csrfD}`, origin: "http://vchat" } })).status, 403);
+		r = await call("POST", "/logout/", {}, { headers: { cookie: `sessionid=${session}; csrftoken=${csrfD}`, origin: "http://vchat", "x-csrftoken": csrfD } });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "/login/");
+		r = await call("GET", "/link", undefined, { headers: { cookie: `sessionid=${session}` } });
+		assert.equal(r.status, 302);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("addresses: old host redirects, program paths kept, CORS both origins", async () => {
+	const { mf } = await start({ envExtra: { VCHAT_OLD_API_ORIGIN: "http://vchat", VCHAT_NEW_API_ORIGIN: "http://new.example" } });
+	try {
+		let r = await mf.dispatchFetch("http://vchat/login/?next=/link", { redirect: "manual" });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "http://new.example/login/?next=/link");
+		r = await mf.dispatchFetch("http://vchat/link?code=ABCD-EFGH", { redirect: "manual" });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "http://new.example/link?code=ABCD-EFGH");
+		r = await mf.dispatchFetch("http://vchat/app", { redirect: "manual" });
+		assert.equal(r.status, 302);
+		assert.equal(r.headers.get("location"), "http://new.example/app");
+		// program endpoints are answered at the old host, not redirected
+		r = await mf.dispatchFetch("http://vchat/api/me");
+		assert.equal(r.status, 401);
+		assert.equal(r.headers.get("location"), null);
+		assert.deepEqual(await r.json(), { error: "unauthorized" });
+		r = await mf.dispatchFetch("http://vchat/healthz", { redirect: "manual" });
+		assert.equal(r.status, 200);
+		assert.equal(await r.text(), "ok");
+		r = await mf.dispatchFetch("http://vchat/api/me", { redirect: "manual", headers: { origin: "https://chat.crowdersoup.com" } });
+		assert.equal(r.headers.get("access-control-allow-origin"), "https://chat.crowdersoup.com");
+		assert.ok((r.headers.get("vary") ?? "").includes("Origin"));
+		r = await mf.dispatchFetch("http://vchat/api/me", { redirect: "manual", headers: { origin: "https://chat.crowder.cloud" } });
+		assert.equal(r.status, 401);
+		assert.equal(r.headers.get("access-control-allow-origin"), "https://chat.crowder.cloud");
+		r = await mf.dispatchFetch("http://vchat/api/me", { redirect: "manual", headers: { origin: "https://evil.example" } });
+		assert.equal(r.headers.get("access-control-allow-origin"), null);
+		r = await mf.dispatchFetch("http://vchat/api/sync", { method: "OPTIONS", redirect: "manual", headers: { origin: "https://chat.crowdersoup.com", "access-control-request-method": "GET" } });
+		assert.equal(r.status, 204);
+		assert.equal(r.headers.get("access-control-allow-origin"), "https://chat.crowdersoup.com");
+		assert.equal(r.headers.get("access-control-max-age"), "7200");
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("C3 SSE wake before and after object eviction, no polling", async () => {
+	const { mf, call } = await start();
+	try {
+		await seedUser(call, "alice"); await seedUser(call, "bob");
+		const A = await newDevice(call, "alice"); const B = await newDevice(call, "bob");
+		const { gid } = await setupGroup(call, A, "c3-g", [B]);
+		await clearInbox(call, B.token);
+		const unauth = await mf.dispatchFetch("http://vchat/api/events");
+		assert.equal(unauth.status, 401);
+		const ac = new AbortController();
+		const res = await mf.dispatchFetch("http://vchat/api/events", { headers: { authorization: `Bearer ${B.token}` }, signal: ac.signal });
+		assert.equal(res.status, 200);
+		assert.ok((res.headers.get("content-type") ?? "").includes("text/event-stream"));
+		const reader = res.body.getReader();
+		const dec = new TextDecoder();
+		let buf = "";
+		let reading = true;
+		const pump = (async () => {
+			try {
+				while (reading) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					buf += dec.decode(value, { stream: true });
+				}
+			} catch {}
+		})();
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+		const waitFor = async (pred, ms = 3000) => {
+			const end = Date.now() + ms;
+			while (Date.now() < end) {
+				if (pred()) return true;
+				await sleep(20);
+			}
+			return false;
+		};
+		const countWake = () => (buf.match(/event: wake\ndata: \{\}/g) ?? []).length;
+		assert.ok(await waitFor(() => countWake() >= 1, 3000), buf);
+		await message(call, A.token, gid, 1, "live-1");
+		assert.ok(await waitFor(() => countWake() >= 2, 3000), `before eviction: ${buf}`);
+		// no polling: idle stream stays quiet (heartbeat is 25s)
+		const beforeIdle = buf.length;
+		await sleep(300);
+		assert.equal(buf.length, beforeIdle, `idle data arrived: ${buf.slice(beforeIdle)}`);
+		// evict the object while the SSE stream is open, then write again
+		await mf.unsafeEvictDurableObject("vchat", "Store", { name: "global" });
+		await sleep(300);
+		await message(call, A.token, gid, 1, "live-2");
+		assert.ok(await waitFor(() => countWake() >= 3, 4000), `after eviction: ${buf}`);
+		reading = false;
+		ac.abort();
+		await reader.cancel().catch(() => {});
+		await pump;
+		const envs = await sync(call, B.token, 0);
+		assert.equal(envs.status, 200);
 	} finally { await mf.dispose(); }
 });
 

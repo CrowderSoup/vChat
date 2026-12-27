@@ -1,0 +1,102 @@
+/// R2 binding and Worker-signed capability URLs for photos and releases.
+namespace vchat
+
+@derive(artery.R2) @artery.binding("FILES")
+pub service Files {
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+    fn serve(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
+}
+
+pub fn Core_b64url(bytes: Vec<u8>) -> str {
+    let standard = Core_b64(bytes)
+    let out: str = ""
+    for c in standard.chars() {
+        if c == '+' { out.push("-") }
+        else if c == '/' { out.push("_") }
+        else if c != '=' { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn Core_sign_file_url(origin: str, op: str, key: str, size: Option<i64>, name: str, expires_sec: i64) -> str needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let secret = artery.Vars.get("SIGNING_KEY") ?? ""
+    if secret.len() < 32 { fail artery.BindingError { binding: "SIGNING_KEY", reason: "needs at least 32 bytes" } }
+    let payload = "{\"op\":${Core_quote(op)},\"key\":${Core_quote(key)}"
+    let extra = "$payload"
+    if size is .Some(n) { extra = "$extra,\"size\":$n" }
+    if name.len() > 0 { extra = "$extra,\"name\":${Core_quote(name)}" }
+    let final_payload = "$extra,\"exp\":$expires_sec}"
+    let body = Core_b64url(std.bytes.of_str(final_payload))
+    let mac = Core_hex(artery.hmac_of(std.bytes.of_str(secret), std.bytes.of_str(body.clone()))?)
+    "$origin/files/$body.$mac"
+}
+
+pub fn Blobs_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let a = Core_auth(o, args)?
+    if !a.ok { return Core_unauthorized() }
+    let now_s = Core_arg_text(args, "now")
+    let now_ms = Core_arg_now_ms(args)
+    if op == "blob_create" {
+        let v = Core_body_object(Core_arg_text(args, "body"))
+        let size_opt: Option<i64> = match Core_value_at(v, "size") {
+            .Some(x) => Core_py_int_opt(x),
+            .None => .None,
+        }
+        let Some(size) = size_opt else { return Core_json_err(400, "size is required") }
+        if size <= 0 || size > 15728640 { return Core_json_err(400, "too big") }
+        let cutoff = Core_timestamp(now_ms - 86400000)
+        let urows = o.sql("SELECT COALESCE(SUM(size), 0) AS used FROM blobs_blob WHERE uploader_id = ? AND created_at >= ?", [Core_t(a.device_id.clone()), Core_t(cutoff)])?
+        let used: i64 = if urows.len() > 0 { urows[0].int("used") } else { 0 }
+        if used + size > 524288000 { return Core_json_err(429, "slow_down") }
+        let id = Core_arg_text(args, "new_blob_id")
+        let _ = o.exec("INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES (?, ?, ?, ?)", [Core_t(id.clone()), Core_i(size), Core_t(now_s), Core_t(a.device_id.clone())])?
+        Core_fault_at(args, "mid")?
+        return Core_env(201, "{\"id\":${Core_quote(id)},\"size\":$size}")
+    }
+    if op == "blob_get" {
+        let id = Core_arg_text(args, "blob_id")
+        let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+        let rows = o.sql("SELECT id FROM blobs_blob WHERE id = ? AND created_at >= ? LIMIT 1", [Core_t(id.clone()), Core_t(cutoff)])?
+        if rows.len() == 0 { return Core_json_err(404, "not found") }
+        return Core_ok("{\"id\":${Core_quote(id)}}")
+    }
+    Core_json_err(404, "not found")
+}
+
+pub fn Releases_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let now_s = Core_arg_text(args, "now")
+    if op == "release_upsert" {
+        let platform = Core_arg_text(args, "platform")
+        let version = Core_arg_text(args, "version")
+        let version_code = Core_arg_i64(args, "version_code")
+        let size = Core_arg_i64(args, "size")
+        let sha256 = Core_arg_text(args, "sha256")
+        let blob_key = Core_arg_text(args, "blob_key")
+        let filename = Core_arg_text(args, "filename")
+        let _ = o.exec("INSERT INTO releases_release (platform, version, version_code, size, sha256, blob_key, created_at, filename) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(platform, version) DO UPDATE SET version_code = excluded.version_code, size = excluded.size, sha256 = excluded.sha256, blob_key = excluded.blob_key, filename = excluded.filename", [Core_t(platform.clone()), Core_t(version.clone()), Core_i(version_code), Core_i(size), Core_t(sha256.clone()), Core_t(blob_key), Core_t(now_s), Core_t(filename)])?
+        Core_fault_at(args, "mid")?
+        return Core_env(201, "{\"version\":${Core_quote(version)},\"sha256\":${Core_quote(sha256)}}")
+    }
+    if op == "dl_index" {
+        let token = Core_arg_text(args, "token")
+        let rows = o.sql("SELECT l.id FROM releases_downloadlink l JOIN accounts a ON a.id = l.user_id WHERE l.token = ? AND a.is_active = 1 LIMIT 1", [Core_t(token)])?
+        if rows.len() == 0 { return Core_env(404, "") }
+        let rel = o.sql("SELECT filename FROM releases_release WHERE platform = 'android' ORDER BY version_code DESC, id DESC LIMIT 1", [])?
+        if rel.len() == 0 { return Core_env(200, "{\"filename\":\"\"}") }
+        return Core_env(200, "{\"filename\":${Core_quote(rel[0].text("filename"))}}")
+    }
+    if op == "dl_file" {
+        let token = Core_arg_text(args, "token")
+        let filename = Core_arg_text(args, "filename")
+        let rows = o.sql("SELECT l.id FROM releases_downloadlink l JOIN accounts a ON a.id = l.user_id WHERE l.token = ? AND a.is_active = 1 LIMIT 1", [Core_t(token)])?
+        if rows.len() == 0 { return Core_env(404, "") }
+        let rel = o.sql("SELECT blob_key, filename FROM releases_release WHERE platform = 'android' AND filename = ? ORDER BY version_code DESC, id DESC LIMIT 1", [Core_t(filename)])?
+        if rel.len() == 0 { return Core_env(404, "") }
+        return Core_ok("{\"blob_key\":${Core_quote(rel[0].text("blob_key"))},\"filename\":${Core_quote(rel[0].text("filename"))}}")
+    }
+    Core_json_err(404, "not found")
+}

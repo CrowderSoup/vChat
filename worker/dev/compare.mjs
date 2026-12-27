@@ -28,6 +28,11 @@ async function start() {
 				env: {
 					WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
 					TEST_MODE: { type: "text", value: "1" },
+					FILES: { type: "r2", name: "vchat-files" },
+					SIGNING_KEY: { type: "text", value: "test-signing-key-0123456789abcdef0123456789abcdef" },
+					RELEASE_UPLOAD_KEY: { type: "text", value: "test-release-key" },
+					LOAD_KEY: { type: "text", value: "test-load-key" },
+					CRON_KEY: { type: "text", value: "test-cron-key" },
 				},
 				exports: { Store: { type: "durable-object", storage: "sqlite" } },
 				manifest: {
@@ -35,6 +40,7 @@ async function start() {
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
+						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 						"generated.js": { type: "esm", contents: read("build/worker.js") },
 						"shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
 						"app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },

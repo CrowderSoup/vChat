@@ -69,6 +69,9 @@ pub fn Core_wake(o: artery.Durable, device_ids: Vec<str>, now: str) needs { arte
     if ids.len() == 0 { return }
     let payload = Core_json_str_list(ids)
     let _ = o.exec("INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', ?, ?, 0, 0, NULL, '')", [Core_t(payload), Core_t(now.clone())])?
+    for did in ids {
+        let _ = o.exec("INSERT INTO live_queue (channel, event, data, created_at) VALUES (?, 'wake', '{}', ?)", [Core_t(did), Core_t(now.clone())])?
+    }
 }
 
 /// Cross a user off one delivery. Returns whether it just became delivered.

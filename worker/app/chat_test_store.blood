@@ -7,6 +7,7 @@ pub fn Test_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { ar
     if op == "test_approve_login" { return Test_approve_login(o, args)? }
     if op == "test_query" { return Test_query(o, args)? }
     if op == "test_seed_seq" { return Test_seed_seq(o, args)? }
+    if op == "test_exec" { return Test_exec(o, args)? }
     Core_json_err(404, "not found")
 }
 
@@ -112,4 +113,13 @@ pub fn Core_upper(s: str) -> str {
         out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
     }
     out.into_str_lossy()
+}
+
+
+pub fn Test_exec(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let sql = Core_text_at(v, "sql") ?? ""
+    let run = o.exec(sql, [])?
+    Core_ok("{\"changes\":${run.changes}}")
 }
