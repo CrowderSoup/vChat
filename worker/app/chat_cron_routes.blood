@@ -64,33 +64,51 @@ pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: 
         return artery.Response.json(200, Core_spaced_json("{\"deleted\":$deleted,\"checked\":$checked}"))
     }
     if action == "export" {
-        let tables = ["accounts", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice"]
+        let tables = ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice", "sequences"]
         let run = "$now_ms"
         let prefix = "exports/$run"
         let manifest_parts: Vec<str> = []
         let total_rows: i64 = 0
         for table in tables {
             let content = ""
-            let after = ""
-            while true {
-                let extra = "\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":50"
-                let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), extra)
-                let rb = Core_read_rows("ops_read_rows", args)?
-                let Some(rv) = Core_parse(rb) else { break }
-                let piece = Core_text_at(rv, "ndjson") ?? ""
-                let last = Core_text_at(rv, "last") ?? ""
-                if piece.len() == 0 { break }
-                content.push(piece.clone())
-                if last.len() == 0 || last == after { break }
-                after = last.clone()
+            let count: i64 = 0
+            let hash = ""
+            if table == "sequences" {
+                let extra = "\"table\":\"sequences\""
+                let args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), extra)
+                let rb = Core_read_rows("ops_export_sequences", args)?
+                if Core_parse(rb) is .Some(rv) {
+                    content = Core_text_at(rv.clone(), "ndjson") ?? ""
+                    count = Core_int_at(rv.clone(), "rows") ?? 0
+                    hash = Core_text_at(rv, "digest") ?? ""
+                }
+            } else {
+                let after = ""
+                while true {
+                    let extra = "\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":50"
+                    let args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), extra)
+                    let rb = Core_read_rows("ops_read_rows", args)?
+                    let Some(rv) = Core_parse(rb) else { break }
+                    let piece = Core_text_at(rv, "ndjson") ?? ""
+                    let last = Core_text_at(rv, "last") ?? ""
+                    if piece.len() == 0 { break }
+                    content.push(piece.clone())
+                    if last.len() == 0 || last == after { break }
+                    after = last.clone()
+                }
+                let extra_d = "\"table\":${Core_quote(table.clone())}"
+                let dargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), extra_d)
+                let db = Core_read_rows("load_digest", dargs)?
+                if Core_parse(db) is .Some(dv) {
+                    count = Core_int_at(dv.clone(), "rows") ?? 0
+                    hash = Core_text_at(dv, "digest") ?? ""
+                }
             }
-            let count = Core_count_lines(content.clone())
             total_rows += count
             let key = "$prefix/${table}.ndjson"
             if content.len() > 0 {
                 let _ = Files.put(key.clone(), std.bytes.of_str(content.clone()), "application/x-ndjson")?
             }
-            let hash = Core_hash_text(content)?
             manifest_parts.push("{\"table\":${Core_quote(table.clone())},\"rows\":$count,\"sha256\":${Core_quote(hash)},\"key\":${Core_quote(key)}}")
         }
         let manifest = "{\"created_at\":${Core_quote(now_s.clone())},\"tables\":[${std.text.join(manifest_parts, ",")}],\"rows\":$total_rows}"

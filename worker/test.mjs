@@ -1901,6 +1901,79 @@ section("C6 prune cutoff, rollback, idempotence and concurrency", async () => {
 });
 
 // ---------------------------------------------------------------------------
+section("EXPORT-1 nightly export (including sequences) reloads into an empty object", async () => {
+	const src = await start();
+	const dst = await start();
+	try {
+		const alice = await seedUser(src.call, "alice", "Alice", "alice@example.com");
+		const bob = await seedUser(src.call, "bob", "Bob", "bob@example.com");
+		const deviceonly = await seedUser(src.call, "deviceonly", "", "");
+		let r = await src.call("POST", "/api/_test/exec", { sql: `INSERT INTO account_links (issuer, sub, account_id) VALUES ('https://id.crowder.cloud','sub-alice',${alice.id}),('https://id.crowder.cloud','sub-bob',${bob.id})` });
+		assert.equal(r.status, 200, r.text);
+		r = await src.call("POST", "/api/_test/exec", { sql: `INSERT INTO account_no_link (account_id) VALUES (${deviceonly.id})` });
+		assert.equal(r.status, 200, r.text);
+		const A = await newDevice(src.call, "alice");
+		const B = await newDevice(src.call, "bob");
+		const { gid } = await setupGroup(src.call, A, "export-g", [B]);
+		assert.equal((await message(src.call, A.token, gid, 1, "before export", "exp-m1")).status, 200);
+		r = await uploadRelease(src.call, { version: "0.1.99", version_code: 99, data: Buffer.from("apk-export") });
+		assert.equal(r.status, 201, r.text);
+		const nowMs = 1800000000000;
+		r = await cron(src.call, "export", { testNowMs: nowMs });
+		assert.equal(r.status, 200, r.text);
+		const run = r.json.run;
+		const srcBucket = await src.mf.getR2Bucket("FILES");
+		const dstBucket = await dst.mf.getR2Bucket("FILES");
+		const builder = srcBucket.list ? await srcBucket.list() : { objects: [] };
+		let copied = 0;
+		for (const obj of builder.objects ?? []) {
+			const got = await srcBucket.get(obj.key);
+			if (!got) continue;
+			await dstBucket.put(obj.key, await got.arrayBuffer());
+			copied++;
+		}
+		const manifestKey = `exports/${run}/manifest.json`;
+		const manifestGot = await dstBucket.get(manifestKey);
+		assert.ok(manifestGot, "export manifest missing");
+		const manifest = JSON.parse(await manifestGot.text());
+		const tables = manifest.tables.map((t) => t.table);
+		assert.ok(tables.includes("account_no_link"), JSON.stringify(tables));
+		assert.ok(tables.includes("account_links"));
+		assert.ok(tables.includes("sequences"));
+		assert.ok(tables.indexOf("accounts") < tables.indexOf("account_links"));
+		const seqEntry = manifest.tables.find((t) => t.table === "sequences");
+		assert.equal(seqEntry.rows, 10);
+		assert.match(seqEntry.sha256, /^[0-9a-f]{64}$/);
+		// Load every table into the empty object from the export files and verify/finalize.
+		for (const entry of manifest.tables) {
+			const obj = await dstBucket.get(entry.key);
+			const text = obj ? await obj.text() : "";
+			const rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+			const lr = await loadCall(dst.call, "/api/_load/step", { table: entry.table, after: "", rows, source_rows: entry.rows, digest: entry.sha256 });
+			assert.equal(lr.status, 200, `${entry.table}: ${lr.text}`);
+		}
+		r = await loadCall(dst.call, "/api/_load/verify", { finalize: true });
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { status: "verified", finalized: true });
+		let q = await dst.call("POST", "/api/_test/query", { sql: "SELECT (SELECT count(*) FROM accounts) AS accts, (SELECT count(*) FROM account_links) AS links, (SELECT count(*) FROM account_no_link) AS nolinks, (SELECT count(*) FROM devices_device) AS devices, (SELECT count(*) FROM mls_envelope) AS envs, (SELECT count(*) FROM releases_release) AS rels" });
+		assert.equal(q.status, 200, q.text);
+		assert.deepEqual(q.json[0], { accts: 3, links: 2, nolinks: 1, devices: 2, envs: 2, rels: 1 });
+		const relObj = await dstBucket.get("releases/android/vchat-0.1.99.apk");
+		assert.ok(relObj, "release bytes not present");
+		assert.deepEqual(Buffer.from(await relObj.arrayBuffer()), Buffer.from("apk-export"));
+		// Loaded device token works and new envelopes continue above the source id.
+		r = await message(dst.call, A.token, gid, 1, "after restore", "exp-m2");
+		assert.equal(r.status, 200, r.text);
+		q = await dst.call("POST", "/api/_test/query", { sql: `SELECT id FROM mls_envelope WHERE recipient_id='${B.id}' ORDER BY id` });
+		assert.equal(q.status, 200, q.text);
+		assert.deepEqual(q.json.map((x) => x.id), [1, 2, 3]);
+		q = await dst.call("POST", "/api/_test/query", { sql: "SELECT seq FROM sqlite_sequence WHERE name='mls_envelope'" });
+		assert.ok(q.json[0].seq >= 3);
+		assert.ok(copied >= 5);
+	} finally { await src.mf.dispose(); await dst.mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 section("D1 repeatable load steps, lost answers, conflicts and rollback", async () => {
 	const { mf, call } = await start();
 	try {

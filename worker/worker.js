@@ -290,15 +290,27 @@ export default {
 		}
 		return wrapResponse(request, response, env, url);
 	},
-	scheduled(event, env, ctx) {
-		const headers = {
-			"content-type": "application/json",
-			"x-cron-key": env.CRON_KEY ?? "",
-			"x-vchat-now": String(Math.floor(Date.now() / 1000)),
-			"x-vchat-now-ms": String(Date.now()),
-			"x-vchat-request-id": crypto.randomUUID(),
+	async scheduled(event, env, ctx) {
+		const now = Date.now();
+		const run = async (action) => {
+			const headers = {
+				"content-type": "application/json",
+				"x-cron-key": env.CRON_KEY ?? "",
+				"x-vchat-now": String(Math.floor(now / 1000)),
+				"x-vchat-now-ms": String(now),
+				"x-vchat-request-id": crypto.randomUUID(),
+			};
+			const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action }) });
+			const res = await app.fetch(request, env, ctx);
+			try { await res.text(); } catch {}
 		};
-		const request = new Request("http://vchat/api/_cron", { method: "POST", headers, body: JSON.stringify({ action: "alarm" }) });
-		return app.fetch(request, env, ctx);
+		if (event && event.cron === "0 3 * * *") {
+			await run("prune");
+			await run("cleanup");
+			await run("export");
+			await run("alarm");
+		} else {
+			await run("alarm");
+		}
 	},
 };

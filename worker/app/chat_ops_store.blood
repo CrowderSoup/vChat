@@ -17,6 +17,7 @@ pub fn Ops_spec(table: str) -> (str, str) {
     if table == "releases_downloadlink" { return ("id:i,user_id:i,token:s,created_at:s", "id") }
     if table == "push_notice" { return ("id:i,device_id:s,title:s,body:s,created_at:s,claimed_at:S,timer_id:I", "id") }
     if table == "sequences" { return ("name:s,last_value:i,is_called:i", "name") }
+    if table == "account_no_link" { return ("account_id:i", "account_id") }
     ("", "")
 }
 
@@ -323,7 +324,31 @@ pub fn Ops_table_digest(o: artery.Durable, table: str) -> (str, i64) needs { art
     (Core_hex(mut_acc), count)
 }
 
+pub fn Ops_export_sequences(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let names = ["devices_devicelogin_id_seq", "mls_delivery_id_seq", "mls_envelope_id_seq", "mls_groupmember_id_seq", "mls_keypackage_id_seq", "mls_waiting_id_seq", "push_notice_id_seq", "releases_downloadlink_id_seq", "releases_release_id_seq", "users_user_id_seq"]
+    let ndjson = ""
+    let page = ""
+    for name in names {
+        let table = Ops_seq_table(name.clone())
+        let rows = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(table)])?
+        let seq: i64 = if rows.len() > 0 { rows[0].int("seq") } else { 0 }
+        let last_value: i64 = if seq > 0 { seq } else { 1 }
+        let is_called: i64 = if seq > 0 { 1 } else { 0 }
+        let line = "{\"name\":${Core_quote(name.clone())},\"last_value\":$last_value,\"is_called\":$is_called}\n"
+        ndjson.push(line.clone())
+        page.push("S${name.len()}:${name}|I${last_value}|I${is_called}\n")
+    }
+    let empty: Vec<u8> = []
+    let h = Core_sha256_raw(empty)
+    let combined: Vec<u8> = []
+    for b in h { combined.push(b) }
+    for b in std.bytes.of_str(page) { combined.push(b) }
+    let digest = Core_hex(Core_sha256_raw(combined))
+    Core_ok("{\"ndjson\":${Core_quote(ndjson)},\"rows\":${names.len()},\"digest\":${Core_quote(digest)}}")
+}
+
 pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "ops_export_sequences" { return Ops_export_sequences(o)? }
     if op == "load_digest" {
         let table = Core_arg_text(args, "table")
         let (spec, _) = Ops_spec(table.clone())
