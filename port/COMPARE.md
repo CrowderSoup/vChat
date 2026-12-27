@@ -54,3 +54,21 @@ Known differences by design or remaining work:
   Worker-side retry wrapper stays JS for thrown `app.fetch` errors while object receipts use the
   vendored `vsuite` helpers. Old-browser static app/notice, admin-replacement commands, R2 API error
   injection and the full nightly cron wiring are still slices to finish.
+
+## Final pass (same session, after fixes 1–8 and the remaining features)
+
+- `cd worker && node test.mjs`: **43/43 sections pass** (fixes 1–8 each with a failing-first test,
+  plus A1–A9, B1–B3, C1–C6, D1–D3, FCM real RS256 OAuth stand-in/cache, REL-1 direct multipart
+  releases, EXPORT-1 export reload into an empty object, ADMIN-1 laptop commands, WEB-1 old/new
+  browser origins/CSP/probe, SSE-2 typing/delivered exact frames, C3 eviction).
+- `node dev/compare.mjs`: **43/43 Django steps still same**.
+- `node dev/pages_compare.mjs`: **15/15 pages identical** after normalising csrf tokens and the
+  one wanted Antigen/Pocket ID rename; headers and static bytes match. `port/screenshots` has all
+  36 phone/desktop screenshots of Django and the Worker; ImageMagick RMSE is 0 for every page
+  except login and error (Antigen's name).
+- `VCHAT_CLI=../core/target/debug/vchat node dev/contract_port.mjs`: **24/24 scenarios pass**
+  (all 23 original contract scenarios plus the cursor-50000 migration case).
+- Not run live/production: real Google OAuth token endpoint/FCM delivery (checked against an RS256
+  stand-in), a real 200 MB upload to Cloudflare R2 (chunk path tested with Miniflare multipart), and
+  a real browser's IndexedDB/OPFS probe fixture (CSP/HTML/script checked over HTTP; server pages
+  screenshotted in Chromium). Release CI workflows were deliberately not edited; see RELEASES.md.
