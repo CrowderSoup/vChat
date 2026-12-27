@@ -33,6 +33,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 		LOAD_KEY: { type: "text", value: "test-load-key" },
 		CRON_KEY: { type: "text", value: "test-cron-key" },
 		TEST_KEY: { type: "text", value: "test-test-key" },
+		OPS_KEY: { type: "text", value: "test-ops-key" },
 	};
 	for (const [k, v] of Object.entries(envExtra ?? {})) env[k] = { type: "text", value: String(v) };
 	const opts = {
@@ -192,6 +193,9 @@ async function loadCall(call, path, body, o = {}) {
 	return call("POST", path, body, { headers: { "x-load-key": "test-load-key" }, ...o });
 }
 function tableDigestSafe(table) { return Boolean(OPS_SPECS[table]); }
+async function ops(call, body, key = "test-ops-key") {
+	return call("POST", "/api/_ops", body, { headers: { "x-ops-key": key } });
+}
 
 
 function multipartBody(parts) {
@@ -1579,6 +1583,94 @@ section("FIX5 args JSON parsed once per Store call", async () => {
 		assert.equal(s.status, 200);
 		assert.equal(s.json.envelopes.length, 1);
 		assert.equal(s.json.envelopes[0].data, big);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("ADMIN-1 laptop commands replace the Django admin pages", async () => {
+	const cfg = read("cloudflare.config.ts");
+	assert.match(cfg, /OPS_KEY: bindings\.secret\(\)/);
+	{
+		const { mf, call } = await start({ envExtra: { OPS_KEY: "" } });
+		try {
+			const r = await ops(call, { action: "list_users" }, "");
+			assert.equal(r.status, 404, r.text);
+		} finally { await mf.dispose(); }
+	}
+	const { mf, call } = await start();
+	try {
+		let r = await ops(call, { action: "list_users" }, "wrong");
+		assert.equal(r.status, 404, r.text);
+		// create-device makes the account when asked and prints the token once.
+		r = await ops(call, { action: "create_device", handle: "laptop", name: "Laptop CLI", platform: "cli", create_user: true });
+		assert.equal(r.status, 200, r.text);
+		const laptopToken = r.json.token;
+		const laptopDevice = r.json.device_id;
+		assert.match(laptopToken, /^vct_/);
+		assert.match(laptopDevice, /^[0-9a-f-]{36}$/);
+		assert.equal((await call("GET", "/api/me", undefined, { token: laptopToken })).json.user.handle, "laptop");
+		r = await ops(call, { action: "create_device", handle: "missing" });
+		assert.equal(r.status, 404, r.text);
+		r = await ops(call, { action: "list_users" });
+		assert.equal(r.status, 200, r.text);
+		const lu = r.json.users.find((u) => u.username === "laptop");
+		assert.ok(lu && lu.id > 0 && lu.links.length === 0);
+		r = await ops(call, { action: "list_devices", handle: "laptop" });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.devices.length, 1);
+		assert.equal(r.json.devices[0].id, laptopDevice);
+		// revoke-device signs it out.
+		r = await ops(call, { action: "revoke_device", device_id: laptopDevice });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.status, "revoked");
+		assert.equal((await call("GET", "/api/me", undefined, { token: laptopToken })).status, 401);
+		r = await ops(call, { action: "list_devices", handle: "laptop" });
+		assert.ok(r.json.devices[0].revoked_at);
+		assert.equal((await ops(call, { action: "revoke_device", device_id: "00000000-0000-0000-0000-000000000000" })).status, 404);
+		// approve-login creates/approves a phone's pending code.
+		const started = await loginStart(call, { name: "Ops Phone", platform: "android" });
+		assert.equal(started.status, 200, started.text);
+		r = await ops(call, { action: "approve_login", code: started.json.user_code.toLowerCase().replace("-", ""), handle: "phoneuser", create_user: true });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.status, "approved");
+		assert.equal(r.json.username, "phoneuser");
+		const poll = await call("POST", "/api/login/poll", { device_code: started.json.device_code });
+		assert.equal(poll.json.status, "approved");
+		const phoneDevice = poll.json.device.id;
+		const badLogin = await loginStart(call, { name: "Bad", platform: "android" });
+		assert.equal((await ops(call, { action: "approve_login", code: badLogin.json.user_code, handle: "nobody" })).status, 404);
+		assert.equal((await ops(call, { action: "approve_login", code: "ZZZZ-ZZZZ", handle: "phoneuser" })).status, 404);
+		r = await ops(call, { action: "list_logins" });
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.json.logins.some((l) => l.user_code === started.json.user_code && l.status === "consumed"));
+		// link/unlink account by hand.
+		r = await ops(call, { action: "link_account", handle: "laptop", issuer: "https://id.crowder.cloud", sub: "sub-laptop" });
+		assert.equal(r.status, 200, r.text);
+		assert.equal((await query(call, "SELECT account_id FROM account_links WHERE issuer='https://id.crowder.cloud' AND sub='sub-laptop'"))[0].account_id, Number(lu.id));
+		assert.equal((await ops(call, { action: "link_account", handle: "laptop", issuer: "https://id.crowder.cloud", sub: "sub-laptop" })).status, 200);
+		assert.equal((await ops(call, { action: "link_account", handle: "phoneuser", issuer: "https://id.crowder.cloud", sub: "sub-laptop" })).status, 409);
+		assert.equal((await ops(call, { action: "link_account", handle: "phoneuser", issuer: "https://id.crowder.cloud", sub: "sub-phone" })).status, 200);
+		assert.equal((await ops(call, { action: "link_account", handle: "phoneuser", issuer: "https://id.crowder.cloud", sub: "sub-other" })).status, 409);
+		r = await ops(call, { action: "unlink_account", issuer: "https://id.crowder.cloud", sub: "sub-laptop" });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.deleted, 1);
+		// list groups.
+		await seedUser(call, "groupuser");
+		const GU = await newDevice(call, "groupuser");
+		await registerKey(call, GU.token, 11);
+		const { gid } = await createGroup(call, GU.token, "ops-group");
+		r = await ops(call, { action: "list_groups" });
+		assert.equal(r.status, 200, r.text);
+		const grp = r.json.groups.find((g) => g.id === gid);
+		assert.ok(grp && grp.epoch === 0 && grp.members === 1);
+		// send-push queues a notice and wake for each active device.
+		r = await ops(call, { action: "send_push", handle: "phoneuser" });
+		assert.equal(r.status, 200, r.text);
+		assert.equal(r.json.devices.length, 1);
+		assert.equal(r.json.devices[0].id, phoneDevice);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM push_notice WHERE device_id='${phoneDevice}' AND claimed_at IS NULL`))[0].n, 1);
+		assert.equal((await query(call, `SELECT count(*) AS n FROM work_outbox WHERE kind='wake' AND payload LIKE '%${phoneDevice}%'`))[0].n, 1);
+		assert.equal((await ops(call, { action: "send_push", handle: "nobody" })).status, 404);
 	} finally { await mf.dispose(); }
 });
 

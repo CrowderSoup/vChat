@@ -22,6 +22,7 @@ export default defineConfig({
 			LOAD_KEY: bindings.secret(),
 			CRON_KEY: bindings.secret(),
 			TEST_KEY: bindings.secret(),
+			OPS_KEY: bindings.secret(),
 			VCHAT_OLD_API_ORIGIN: bindings.text(process.env.VCHAT_OLD_API_ORIGIN ?? "https://vchat.crowdersoup.com"),
 			VCHAT_NEW_API_ORIGIN: bindings.text(process.env.VCHAT_NEW_API_ORIGIN ?? "https://chat-api.crowder.cloud"),
 			WEB_ORIGINS: bindings.text(process.env.WEB_ORIGINS ?? "https://chat.crowdersoup.com,https://chat.crowder.cloud"),

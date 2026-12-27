@@ -137,6 +137,8 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
             Ops_store(o, op, args)?
         } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
             Web_store(o, op, args)?
+        } else if op == "admin" {
+            Admin_store(o, args)?
         } else if op == "create_group" || op == "commit" || op == "message" || op == "leave" || op == "sync" || op == "ack" || op == "delivered" || op == "typing" || op == "events_hello" {
             Mls_store(o, op, args)?
         } else if op.starts_with("test_") {

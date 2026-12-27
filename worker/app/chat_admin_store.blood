@@ -1,0 +1,174 @@
+/// Laptop commands replacing the Django admin pages: users, devices, logins, groups, account links, test push.
+namespace vchat
+
+pub fn Admin_store(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let action = Core_text_at(v.clone(), "action") ?? ""
+    let now_s = Core_arg_text(args, "now")
+    if action == "create_device" {
+        let handle = Core_trim(Core_text_at(v.clone(), "handle") ?? "")
+        if handle.len() == 0 { return Core_bad("handle is required") }
+        let name = Core_trim(Core_text_at(v.clone(), "name") ?? "CLI")
+        let platform = Core_trim(Core_text_at(v.clone(), "platform") ?? "cli")
+        if !Core_platform_ok(platform.clone()) { return Core_bad("invalid platform") }
+        let create_user = Core_bool_at(v, "create_user") ?? false
+        let afold = Core_lower(handle.clone())
+        let arows = o.sql("SELECT id, username FROM accounts WHERE handle_fold = ? LIMIT 1", [Core_t(afold.clone())])?
+        let uid: i64 = 0
+        let uname: str = handle.clone()
+        if arows.len() > 0 {
+            uid = arows[0].int("id")
+            uname = arows[0].text("username")
+        } else if create_user {
+            let first = Core_truncate_chars(handle.clone(), 150)
+            let uname_run = o.exec("INSERT INTO accounts (username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined, last_login) VALUES (?, ?, ?, '', ?, '', '', 1, 0, 0, ?, NULL)", [Core_t(handle.clone()), Core_t(afold), Core_t(first.clone()), Core_t(first), Core_t(now_s.clone())])?
+            uid = uname_run.last_row_id
+        } else { return Core_json_err(404, "no user @${handle}") }
+        let did = Core_arg_text(args, "new_device_id")
+        let tok = Core_arg_text(args, "new_token")
+        let th = Core_arg_text(args, "new_token_hash")
+        let dname = Core_truncate_chars(name, 80)
+        let use_name: str = if dname.len() == 0 { "CLI".clone() } else { dname }
+        let _ = o.exec("INSERT INTO devices_device (id, user_id, name, platform, token_hash, created_at, last_seen_at, revoked_at, fcm_token, fcm_token_updated_at, signature_key, approved_at, idle_hours) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', NULL, NULL, NULL, NULL)", [Core_t(did.clone()), Core_i(uid), Core_t(use_name), Core_t(platform), Core_t(th), Core_t(now_s.clone())])?
+        Core_fault_at(args, "mid")?
+        return Core_ok("{\"token\":${Core_quote(tok)},\"device_id\":${Core_quote(did)},\"user_id\":$uid,\"username\":${Core_quote(uname)}}")
+    }
+    if action == "list_users" {
+        let rows = o.sql("SELECT id, username, first_name, last_name, email, is_active, is_staff, is_superuser, date_joined, last_login FROM accounts ORDER BY id", [])?
+        let parts: Vec<str> = []
+        for r in rows {
+            let links = o.sql("SELECT issuer, sub FROM account_links WHERE account_id = ? ORDER BY issuer, sub", [Core_i(r.int("id"))])?
+            let lp: Vec<str> = []
+            for l in links {
+                lp.push("{\"issuer\":${Core_quote(l.text("issuer"))},\"sub\":${Core_quote(l.text("sub"))}}")
+            }
+            let last: str = if r.is_null("last_login") { "null".clone() } else { Core_quote(r.text("last_login")) }
+            parts.push("{\"id\":${r.int("id")},\"username\":${Core_quote(r.text("username"))},\"first_name\":${Core_quote(r.text("first_name"))},\"last_name\":${Core_quote(r.text("last_name"))},\"email\":${Core_quote(r.text("email"))},\"is_active\":${r.int("is_active")},\"is_staff\":${r.int("is_staff")},\"is_superuser\":${r.int("is_superuser")},\"date_joined\":${Core_quote(r.text("date_joined"))},\"last_login\":$last,\"links\":[${std.text.join(lp, ",")}]}")
+        }
+        return Core_ok("{\"users\":[${std.text.join(parts, ",")}]}")
+    }
+    if action == "list_devices" {
+        let handle = Core_trim(Core_text_at(v.clone(), "handle") ?? "")
+        let rows: Vec<artery.Row> = if handle.len() > 0 {
+            o.sql("SELECT d.id, d.user_id, a.username, d.name, d.platform, d.created_at, d.last_seen_at, d.revoked_at, d.fcm_token FROM devices_device d JOIN accounts a ON a.id = d.user_id WHERE a.handle_fold = ? ORDER BY d.created_at DESC, d.rowid DESC", [Core_t(Core_lower(handle))])?
+        } else {
+            o.sql("SELECT d.id, d.user_id, a.username, d.name, d.platform, d.created_at, d.last_seen_at, d.revoked_at, d.fcm_token FROM devices_device d JOIN accounts a ON a.id = d.user_id ORDER BY d.created_at DESC, d.rowid DESC", [])?
+        }
+        let parts: Vec<str> = []
+        for r in rows {
+            let last: str = if r.is_null("last_seen_at") { "null".clone() } else { Core_quote(r.text("last_seen_at")) }
+            let rev: str = if r.is_null("revoked_at") { "null".clone() } else { Core_quote(r.text("revoked_at")) }
+            parts.push("{\"id\":${Core_quote(r.text("id"))},\"user_id\":${r.int("user_id")},\"username\":${Core_quote(r.text("username"))},\"name\":${Core_quote(r.text("name"))},\"platform\":${Core_quote(r.text("platform"))},\"created_at\":${Core_quote(r.text("created_at"))},\"last_seen_at\":$last,\"revoked_at\":$rev,\"has_fcm_token\":${if r.text("fcm_token").len() > 0 { "true" } else { "false" }}}")
+        }
+        return Core_ok("{\"devices\":[${std.text.join(parts, ",")}]}")
+    }
+    if action == "revoke_device" {
+        let did = Core_lower(Core_trim(Core_text_at(v.clone(), "device_id") ?? ""))
+        let rows = o.sql("SELECT user_id FROM devices_device WHERE id = ? LIMIT 1", [Core_t(did.clone())])?
+        if rows.len() == 0 { return Core_json_err(404, "not found") }
+        Core_device_revoke(o, did.clone(), rows[0].int("user_id"), now_s)?
+        Core_fault_at(args, "mid")?
+        return Core_ok("{\"status\":\"revoked\",\"device_id\":${Core_quote(did)}}")
+    }
+    if action == "list_logins" {
+        let rows = o.sql("SELECT id, user_code, name, platform, status, created_at, expires_at, approved_by_id, device_id FROM devices_devicelogin ORDER BY id DESC", [])?
+        let parts: Vec<str> = []
+        for r in rows {
+            let appr: str = if r.is_null("approved_by_id") { "null".clone() } else { "${r.int("approved_by_id")}" }
+            let dev: str = if r.is_null("device_id") { "null".clone() } else { Core_quote(r.text("device_id")) }
+            parts.push("{\"id\":${r.int("id")},\"user_code\":${Core_quote(r.text("user_code"))},\"name\":${Core_quote(r.text("name"))},\"platform\":${Core_quote(r.text("platform"))},\"status\":${Core_quote(r.text("status"))},\"created_at\":${Core_quote(r.text("created_at"))},\"expires_at\":${Core_quote(r.text("expires_at"))},\"approved_by_id\":$appr,\"device_id\":$dev}")
+        }
+        return Core_ok("{\"logins\":[${std.text.join(parts, ",")}]}")
+    }
+    if action == "approve_login" {
+        let code = Core_normalize_user_code(Core_text_at(v.clone(), "code") ?? "")
+        let handle = Core_trim(Core_text_at(v.clone(), "handle") ?? "")
+        let create_user = Core_bool_at(v, "create_user") ?? false
+        if code.len() == 0 { return Core_bad("invalid code") }
+        if handle.len() == 0 { return Core_bad("handle is required") }
+        let lrows = o.sql("SELECT id, name, status, expires_at FROM devices_devicelogin WHERE user_code = ? LIMIT 1", [Core_t(code.clone())])?
+        if lrows.len() == 0 || lrows[0].text("status") != "pending" || lrows[0].text("expires_at") <= now_s {
+            return Core_json_err(404, "no pending sign-in with that code")
+        }
+        let afold = Core_lower(handle.clone())
+        let arows = o.sql("SELECT id, username FROM accounts WHERE handle_fold = ? LIMIT 1", [Core_t(afold.clone())])?
+        let uid: i64 = if arows.len() > 0 { arows[0].int("id") } else if create_user {
+            let first = Core_truncate_chars(handle.clone(), 150)
+            let run = o.exec("INSERT INTO accounts (username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined, last_login) VALUES (?, ?, ?, '', ?, '', '', 1, 0, 0, ?, NULL)", [Core_t(first.clone()), Core_t(afold), Core_t(first.clone()), Core_t(first), Core_t(now_s.clone())])?
+            run.last_row_id
+        } else { return Core_json_err(404, "no user @${handle}") }
+        let _ = o.exec("UPDATE devices_devicelogin SET status = 'approved', approved_by_id = ? WHERE id = ? AND status = 'pending'", [Core_i(uid), Core_i(lrows[0].int("id"))])?
+        Core_fault_at(args, "mid")?
+        let uname = o.sql("SELECT username FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
+        let u = if uname.len() > 0 { uname[0].text("username") } else { handle }
+        return Core_ok("{\"status\":\"approved\",\"name\":${Core_quote(lrows[0].text("name"))},\"username\":${Core_quote(u.clone())}}")
+    }
+    if action == "list_groups" {
+        let rows = o.sql("SELECT g.id, g.epoch, g.created_by_id, g.created_at, (SELECT count(*) FROM mls_groupmember gm WHERE gm.group_id = g.id) AS members FROM mls_group g ORDER BY g.created_at DESC", [])?
+        let parts: Vec<str> = []
+        for r in rows {
+            let by: str = if r.is_null("created_by_id") { "null".clone() } else { Core_quote(r.text("created_by_id")) }
+            parts.push("{\"id\":${Core_quote(r.text("id"))},\"epoch\":${r.int("epoch")},\"created_by_id\":$by,\"created_at\":${Core_quote(r.text("created_at"))},\"members\":${r.int("members")}}")
+        }
+        return Core_ok("{\"groups\":[${std.text.join(parts, ",")}]}")
+    }
+    if action == "link_account" {
+        let issuer = Core_trim(Core_text_at(v.clone(), "issuer") ?? "")
+        let sub = Core_trim(Core_text_at(v.clone(), "sub") ?? "")
+        if issuer.len() == 0 || sub.len() == 0 { return Core_bad("issuer and sub are required") }
+        let uid: i64 = 0
+        if Core_int_at(v.clone(), "account_id") is .Some(n) { uid = n }
+        else {
+            let handle = Core_trim(Core_text_at(v.clone(), "handle") ?? "")
+            if handle.len() > 0 {
+                let r = o.sql("SELECT id FROM accounts WHERE handle_fold = ? LIMIT 1", [Core_t(Core_lower(handle.clone()))])?
+                if r.len() > 0 { uid = r[0].int("id") }
+            }
+        }
+        if uid == 0 { return Core_json_err(404, "account not found") }
+        let urows = o.sql("SELECT username FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
+        if urows.len() == 0 { return Core_json_err(404, "account not found") }
+        let same = o.sql("SELECT account_id FROM account_links WHERE issuer = ? AND sub = ? LIMIT 1", [Core_t(issuer.clone()), Core_t(sub.clone())])?
+        if same.len() > 0 && same[0].int("account_id") != uid { return Core_json_err(409, "sub already linked to another account") }
+        let other = o.sql("SELECT sub FROM account_links WHERE issuer = ? AND account_id = ? LIMIT 1", [Core_t(issuer.clone()), Core_i(uid)])?
+        if other.len() > 0 && other[0].text("sub") != sub { return Core_json_err(409, "account already linked to another sub") }
+        if same.len() == 0 {
+            let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(issuer), Core_t(sub), Core_i(uid)])?
+        }
+        let _ = o.exec("DELETE FROM account_no_link WHERE account_id = ?", [Core_i(uid)])?
+        Core_fault_at(args, "mid")?
+        return Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(urows[0].text("username"))}}")
+    }
+    if action == "unlink_account" {
+        let issuer = Core_trim(Core_text_at(v.clone(), "issuer") ?? "")
+        let sub = Core_trim(Core_text_at(v.clone(), "sub") ?? "")
+        if issuer.len() == 0 || sub.len() == 0 { return Core_bad("issuer and sub are required") }
+        let run = o.exec("DELETE FROM account_links WHERE issuer = ? AND sub = ?", [Core_t(issuer), Core_t(sub)])?
+        Core_fault_at(args, "mid")?
+        return Core_ok("{\"deleted\":${run.changes}}")
+    }
+    if action == "send_push" {
+        let handle = Core_trim(Core_text_at(v.clone(), "handle") ?? "")
+        let arows = o.sql("SELECT id, username FROM accounts WHERE handle_fold = ? LIMIT 1", [Core_t(Core_lower(handle.clone()))])?
+        if arows.len() == 0 { return Core_json_err(404, "no such user") }
+        let uid = arows[0].int("id")
+        let devs = o.sql("SELECT id, name FROM devices_device WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at, rowid", [Core_i(uid)])?
+        if devs.len() == 0 { return Core_json_err(404, "has no signed-in devices") }
+        let ids: Vec<str> = []
+        let parts: Vec<str> = []
+        let now_ms = Core_arg_now_ms(args)
+        for d in devs {
+            let did = d.text("id")
+            let _ = o.exec("INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES (?, 'vChat', 'Push works! This arrived while vChat was closed.', ?, NULL)", [Core_t(did.clone()), Core_t(now_s.clone())])?
+            parts.push("{\"id\":${Core_quote(did.clone())},\"name\":${Core_quote(d.text("name"))}}")
+            ids.push(did)
+        }
+        Core_fault_at(args, "mid")?
+        Core_wake(o, ids, now_s.clone())?
+        let _ = now_ms
+        return Core_ok("{\"devices\":[${std.text.join(parts, ",")}]}")
+    }
+    Core_json_err(400, "unknown admin action")
+}
+

@@ -186,6 +186,20 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
     if Core_web_route(req.clone(), path.clone(), method.clone(), body.clone(), origin.clone(), now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone())? is .Some(webres) {
         return webres
     }
+    if path == "/api/_ops" {
+        if method != "POST" { return Core_405("POST") }
+        if !Core_internal_key_ok(req.clone(), "x-ops-key", "OPS_KEY") { return Core_not_found() }
+        let v = Core_body_object(body.clone())
+        let action = Core_text_at(v.clone(), "action") ?? ""
+        let extra = if action == "create_device" {
+            let did = Core_new_id()?
+            let tok = Core_new_token()?
+            let th = Core_hash_text(tok.clone())?
+            "\"new_device_id\":${Core_quote(did)},\"new_token\":${Core_quote(tok)},\"new_token_hash\":${Core_quote(th)}"
+        } else { "" }
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        return Core_call("admin", args, origin, now_ms)?
+    }
     if path == "/api/_inside/release" {
         if !Core_internal_key_ok(req.clone(), "x-vchat-inside", "SIGNING_KEY") { return Core_not_found() }
         if method != "POST" { return Core_405("POST") }
@@ -220,7 +234,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let token = Core_new_token()?
         let token_hash2 = Core_hash_text(token.clone())?
         let extra = "\"device_code_hash\":${Core_quote(code_hash)},\"new_device_id\":${Core_quote(new_id)},\"new_token\":${Core_quote(token)},\"new_token_hash\":${Core_quote(token_hash2)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("login_poll", args, origin, now_ms)?
     }
     if path == "/api/me" {
@@ -247,7 +261,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if method != "POST" { return Core_405("POST") }
         let id = Core_new_id()?
         let extra = "\"new_blob_id\":${Core_quote(id)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("blob_create", args, origin, now_ms)?
     }
     if path.starts_with("/api/blobs/") {
@@ -255,7 +269,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let Some(bid) = Core_id_from_path(rest) else { return Core_not_found() }
         if method != "GET" && method != "HEAD" { return Core_405("GET") }
         let extra = "\"blob_id\":${Core_quote(bid)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("blob_get", args, origin, now_ms)?
     }
     if path.starts_with("/dl/") {
@@ -275,7 +289,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if token.len() == 0 || token.contains("/") { return Core_not_found() }
         let op = if filename.len() > 0 { "dl_file" } else { "dl_index" }
         let extra = if filename.len() > 0 { "\"token\":${Core_quote(token)},\"filename\":${Core_quote(filename)}" } else { "\"token\":${Core_quote(token)}" }
-        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call(op, args, origin, now_ms)?
     }
     if path == "/api/devices/current/mls" {
@@ -311,7 +325,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if method != "GET" && method != "HEAD" { return Core_405("GET") }
         let after = artery.Request.query(req.clone(), "after") ?? ""
         let extra = "\"after\":${Core_quote(after)}"
-        let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
         return Core_call("sync", args, origin, now_ms)?
     }
     if path == "/api/ack" {
@@ -343,13 +357,13 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
             if method != "POST" { return Core_405("POST") }
             let handle = rest[0..rest.len() - 5].clone()
             let extra = "\"handle\":${Core_quote(handle)}"
-            let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+            let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
             return Core_call("wait", args, origin, now_ms)?
         }
         if rest.len() > 0 && !rest.contains("/") {
             if method != "GET" && method != "HEAD" { return Core_405("GET") }
             let extra = "\"handle\":${Core_quote(rest)}"
-            let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+            let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
             return Core_call("user", args, origin, now_ms)?
         }
         return Core_not_found()
@@ -365,7 +379,7 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
                 let raw_id = rest[0..rest.len() - cut].clone()
                 let Some(did) = Core_id_from_path(raw_id) else { return Core_not_found() }
                 let extra = "\"device_id\":${Core_quote(did)}"
-                let args = Core_make_args(token_hash, now_s, now_sec, now_ms, rid, fault, body, origin, extra)
+                let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body, origin, extra)
                 return Core_call(if is_revoke { "revoke_sibling" } else { "approve_sibling" }, args, origin, now_ms)?
             }
         }
