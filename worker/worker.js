@@ -645,9 +645,41 @@ async function runScheduled(event, env, ctx, opts = {}) {
 	return { ok: failed.length === 0, failed, jobs: results };
 }
 
+function gateExempt(path) {
+	if (path === "/healthz") return true;
+	if (path.startsWith("/api/_load/") || path.startsWith("/api/_cron") || path.startsWith("/api/_ops") || path.startsWith("/api/_inside") || path.startsWith("/api/_test")) return true;
+	return false;
+}
+async function loadFinalized(env, ctx) {
+	const now = Date.now();
+	const headers = {
+		"x-load-key": env.LOAD_KEY ?? "",
+		"x-vchat-now": String(Math.floor(now / 1000)),
+		"x-vchat-now-ms": String(now),
+		"x-vchat-request-id": crypto.randomUUID(),
+	};
+	const res = await app.fetch(new Request("http://vchat/api/_load/status", { method: "POST", headers }), env, ctx);
+	if (res.status !== 200) return false;
+	try {
+		const v = await res.json();
+		return v && v.finalized === true;
+	} catch { return false; }
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		if (request.method !== "OPTIONS" && !gateExempt(url.pathname)) {
+			let finalized = false;
+			try { finalized = await loadFinalized(env, ctx); } catch { finalized = false; }
+			if (!finalized) {
+				const closed = new Response(JSON.stringify({ error: "loading" }), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after": "60", "cache-control": "no-store" },
+				});
+				return wrapResponse(request, closed, env, url);
+			}
+		}
 		const oldHost = originHost(webOrigin(env, "old"));
 		const newHost = originHost(webOrigin(env, "new"));
 		if (oldHost && (url.hostname === oldHost || url.hostname === newHost)) {

@@ -22,7 +22,7 @@ function build() {
 	if (r.status !== 0) throw new Error(`artery build failed:\n${r.stdout}\n${r.stderr}`);
 }
 
-async function start({ persist, outbound, envExtra } = {}) {
+async function start({ persist, outbound, envExtra, unfinalized } = {}) {
 	const rootJs = read("worker.js").replace("./build/worker.js", "./generated.js");
 	const env = {
 		WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
@@ -83,6 +83,13 @@ async function start({ persist, outbound, envExtra } = {}) {
 		let json = null;
 		try { json = JSON.parse(text); } catch {}
 		return { status: res.status, text, json, headers: res.headers };
+	}
+	if (!unfinalized) {
+		const skip = envExtra && Object.prototype.hasOwnProperty.call(envExtra, "TEST_KEY") && String(envExtra.TEST_KEY) === "";
+		if (!skip) {
+			const r = await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			if (r.status !== 200) throw new Error(`could not finalize test object: ${r.status} ${r.text}`);
+		}
 	}
 	return { mf, call };
 }
@@ -2176,7 +2183,7 @@ section("C6 prune cutoff, rollback, idempotence and concurrency", async () => {
 // ---------------------------------------------------------------------------
 section("EXPORT-1 nightly export (including sequences) reloads into an empty object", async () => {
 	const src = await start();
-	const dst = await start();
+	const dst = await start({ unfinalized: true });
 	try {
 		const alice = await seedUser(src.call, "alice", "Alice", "alice@example.com");
 		const bob = await seedUser(src.call, "bob", "Bob", "bob@example.com");
@@ -2261,7 +2268,7 @@ section("EXPORT-1 nightly export (including sequences) reloads into an empty obj
 
 // ---------------------------------------------------------------------------
 section("D1 repeatable load steps, lost answers, conflicts and rollback", async () => {
-	const { mf, call } = await start();
+	const { mf, call } = await start({ unfinalized: true });
 	try {
 		const acct = (id, username, extra = {}) => ({
 			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -2319,7 +2326,7 @@ section("D1 repeatable load steps, lost answers, conflicts and rollback", async 
 // ---------------------------------------------------------------------------
 section("D2 four accounts, mapping, empty emails, preserved devices, email linking", async () => {
 	{
-		const { mf, call } = await start();
+		const { mf, call } = await start({ unfinalized: true });
 		try {
 			const acct = (id, username, email) => ({
 				id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -2379,7 +2386,7 @@ section("D2 four accounts, mapping, empty emails, preserved devices, email linki
 		} finally { await mf.dispose(); }
 	}
 	{
-		const { mf, call } = await start();
+		const { mf, call } = await start({ unfinalized: true });
 		try {
 			const acct = (id, username, email) => ({
 				id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -2414,7 +2421,7 @@ section("D2 four accounts, mapping, empty emails, preserved devices, email linki
 
 // ---------------------------------------------------------------------------
 section("D3 sequence seed, load verification failures and finalization", async () => {
-	const { mf, call } = await start();
+	const { mf, call } = await start({ unfinalized: true });
 	try {
 		const acct = (id, username) => ({
 			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -2552,11 +2559,17 @@ section("D3 sequence seed, load verification failures and finalization", async (
 		assert.ok(r.text.includes("orphan foreign keys"), r.text);
 		await call("POST", "/api/_test/exec", { sql: "DELETE FROM mls_envelope WHERE id=7000" });
 		assert.equal((await loadCall(call, "/api/_load/verify", {})).status, 200);
+		// Public routes stay closed until the real finalize step.
+		let pub = await call("GET", "/api/me");
+		assert.equal(pub.status, 503, pub.text);
+		assert.equal(pub.headers.get("retry-after"), "60");
 		// finalize, disable load steps, verification stays read-only/repeatable
 		r = await loadCall(call, "/api/_load/verify", { finalize: true });
 		assert.equal(r.status, 200, r.text);
 		assert.deepEqual(r.json, { status: "verified", finalized: true });
 		assert.equal((await query(call, "SELECT v FROM meta WHERE k='import_finalized'"))[0].v, "1");
+		pub = await call("GET", "/api/me");
+		assert.equal(pub.status, 401, pub.text);
 		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: [] });
 		assert.equal(r.status, 409, r.text);
 		r = await loadCall(call, "/api/_load/verify", {});
@@ -3234,7 +3247,7 @@ section("FIX4 secrets bindings and internal routes: 404 on empty/missing keys, c
 
 // ---------------------------------------------------------------------------
 section("FIX3 mapping explicit no-link entries for device-only accounts; unmentioned accounts stop", async () => {
-	const { mf, call } = await start();
+	const { mf, call } = await start({ unfinalized: true });
 	try {
 		const acct = (id, username, email) => ({
 			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -3291,7 +3304,7 @@ section("FIX3 mapping explicit no-link entries for device-only accounts; unmenti
 
 // ---------------------------------------------------------------------------
 section("FIX2 verification digests content inside object, checks R2 sha256, finalize verifies, source counts", async () => {
-	const { mf, call } = await start();
+	const { mf, call } = await start({ unfinalized: true });
 	try {
 		const acct = (id, username) => ({
 			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -3346,7 +3359,7 @@ section("FIX2 verification digests content inside object, checks R2 sha256, fina
 
 // ---------------------------------------------------------------------------
 section("SEQ-1 source sequences continue old cursor after move and refuse missing/lower", async () => {
-	const { mf, call } = await start();
+	const { mf, call } = await start({ unfinalized: true });
 	try {
 		const acct = (id, username, email) => ({
 			id, username, handle_fold: username.toLowerCase(), first_name: username, last_name: "", display_name: username,
@@ -3426,7 +3439,7 @@ section("SEQ-1 source sequences continue old cursor after move and refuse missin
 // ---------------------------------------------------------------------------
 section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports retention and stops on large deletions", async () => {
 	{
-		const { mf, call } = await start();
+		const { mf, call } = await start({ unfinalized: true });
 		try {
 			const bucket = await mf.getR2Bucket("FILES");
 			const future = Date.now() + 25 * 3600 * 1000;
@@ -3453,7 +3466,7 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 		} finally { await mf.dispose(); }
 	}
 	{
-		const { mf, call } = await start();
+		const { mf, call } = await start({ unfinalized: true });
 		try {
 			const bucket = await mf.getR2Bucket("FILES");
 			const future = Date.now() + 25 * 3600 * 1000;
@@ -3490,7 +3503,7 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 	}
 	{
 		// (b) exports are not orphan-cleaned and get 30-day + newest-three-verified retention.
-		const { mf, call } = await start();
+		const { mf, call } = await start({ unfinalized: true });
 		try {
 			const bucket = await mf.getR2Bucket("FILES");
 			const base = Date.now() + 25 * 3600 * 1000;
@@ -3598,7 +3611,7 @@ section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record l
 		reports.push({ url: request.url, headers: Object.fromEntries(request.headers), body });
 		return new Response("{}", { status: 200 });
 	};
-	const { mf, call } = await start({ outbound, envExtra: { SENTRY_DSN: "https://pubkey@errors.example/7", SENTRY_ENVIRONMENT: "test" } });
+	const { mf, call } = await start({ unfinalized: true, outbound, envExtra: { SENTRY_DSN: "https://pubkey@errors.example/7", SENTRY_ENVIRONMENT: "test" } });
 	try {
 		const now1 = 1800000000000;
 		let r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now1, testFaults: { prune: "fail:check" } });
@@ -3810,6 +3823,80 @@ section("FILE-1 signed photo PUT only creates absent key; identical repeat 200; 
 		assert.deepEqual(statuses, [200, 409]);
 		const stored = Buffer.from(await (await bucket.get(`blobs/${raceId}`)).arrayBuffer());
 		assert.ok(stored.equals(a) || stored.equals(b), "stored bytes must be one complete winner");
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("FINAL-1 closed 503 with Retry-After until finalized, health/load still work", async () => {
+	const { mf, call } = await start({ unfinalized: true });
+	try {
+		let r = await call("GET", "/healthz");
+		assert.equal(r.status, 200);
+		assert.equal(r.text, "ok");
+		r = await mf.dispatchFetch("http://chat.crowder.cloud/healthz");
+		assert.equal(r.status, 200);
+		assert.equal(await r.text(), "ok");
+		// Load status and load routes are reachable while closed.
+		r = await loadCall(call, "/api/_load/status", {});
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { finalized: false });
+		r = await call("POST", "/api/_load/verify", {}, { headers: { "x-load-key": "test-load-key" } });
+		assert.equal(r.status, 409, r.text);
+		// Internal test/ops tooling is not a public page.
+		r = await call("POST", "/api/_test/query", { sql: "SELECT 1 AS x" });
+		assert.equal(r.status, 200, r.text);
+		const closed = [
+			["GET", "/api/me"],
+			["GET", "/api/sync"],
+			["POST", "/api/login/start", {}],
+			["POST", "/api/login/poll", { device_code: "x" }],
+			["POST", "/api/blobs", { size: 1 }],
+			["POST", "/api/groups", {}],
+			["GET", "/api/events"],
+			["POST", "/api/releases", {}],
+			["POST", "/api/releases/direct/init", { platform: "android", version: "1.0.0", version_code: 1, size: 1 }],
+			["GET", "/files/not-a-token"],
+			["GET", "/"],
+			["GET", "/login/"],
+			["GET", "/link"],
+			["GET", "/app"],
+			["GET", "/dl/tok/"],
+			["GET", "/static/missing.js"],
+		];
+		for (const [method, path, body] of closed) {
+			r = await call(method, path, body);
+			assert.equal(r.status, 503, `${method} ${path}: ${r.status} ${r.text}`);
+			assert.equal(r.headers.get("retry-after"), "60", `${method} ${path} retry-after`);
+			assert.equal(r.headers.get("cache-control"), "no-store");
+			assert.equal(r.json?.error, "loading");
+		}
+		// Both production web hosts refuse pages while closed.
+		for (const host of ["http://chat.crowder.cloud", "http://chat.crowdersoup.com"]) {
+			r = await mf.dispatchFetch(host + "/");
+			assert.equal(r.status, 503);
+			assert.equal(r.headers.get("retry-after"), "60");
+			r = await mf.dispatchFetch(host + "/_app/immutable/entry/app.js");
+			assert.equal(r.status, 503);
+			assert.equal(r.headers.get("retry-after"), "60");
+		}
+		// Finalize then public pages/APIs answer normally.
+		r = await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+		assert.equal(r.status, 200, r.text);
+		r = await loadCall(call, "/api/_load/status", {});
+		assert.equal(r.status, 200, r.text);
+		assert.deepEqual(r.json, { finalized: true });
+		r = await call("GET", "/api/me");
+		assert.equal(r.status, 401, r.text);
+		r = await call("GET", "/");
+		assert.equal(r.status, 200, r.text);
+		r = await call("GET", "/login/");
+		assert.equal(r.status, 200, r.text);
+		r = await call("GET", "/files/not-a-token");
+		assert.equal(r.status, 404, r.text);
+		r = await call("GET", "/api/events");
+		assert.equal(r.status, 401, r.text);
+		r = await mf.dispatchFetch("http://chat.crowder.cloud/");
+		assert.equal(r.status, 200);
 	} finally { await mf.dispose(); }
 });
 

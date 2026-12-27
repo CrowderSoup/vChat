@@ -423,6 +423,11 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         let action = Core_text_at(v, "action") ?? ""
         return Core_cron_route(action, now_s, now_sec, now_ms, rid, fault, origin, body)?
     }
+    if path == "/api/_load/status" {
+        if method != "POST" && method != "GET" { return Core_405("GET, POST") }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
+        return Core_call("ops_read_import_status", base_args, origin, now_ms)?
+    }
     if path == "/api/_load/step" || path == "/api/_load/email-link" {
         if method != "POST" { return Core_405("POST") }
         if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
