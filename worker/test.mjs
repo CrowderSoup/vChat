@@ -49,6 +49,7 @@ async function start({ persist, outbound, envExtra } = {}) {
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
 						"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
+						"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
 						"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
 						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
@@ -2637,6 +2638,96 @@ section("sign-in with OIDC, /link approval, session, logout and CSRF", async () 
 		assert.equal(r.headers.get("location"), "/login/");
 		r = await call("GET", "/link", undefined, { headers: { cookie: `sessionid=${session}` } });
 		assert.equal(r.status, 302);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+section("WEB-1 browser origins serve old/new builds with CSP, cache, probe and notice", async () => {
+	const { mf } = await start({
+		envExtra: {
+			WEB_OLD_ORIGIN: "http://chat.crowdersoup.com", WEB_NEW_ORIGIN: "http://chat.crowder.cloud",
+			VCHAT_OLD_API_ORIGIN: "https://vchat.crowdersoup.com", VCHAT_NEW_API_ORIGIN: "https://chat-api.crowder.cloud",
+		},
+	});
+	const hashScript = (html) => {
+		const m = html.match(/<script>([\s\S]*?)<\/script>/);
+		assert.ok(m, "inline script missing");
+		return crypto.createHash("sha256").update(m[1]).digest("base64");
+	};
+	const expectHeaders = (res, cspPart) => {
+		const csp = res.headers.get("content-security-policy") ?? "";
+		assert.ok(csp.includes(cspPart), csp);
+		assert.ok(csp.startsWith("default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-"), csp);
+		assert.ok(csp.includes("worker-src 'self'") && csp.includes("frame-ancestors 'none'"), csp);
+		assert.equal(res.headers.get("strict-transport-security"), "max-age=31536000");
+		assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+		assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+		assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
+		assert.equal(res.headers.get("cross-origin-resource-policy"), "same-origin");
+		assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()");
+	};
+	try {
+		// New origin: the build for the new API, exact CSP and nginx headers.
+		let res = await mf.dispatchFetch("http://chat.crowder.cloud/");
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
+		assert.equal(res.headers.get("cache-control"), "no-cache");
+		const newHtml = await res.text();
+		const newCsp = res.headers.get("content-security-policy");
+		assert.ok(newCsp.includes(`'sha256-${hashScript(newHtml)}'`), newCsp);
+		expectHeaders(res, "connect-src 'self' https://chat-api.crowder.cloud");
+		assert.ok(!newCsp.includes("vchat.crowdersoup.com") && !newCsp.includes("digitaloceanspaces"));
+		// Old origin: old build, old API CSP, read-only probe and notice wrapper.
+		res = await mf.dispatchFetch("http://chat.crowdersoup.com/");
+		assert.equal(res.status, 200);
+		const oldHtml = await res.text();
+		const oldCsp = res.headers.get("content-security-policy");
+		assert.ok(oldCsp.includes(`'sha256-${hashScript(oldHtml)}'`), oldCsp);
+		expectHeaders(res, "connect-src 'self' https://vchat.crowdersoup.com");
+		assert.ok(!oldCsp.includes("chat-api.crowder.cloud"));
+		assert.notEqual(oldHtml, newHtml);
+		assert.ok(oldHtml.includes('data-vchat-new-origin="http://chat.crowder.cloud"'));
+		assert.ok(oldHtml.includes("indexedDB.databases") && oldHtml.includes("getDirectory") && oldHtml.includes("readonly"));
+		assert.ok(oldHtml.includes("location.replace") && oldHtml.includes("vchat-moved-notice"));
+		assert.ok(!/deleteFiles|removeEntry|indexedDB\.deleteDatabase/.test(oldHtml), "probe must not delete anything");
+		// Assets at both origins with cache rules and exact wasm bytes.
+		res = await mf.dispatchFetch("http://chat.crowder.cloud/manifest.json");
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("content-type"), "application/json");
+		assert.equal(res.headers.get("cache-control"), "no-cache");
+		assert.equal((await res.json()).name, "vChat");
+		res = await mf.dispatchFetch("http://chat.crowdersoup.com/icon.png");
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("content-type"), "image/png");
+		assert.equal((await res.arrayBuffer()).byteLength, 3478);
+		const wasmPath = "/_app/immutable/workers/assets/vchat_web_bg-CkDx3M_Y.wasm";
+		res = await mf.dispatchFetch("http://chat.crowder.cloud" + wasmPath);
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("content-type"), "application/wasm");
+		assert.equal(res.headers.get("cache-control"), "public, max-age=31536000, immutable");
+		const wasm = new Uint8Array(await res.arrayBuffer());
+		assert.deepEqual([...wasm.subarray(0, 4)], [0, 97, 115, 109]);
+		assert.equal(wasm.length, 4307448);
+		res = await mf.dispatchFetch("http://chat.crowdersoup.com" + wasmPath);
+		assert.equal(res.status, 200);
+		assert.equal((await res.arrayBuffer()).byteLength, 4307448);
+		const jsPath = "/_app/immutable/entry/start.DVy9JsA_.js";
+		res = await mf.dispatchFetch("http://chat.crowder.cloud" + jsPath);
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("content-type"), "text/javascript; charset=utf-8");
+		assert.ok((res.headers.get("cache-control") ?? "").includes("immutable"));
+		// healthz at both, cache headers, 404 and HEAD.
+		for (const host of ["http://chat.crowder.cloud", "http://chat.crowdersoup.com"]) {
+			res = await mf.dispatchFetch(host + "/healthz");
+			assert.equal(res.status, 200);
+			assert.equal(await res.text(), "ok");
+			assert.equal(res.headers.get("content-type"), "text/plain");
+			res = await mf.dispatchFetch(host + "/nope");
+			assert.equal(res.status, 404);
+		}
+		res = await mf.dispatchFetch("http://chat.crowder.cloud/", { method: "HEAD" });
+		assert.equal(res.status, 200);
+		assert.equal(await res.text(), "");
 	} finally { await mf.dispose(); }
 });
 

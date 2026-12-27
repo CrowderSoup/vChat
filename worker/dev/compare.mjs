@@ -41,6 +41,7 @@ async function start() {
 					modules: {
 						"worker.js": { type: "esm", contents: rootJs },
 						"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
+						"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },
 						"edge/retry.mjs": { type: "esm", contents: read("edge/retry.mjs") },
 						"edge/sha256.mjs": { type: "esm", contents: read("edge/sha256.mjs") },
 						"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },

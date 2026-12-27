@@ -26,6 +26,8 @@ export default defineConfig({
 			VCHAT_OLD_API_ORIGIN: bindings.text(process.env.VCHAT_OLD_API_ORIGIN ?? "https://vchat.crowdersoup.com"),
 			VCHAT_NEW_API_ORIGIN: bindings.text(process.env.VCHAT_NEW_API_ORIGIN ?? "https://chat-api.crowder.cloud"),
 			WEB_ORIGINS: bindings.text(process.env.WEB_ORIGINS ?? "https://chat.crowdersoup.com,https://chat.crowder.cloud"),
+			WEB_OLD_ORIGIN: bindings.text(process.env.VCHAT_WEB_OLD_ORIGIN ?? "https://chat.crowdersoup.com"),
+			WEB_NEW_ORIGIN: bindings.text(process.env.VCHAT_WEB_NEW_ORIGIN ?? "https://chat.crowder.cloud"),
 			OIDC_ISSUER: bindings.text(process.env.OIDC_ISSUER ?? process.env.POCKET_ID_URL ?? ""),
 			OIDC_CLIENT_ID: bindings.text(process.env.OIDC_CLIENT_ID ?? process.env.POCKET_ID_CLIENT_ID ?? ""),
 			OIDC_CLIENT_SECRET: bindings.secret(),

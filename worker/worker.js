@@ -321,9 +321,105 @@ async function handleDirectRelease(request, env, ctx, url) {
 	return new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 }
 
+
+function webOrigin(env, which) {
+	if (which === "old") return (env.WEB_OLD_ORIGIN || "https://chat.crowdersoup.com").replace(/\/$/, "");
+	return (env.WEB_NEW_ORIGIN || "https://chat.crowder.cloud").replace(/\/$/, "");
+}
+function originHost(origin) {
+	try { return new URL(origin).hostname; } catch { return ""; }
+}
+async function gunzipBase64(b64) {
+	const bin = atob(b64);
+	const bytes = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function serveWebApp(request, env, url, isOld) {
+	const mod = await import("./web_assets.mjs");
+	const assets = mod.default;
+	const oldOrigin = webOrigin(env, "old");
+	const newOrigin = webOrigin(env, "new");
+	const csp = (isOld ? assets.oldCsp : assets.newCsp)
+		.replace("https://vchat.crowdersoup.com", (env.VCHAT_OLD_API_ORIGIN || "https://vchat.crowdersoup.com").replace(/\/$/, ""))
+		.replace("https://chat-api.crowder.cloud", (env.VCHAT_NEW_API_ORIGIN || "https://chat-api.crowder.cloud").replace(/\/$/, ""));
+	const baseHeaders = () => {
+		const h = new Headers();
+		h.set("content-security-policy", csp);
+		h.set("strict-transport-security", "max-age=31536000");
+		h.set("x-content-type-options", "nosniff");
+		h.set("referrer-policy", "no-referrer");
+		h.set("cross-origin-opener-policy", "same-origin");
+		h.set("cross-origin-resource-policy", "same-origin");
+		h.set("permissions-policy", "camera=(), microphone=(), geolocation=()");
+		return h;
+	};
+	if (url.pathname === "/healthz") {
+		const h = baseHeaders();
+		h.set("content-type", "text/plain");
+		h.set("cache-control", "no-cache");
+		return new Response(request.method === "HEAD" ? null : "ok", { status: 200, headers: h });
+	}
+	if (request.method !== "GET" && request.method !== "HEAD") {
+		const h = baseHeaders();
+		h.set("allow", "GET, HEAD");
+		h.set("content-type", "text/plain; charset=utf-8");
+		return new Response("Method Not Allowed\n", { status: 405, headers: h });
+	}
+	let rel = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+	if (rel === "") rel = "index.html";
+	let asset = null;
+	let lookupRel = rel;
+	const getAsset = (name) => {
+		if (isOld && name === "index.html") return { html: assets.oldIndex.replaceAll("__VCHAT_NEW_ORIGIN__", newOrigin.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")), type: "text/html; charset=utf-8" };
+		if (!isOld && name === "index.html") return { html: assets.newIndex, type: "text/html; charset=utf-8" };
+		if (Object.prototype.hasOwnProperty.call(assets.files, name)) return { asset: assets.files[name] };
+		const own = isOld ? assets.oldFiles : assets.newFiles;
+		if (Object.prototype.hasOwnProperty.call(own, name)) return { asset: own[name] };
+		return null;
+	};
+	let found = getAsset(lookupRel);
+	if (!found && !lookupRel.endsWith("/")) {
+		const alt = getAsset(lookupRel + "/index.html");
+		if (alt) { found = alt; lookupRel = lookupRel + "/index.html"; }
+	}
+	if (!found && lookupRel.endsWith("/")) found = getAsset(lookupRel + "index.html");
+	if (!found) {
+		const h = baseHeaders();
+		h.set("content-type", "text/plain; charset=utf-8");
+		h.set("cache-control", "no-cache");
+		return new Response("Not Found\n", { status: 404, headers: h });
+	}
+	const h = baseHeaders();
+	h.set("cache-control", lookupRel.startsWith("_app/immutable/") ? "public, max-age=31536000, immutable" : "no-cache");
+	let body;
+	if (found.html !== undefined) {
+		h.set("content-type", found.type);
+		body = new TextEncoder().encode(found.html);
+		h.set("content-length", String(body.length));
+		return new Response(request.method === "HEAD" ? null : body, { status: 200, headers: h });
+	}
+	const a = found.asset;
+	h.set("content-type", a.type);
+	h.set("content-length", String(a.size));
+	if (request.method === "HEAD") return new Response(null, { status: 200, headers: h });
+	body = await gunzipBase64(a.gz);
+	return new Response(body, { status: 200, headers: h });
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		const oldHost = originHost(webOrigin(env, "old"));
+		const newHost = originHost(webOrigin(env, "new"));
+		if (oldHost && (url.hostname === oldHost || url.hostname === newHost)) {
+			try {
+				return await serveWebApp(request, env, url, url.hostname === oldHost);
+			} catch (error) {
+				return new Response("Internal Server Error\n", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
+			}
+		}
 		if (url.pathname === "/healthz") {
 			return new Response("ok", { status: 200, headers: { "content-type": "text/plain" } });
 		}
