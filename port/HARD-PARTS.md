@@ -20,6 +20,16 @@ imported.
   @artery.binding("STORE") pub service Store` (binding/class naming to be finalised with the common
   package). All route SQL work is a typed `Store` operation marked `@artery.atomic`:
   reads/checks/writes/change rows together, no external calls inside.
+* **Request ids and stored receipts (server-internal retry, RULES Storage):** the Worker generates
+  a random request id for every request that writes and passes it to the atomic operation. In the
+  same transaction the operation stores `receipts(id, answer, created_at)` with its writes; if it
+  sees the same id again it returns the stored answer without redoing the work. The Worker retries
+  the same id a few times when the object call fails (a deploy/restart/overload can fail after the
+  work was kept); receipts older than one day are pruned. This protects only Worker→object call
+  loss. A client repeating a request gets a new request id and today's client-visible behavior
+  (B1/B2/B3, BUGS 9 gap). Test by failing after the object committed for commit, message, claim and
+  login poll (do not auto-retry non-idempotent client calls differently; Worker retry uses the same
+  id).
 * One object name, e.g. `Store.named("global")`/fixed id. TheWorker's `Store` stub calls are the
   only writer; `@artery.atomic` transactions are single-threaded SQLite transactions that commit or
   roll back whole (including SQL, KV, and `sqlite_sequence` updates; a caught SQL error rolls back
@@ -52,22 +62,27 @@ atomic operation. A second commit at an old epoch never inserts envelopes or adv
 numbers.
 
 **Comparison with today's Django (`server/apps/mls/views.py`):** today's group row
-`select_for_update` (`_locked_group`, lines 351-356) already serializes commit/message/leave per
-group, checks epoch in the same transaction, and inserts envelopes with a global Postgres sequence
-ordered by id (`views.py:403-435,454-476,490-494`). That ordering guarantee is preserved. **Today
-has gaps:** (1) a commit response lost after the server committed is unrecoverable for the sender —
-the sender is excluded from commit envelopes (`views.py:412-416`), its retry gets 409, and it has no
-API to read the group epoch, so sync never teaches it that its commit was accepted; other devices'
-later messages at the new epoch cannot be decrypted by it. (2) A message response lost after commit
-and retried with the same `message_id` is accepted again (`views.py:461-474`); a second family of
-envelopes is inserted (the Delivery record is reused by unique `(group, message_id)`), so recipients
-process duplicate MLS messages/ratchet entries. (3) `Device.revoke` saves the device and only then
-sends the signal that updates Delivery waiting lists in a separate transaction
-(`devices/models.py:104-109`, `mls/delivery.py:115-119`), so a concurrent message can race
-departure/waiting state. The port does not fix (1)/(2) without owner approval (changes API/idempotency),
-but makes revoke one atomic transaction and removes the cross-store read/commit races. Fixing (1)
-would require a self-echo/idempotent receipt or an epoch query; fixing (2) requires message-id
-deduplication. Both are listed in IDEAS and ordering tests state today's expected repeat behavior.
+`select_for_update` (`_locked_group`, lines 351-356) serializes commit/message/leave per group and
+checks epoch in the same transaction, and envelopes get global Postgres sequence ids
+(`views.py:412-420,462-474,490-494`). **Today has a real ordering gap across groups (BUGS 9): a
+device has one cursor for all groups; two groups insert under different row locks, so a lower
+uncommitted envelope id (10) can become visible after a higher committed id (11). A device syncs
+11, advances cursor to 11, acks up_to=11, and 10 is never delivered (and later deleted); if 10 was
+a commit that group is broken for the device.** The one-object design removes this by serializing
+all writes and allocating ids in the same SQLite transaction as the writes; test A9 in TESTS.md.
+Other gaps: (1) a commit response lost after commit is worse than "stuck until repair": on any
+error other than 409, `vchat-core` clears its pending commit (`client.rs` `add_to_group` 604-634,
+`remove_members` 906-953, `update_keys` 1505-1535, `new_group` 582-584), so the device can never
+follow that group again; the sender is excluded from commit envelopes (`views.py:412-416`) and has
+no epoch API. A client fix (keep pending commit, resend identical bytes, server answers 200 to the
+identical commit from the same sender) is in IDEAS item 15 and needs approval. (2) A message
+response lost after commit and retried with the same `message_id` is accepted again
+(`views.py:461-474`): a second envelope family is inserted (Delivery reused by unique
+`(group, message_id)`), so recipients process duplicate MLS data. (3) `Device.revoke` saves then
+updates waiting in a separate transaction (`devices/models.py:104-109`,
+`mls/delivery.py:115-119`), racing concurrent messages. The port makes revoke one atomic
+transaction and removes cross-store read/commit races, while client-visible repeats stay as today
+(new request id per client request).
 
 ### `POST /api/groups/messages` — one `@artery.atomic` operation
 
@@ -119,12 +134,14 @@ row); insert `work_outbox` wake rows for members except sender + added devices. 
 
 **Repeats/lost answer:** exactly one commit can be accepted at epoch N (single transaction/SQLite
 serialization; second concurrent commit reads N+1 -> 409 with no writes and no ids consumed). If the
-200 is lost, retrying the same request now gets 409 `{"error":"stale epoch","epoch":N+1}`; note the
-sender is not sent its own commit envelope (today's gap above), so unless another member's sync or a
-repair exists the sender may be stuck until protocol repair/owner-approved fix. Recovery for
-*recipients* is complete: their commit/welcome envelopes are committed in the same transaction and
-will be seen on sync; any lost wake is repaired by the work row. Failed/trapped operation rolls back
-epoch, memberships, envelopes, deliveries, work and sequence ids.
+**Worker→object** call fails after commit, the Worker retries the same request id and gets the stored
+200 from `receipts`; no second commit. If the **client** loses the HTTP 200 and repeats with a new
+request id, it gets 409 `{"error":"stale epoch","epoch":N+1}`; today's client on a non-409 error
+clears its pending commit and cannot follow the group again (BUGS/IDEAS 15). The port's internal
+receipt protection does not change that client-visible repeat until the client fix is approved.
+Recovery for *recipients* is complete: their commit/welcome envelopes are committed in the same
+transaction and seen on sync; failed/trapped operations roll back epoch, memberships, envelopes,
+deliveries, work and sequence ids.
 
 ### `POST /api/groups/leave` — one `@artery.atomic` operation
 

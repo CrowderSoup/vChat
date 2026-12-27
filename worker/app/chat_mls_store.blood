@@ -1,0 +1,305 @@
+/// Groups, commits, messages, leave, sync, ack, delivered, typing.
+namespace vchat
+
+pub fn Mls_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let a = Core_auth(o, args)?
+    if !a.ok { return Core_unauthorized() }
+    if op == "create_group" { return Mls_create_group(o, args, a)? }
+    if op == "commit" { return Mls_commit(o, args, a)? }
+    if op == "message" { return Mls_message(o, args, a)? }
+    if op == "leave" { return Mls_leave(o, args, a)? }
+    if op == "sync" { return Mls_sync(o, args, a)? }
+    if op == "ack" { return Mls_ack(o, args, a)? }
+    if op == "delivered" { return Mls_delivered(o, args, a)? }
+    if op == "typing" { return Mls_typing(o, args, a)? }
+    if op == "events_hello" { return Core_ok("{\"ok\":true}") }
+    Core_json_err(404, "not found")
+}
+
+pub fn Mls_group_id(v: std.json.Value) -> (bool, str, str) {
+    let (ok, err, bytes) = Core_bytes_field(v, "group_id", 64)
+    if !ok { return (false, err, "") }
+    (true, "", Core_b64(bytes))
+}
+
+pub fn Mls_parse_list(v: std.json.Value, key: str) -> (bool, bool, Vec<std.json.Value>) {
+    match Core_value_at(v, key) {
+        .None => (true, false, []),
+        .Some(.Null) => (true, false, []),
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            (true, false, out)
+        },
+        .Some(.Str { value }) => if value.len() == 0 { (true, false, []) } else { (true, true, []) },
+        .Some(.Bool { value }) => if value { (true, true, []) } else { (true, false, []) },
+        .Some(.Number { value }) => if value.text == "0" { (true, false, []) } else { (true, true, []) },
+        .Some(.Object { .. }) => (true, true, []),
+    }
+}
+
+pub fn Mls_create_group(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (okg, errg, gid) = Mls_group_id(v)
+    if !okg { return Core_bad(errg) }
+    let existing = o.sql("SELECT id FROM mls_group WHERE id = ? LIMIT 1", [Core_t(gid.clone())])?
+    if existing.len() > 0 { return Core_json_err(409, "group exists") }
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("INSERT INTO mls_group (id, epoch, created_by_id, created_at) VALUES (?, 0, ?, ?)", [Core_t(gid.clone()), Core_t(a.device_id.clone()), Core_t(now_s)])?
+    let _ = o.exec("INSERT INTO mls_groupmember (group_id, device_id) VALUES (?, ?)", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?
+    Core_fault_at(args, "mid")?
+    Core_env(201, "{\"group_id\":${Core_quote(gid)},\"epoch\":0}")
+}
+
+pub fn Mls_locked_group(o: artery.Durable, gid: str, device_id: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT 1 AS ok FROM mls_group g JOIN mls_groupmember gm ON gm.group_id = g.id WHERE g.id = ? AND gm.device_id = ? LIMIT 1", [Core_t(gid), Core_t(device_id)])?
+    rows.len() > 0
+}
+
+pub fn Mls_leave(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let Some(gid) = Core_text_at(v, "group_id") else { return Core_ok("{\"status\":\"left\"}") }
+    if !Core_valid_uuid(gid.clone()) && gid.len() == 0 { return Core_ok("{\"status\":\"left\"}") }
+    if !Mls_locked_group(o, gid.clone(), a.device_id.clone())? { return Core_ok("{\"status\":\"left\"}") }
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("DELETE FROM mls_groupmember WHERE group_id = ? AND device_id = ?", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?
+    let _ = o.exec("DELETE FROM mls_envelope WHERE group_id = ? AND recipient_id = ?", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?
+    Core_departed(o, a.user_id, [gid.clone()], now_s.clone())?
+    let left = o.sql("SELECT count(*) AS n FROM mls_groupmember WHERE group_id = ?", [Core_t(gid.clone())])?
+    if left.len() > 0 && left[0].int("n") == 0 {
+        let _ = o.exec("DELETE FROM mls_envelope WHERE group_id = ?", [Core_t(gid.clone())])?
+        let _ = o.exec("DELETE FROM mls_delivery WHERE group_id = ?", [Core_t(gid.clone())])?
+        let _ = o.exec("DELETE FROM mls_groupmember WHERE group_id = ?", [Core_t(gid.clone())])?
+        let _ = o.exec("DELETE FROM mls_group WHERE id = ?", [Core_t(gid.clone())])?
+    }
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"status\":\"left\"}")
+}
+
+pub fn Mls_commit(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (okg, errg, gid) = Mls_group_id(v)
+    if !okg { return Core_bad(errg) }
+    let (oke, erre, epoch) = Core_int_field(v, "epoch")
+    if !oke { return Core_bad(erre) }
+    let (okc, errc, commit_bytes) = Core_bytes_field(v, "commit", 262144)
+    if !okc { return Core_bad(errc) }
+    let (_, bad_add, add_items) = Mls_parse_list(v, "add_devices")
+    let (_, bad_rem, rem_items) = Mls_parse_list(v, "remove_devices")
+    if bad_add || bad_rem { return Core_bad("add_devices and remove_devices are lists") }
+    let welcome_bytes: Vec<u8> = if add_items.len() > 0 {
+        let (okw, errw, wb) = Core_bytes_field(v, "welcome", 262144)
+        if !okw { return Core_bad(errw) }
+        wb
+    } else { [] }
+    let group_rows = o.sql("SELECT epoch FROM mls_group WHERE id = ? LIMIT 1", [Core_t(gid.clone())])?
+    if group_rows.len() == 0 || !Mls_locked_group(o, gid.clone(), a.device_id.clone())? {
+        return Core_json_err(404, "not found")
+    }
+    let cur = group_rows[0].int("epoch")
+    if epoch != cur { return Core_env(409, "{\"error\":\"stale epoch\",\"epoch\":$cur}") }
+    // validate add/remove devices
+    let add_ids: Vec<str> = []
+    for x in add_items {
+        let .Str { value } = x else { return Core_bad("add_devices are device ids") }
+        let Some(id) = Core_id_from_path(value) else { return Core_bad("add_devices are device ids") }
+        if !add_ids.contains(id.clone()) { add_ids.push(id) }
+    }
+    for id in add_ids {
+        let found = o.sql("SELECT id FROM devices_device WHERE id = ? AND revoked_at IS NULL LIMIT 1", [Core_t(id.clone())])?
+        if found.len() == 0 { return Core_bad("unknown device in add_devices") }
+    }
+    let rem_ids: Vec<str> = []
+    for x in rem_items {
+        let .Str { value } = x else { return Core_bad("remove_devices are device ids") }
+        let Some(id) = Core_id_from_path(value) else { return Core_bad("remove_devices are device ids") }
+        if !rem_ids.contains(id.clone()) { rem_ids.push(id) }
+    }
+    let now_s = Core_arg_text(args, "now")
+    let new_epoch = cur + 1
+    // commit envelopes to current members except sender (including revoked member devices, like Django)
+    let members = o.sql("SELECT gm.device_id, d.user_id FROM mls_groupmember gm JOIN devices_device d ON d.id = gm.device_id WHERE gm.group_id = ? ORDER BY gm.device_id", [Core_t(gid.clone())])?
+    let wake_ids: Vec<str> = []
+    for m in members {
+        let did = m.text("device_id")
+        if did != a.device_id {
+            let _ = o.exec("INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (?, ?, 'commit', ?, ?, ?, NULL, ?)", [Core_t(did.clone()), Core_t(gid.clone()), Core_i(epoch), Core_t(a.device_id.clone()), Core_b(commit_bytes.clone()), Core_t(now_s.clone())])?
+            wake_ids.push(did.clone())
+        }
+    }
+    // welcomes for added devices
+    for did in add_ids.clone() {
+        let _ = o.exec("INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (?, ?, 'welcome', ?, ?, ?, NULL, ?)", [Core_t(did.clone()), Core_t(gid.clone()), Core_i(new_epoch), Core_t(a.device_id.clone()), Core_b(welcome_bytes.clone()), Core_t(now_s.clone())])?
+        let _ = o.exec("INSERT OR IGNORE INTO mls_groupmember (group_id, device_id) VALUES (?, ?)", [Core_t(gid.clone()), Core_t(did.clone())])?
+        wake_ids.push(did.clone())
+    }
+    Core_fault_at(args, "mid")?
+    if rem_ids.len() > 0 {
+        let gone_users: Vec<i64> = []
+        for m in members.clone() {
+            let did = m.text("device_id")
+            if did != a.device_id && rem_ids.contains(did.clone()) {
+                let _ = o.exec("DELETE FROM mls_groupmember WHERE group_id = ? AND device_id = ?", [Core_t(gid.clone()), Core_t(did)])?
+                let uid = m.int("user_id")
+                if !gone_users.contains(uid) { gone_users.push(uid) }
+            }
+        }
+        for uid in gone_users {
+            Core_departed(o, uid, [gid.clone()], now_s.clone())?
+        }
+    }
+    let _ = o.exec("UPDATE mls_group SET epoch = ? WHERE id = ?", [Core_i(new_epoch), Core_t(gid.clone())])?
+    Core_wake(o, wake_ids, now_s.clone())?
+    Core_ok("{\"epoch\":$new_epoch}")
+}
+
+pub fn Mls_message(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (okg, errg, gid) = Mls_group_id(v)
+    if !okg { return Core_bad(errg) }
+    let (oke, erre, epoch) = Core_int_field(v, "epoch")
+    if !oke { return Core_bad(erre) }
+    let (okd, errd, data) = Core_bytes_field(v, "data", 262144)
+    if !okd { return Core_bad(errd) }
+    let mid: Option<str> = match Core_value_at(v, "message_id") {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => {
+            if !Core_valid_message_id(value) { return Core_bad("message_id is up to 64 letters, digits and dashes") }
+            .Some(value.clone())
+        },
+        _ => return Core_bad("message_id is up to 64 letters, digits and dashes"),
+    }
+    let group_rows = o.sql("SELECT epoch FROM mls_group WHERE id = ? LIMIT 1", [Core_t(gid.clone())])?
+    if group_rows.len() == 0 || !Mls_locked_group(o, gid.clone(), a.device_id.clone())? {
+        return Core_json_err(404, "not found")
+    }
+    let cur = group_rows[0].int("epoch")
+    if epoch != cur { return Core_env(409, "{\"error\":\"stale epoch\",\"epoch\":$cur}") }
+    let now_s = Core_arg_text(args, "now")
+    let recipients = o.sql("SELECT d.id, d.user_id, d.revoked_at FROM devices_device d JOIN mls_groupmember gm ON gm.device_id = d.id WHERE gm.group_id = ? AND d.id != ? ORDER BY d.id", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?
+    let delivery_id: Option<i64> = if mid is .Some(message_id) {
+        let others_raw: Vec<i64> = []
+        for r in recipients.clone() {
+            if r.text("id") != a.device_id && r.int("user_id") != a.user_id && r.is_null("revoked_at") {
+                others_raw.push(r.int("user_id"))
+            }
+        }
+        let others = Core_sorted_unique_ints(others_raw)
+        if others.len() == 0 { .None } else {
+            let exist = o.sql("SELECT id, sender_id FROM mls_delivery WHERE group_id = ? AND message_id = ? LIMIT 1", [Core_t(gid.clone()), Core_t(message_id.clone())])?
+            if exist.len() > 0 {
+                if exist[0].int("sender_id") == a.user_id { .Some(exist[0].int("id")) } else { .None }
+            } else {
+                let run = o.exec("INSERT INTO mls_delivery (group_id, message_id, sender_id, waiting, reached, delivered_at, created_at) VALUES (?, ?, ?, ?, 0, NULL, ?)", [Core_t(gid.clone()), Core_t(message_id.clone()), Core_i(a.user_id), Core_t(Core_json_int_list(others)), Core_t(now_s.clone())])?
+                .Some(run.last_row_id)
+            }
+        }
+    } else { .None }
+    let wake_ids: Vec<str> = []
+    for r in recipients {
+        let did = r.text("id")
+        let linked: Option<i64> = if r.int("user_id") != a.user_id { delivery_id } else { .None }
+        let _ = o.exec("INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at) VALUES (?, ?, 'application', ?, ?, ?, ?, ?)", [Core_t(did.clone()), Core_t(gid.clone()), Core_i(epoch), Core_t(a.device_id.clone()), Core_b(data.clone()), Core_opt_int_val(linked), Core_t(now_s.clone())])?
+        wake_ids.push(did.clone())
+    }
+    Core_fault_at(args, "mid")?
+    Core_wake(o, wake_ids, now_s.clone())?
+    Core_ok("{\"status\":\"sent\"}")
+}
+
+pub fn Mls_parse_after(raw: str) -> i64 {
+    let s = Core_trim(raw)
+    if s.len() == 0 { return 0 }
+    let n: i64 = (try std.num.parse_i64(s)).ok() ?? 0
+    if n < 0 { 0 } else { n }
+}
+
+pub fn Mls_sync(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let after = Mls_parse_after(Core_arg_text(args, "after"))
+    let rows = o.sql("SELECT e.id, e.group_id, e.kind, e.epoch, e.sender_id, e.data, u.username FROM mls_envelope e LEFT JOIN devices_device d ON d.id = e.sender_id LEFT JOIN accounts u ON u.id = d.user_id WHERE e.recipient_id = ? AND e.id > ? ORDER BY e.id ASC LIMIT 100", [Core_t(a.device_id.clone()), Core_i(after)])?
+    let parts: Vec<str> = []
+    for r in rows {
+        let sender_device = Core_row_opt_text(r, "sender_id")
+        let handle = Core_row_opt_text(r, "username")
+        let data = Core_row_blob(r, "data") ?? []
+        parts.push("{\"id\":${r.int("id")},\"group_id\":${Core_quote(r.text("group_id"))},\"kind\":${Core_quote(r.text("kind"))},\"epoch\":${r.int("epoch")},\"sender_handle\":${Core_quote(handle)},\"sender_device\":${Core_quote(sender_device)},\"data\":${Core_quote(Core_b64(data))}}")
+    }
+    Core_ok("{\"envelopes\":[${std.text.join(parts, ",")}]}")
+}
+
+pub fn Mls_ack(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (oku, erru, up_to) = Core_int_field(v, "up_to")
+    if !oku { return Core_bad(erru) }
+    let now_s = Core_arg_text(args, "now")
+    let rows = o.sql("SELECT DISTINCT d.id FROM mls_envelope e JOIN mls_delivery d ON d.id = e.delivery_id WHERE e.recipient_id = ? AND e.id <= ? AND d.delivered_at IS NULL ORDER BY d.id", [Core_t(a.device_id.clone()), Core_i(up_to)])?
+    for r in rows {
+        let _ = Core_delivery_cross_off(o, r.int("id"), a.user_id, true, now_s.clone())?
+    }
+    let run = o.exec("DELETE FROM mls_envelope WHERE recipient_id = ? AND id <= ?", [Core_t(a.device_id.clone()), Core_i(up_to)])?
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"deleted\":${run.changes}}")
+}
+
+pub fn Mls_delivered(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let ids: Vec<str> = []
+    match Core_value_at(v, "ids") {
+        .None => {},
+        .Some(.Null) => {},
+        .Some(.List { items }) => {
+            if items.len() > 500 { return Core_bad("ids: up to 500 message ids") }
+            for i in 0..items.len() {
+                let x = items[i].clone()
+                let .Str { value } = x else { return Core_bad("ids: up to 500 message ids") }
+                if !Core_valid_message_id(value) { return Core_bad("ids: up to 500 message ids") }
+                ids.push(value.clone())
+            }
+        },
+        .Some(.Str { value }) => if value.len() > 0 { return Core_bad("ids: up to 500 message ids") },
+        .Some(.Bool { value }) => if value { return Core_bad("ids: up to 500 message ids") },
+        .Some(.Number { value }) => if value.text != "0" { return Core_bad("ids: up to 500 message ids") },
+        .Some(.Object { .. }) => return Core_bad("ids: up to 500 message ids"),
+    }
+    let rows = o.sql("SELECT DISTINCT dl.message_id FROM mls_delivery dl JOIN mls_groupmember gm ON gm.group_id = dl.group_id AND gm.device_id = ? WHERE dl.sender_id = ? AND dl.delivered_at IS NOT NULL", [Core_t(a.device_id.clone()), Core_i(a.user_id)])?
+    let found: Vec<str> = []
+    for r in rows {
+        let m = r.text("message_id")
+        if ids.contains(m.clone()) && !found.contains(m.clone()) { found.push(m) }
+    }
+    for i in 1..found.len() {
+        let cur = found[i].clone()
+        let jj: i64 = i.to_i64() - 1
+        let mut_j: i64 = jj
+        while mut_j >= 0 && found[mut_j.to_u64()] > cur {
+            found[(mut_j + 1).to_u64()] = found[mut_j.to_u64()].clone()
+            mut_j -= 1
+        }
+        found[(mut_j + 1).to_u64()] = cur
+    }
+    Core_ok("{\"delivered\":${Core_json_str_list(found)}}")
+}
+
+pub fn Mls_typing(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (okg, errg, gid) = Mls_group_id(v)
+    if !okg { return Core_bad(errg) }
+    let member = o.sql("SELECT 1 AS ok FROM mls_groupmember WHERE group_id = ? AND device_id = ? LIMIT 1", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?
+    if member.len() == 0 { return Core_json_err(404, "not found") }
+    let now_ms = Core_arg_i64(args, "now_sec") * 1000
+    let rows = o.sql("SELECT last_ms FROM typing_rate WHERE device_id = ? AND group_id = ? LIMIT 1", [Core_t(a.device_id.clone()), Core_t(gid.clone())])?
+    if rows.len() > 0 && now_ms - rows[0].int("last_ms") < 3000 {
+        return Core_ok("{\"status\":\"ok\"}")
+    }
+    let _ = o.exec("INSERT INTO typing_rate (device_id, group_id, last_ms) VALUES (?, ?, ?) ON CONFLICT(device_id, group_id) DO UPDATE SET last_ms = excluded.last_ms", [Core_t(a.device_id.clone()), Core_t(gid.clone()), Core_i(now_ms)])?
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"status\":\"ok\"}")
+}

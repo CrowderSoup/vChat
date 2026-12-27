@@ -150,3 +150,40 @@ requires concurrency to show.
   scheduled Worker cron trigger.
 * **Right behaviour**: the port schedules a Worker Cron Trigger at 30 days (decided: pruning becomes a
   cron trigger; see HARD-PARTS §3 and SLICES); if an external job exists today, retire it at cutover.
+
+## 9. `GET /api/sync` + `POST /api/ack` can skip an uncommitted lower-id envelope forever across groups
+
+* **Where**: `server/apps/mls/views.py:351-356` (`_locked_group` locks only one group row),
+  `server/apps/mls/views.py:412-420,462-474` (envelopes inserted under that lock, ids from the
+  global sequence `mls_envelope.id`, `server/apps/mls/models.py:46-67`), `server/apps/mls/views.py:490-494`
+  (`sync` returns `id > after` ordered by id), `server/apps/mls/views.py:521-524` (`ack` deletes
+  `id <= up_to`). A device has **one** cursor for all groups (`core/crates/vchat-core/src/client.rs:1615-1635`).
+* **What happens**: two groups commit/message under different row locks at the same time.
+  Transaction A (group A) inserts an envelope and gets sequence id **10** but has not committed;
+  transaction B (group B) inserts an envelope and gets id **11** and commits. A device syncing in
+  between sees only envelope 11 (10 is uncommitted and invisible). `sync` returns 11, the device
+  advances its one cursor to 11 and calls `ack {up_to: 11}`. A's envelope 10 is still invisible to
+  that `ack` (`id <= 11` misses it); later A commits, so envelope 10 exists with id 10. Every future
+  `GET /api/sync?after=11` filters `id__gt 11` and skips 10 forever; the next ack (`up_to >= 11`)
+  deletes 10 without ever delivering it. If 10 was a **commit** for group A, the device never sees
+  it, stays at the old epoch, and group A is broken for that device (later messages fail to
+  decrypt/epoch mismatch). Today's per-group row lock does **not** protect global id/cursor order.
+* **How shown (reproduction with two overlapping Postgres transactions, read-only until run)**:
+  against Postgres with the migrated schema, open two connections with autocommit off (or two
+  threads): create groups A and B with recipient devices for one device D. Txn A: `BEGIN; SELECT ...
+  FROM mls_group WHERE id=A FOR UPDATE; INSERT INTO mls_envelope (...group A, recipient D...) RETURNING id`
+  (call it `idA`). Txn B (different group, no lock conflict): `BEGIN; INSERT INTO mls_envelope
+  (...group B, recipient D...) RETURNING id` -> `idB = idA + 1`; `COMMIT`. While A is uncommitted,
+  run the real API as D: `GET /api/sync?after=0` returns only envelope `idB`; call `POST /api/ack
+  {"up_to": idB}` (deletes nothing of A; records cursor `idB` locally in vchat-cli/device).
+  Now `COMMIT` txn A. `GET /api/sync?after=idB` returns `[]` although envelope `idA` exists;
+  `POST /api/ack {"up_to": idB}` deletes `idA` and returns `deleted: 1`; `SELECT id FROM mls_envelope`
+  is empty. A commit envelope for A was lost without any error to D. (The same happens with
+  `POST /api/groups/commit` and `/messages` in place of raw inserts; a real client's LOCAL cursor
+  advances on sync before ack.)
+* **Right behaviour**: no envelope with an id lower than another device has already seen may become
+  visible after the higher id was returned/acknowledged. The one SQLite Durable Object serializes
+  all group operations and allocates `mls_envelope.id` inside the same transaction as the writes, so
+  a lower id cannot be allocated-but-uncommitted while a higher id commits; the port must also keep
+  `ack`/sync serialized through that object. Test in `TESTS.md` (A9: cross-group interleaving with
+  concurrent writes + sync/ack barrier must never skip an id; compare old Django gap in BUGS 9).

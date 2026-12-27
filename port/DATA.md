@@ -200,6 +200,10 @@ CREATE TABLE work_outbox (
   created_at TEXT NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
   done_at TEXT, last_error TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE receipts (
+  id TEXT PRIMARY KEY, answer TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX receipts_created ON receipts(created_at);
 CREATE INDEX work_pending ON work_outbox(done_at, due_at_ms, id);
 CREATE TABLE typing_rate (
   device_id TEXT NOT NULL, group_id TEXT NOT NULL, last_ms INTEGER NOT NULL,

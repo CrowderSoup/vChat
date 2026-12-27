@@ -45,7 +45,7 @@ worker/
   app/package.blood        # Package { name: "vchat", deps: [Dep { name: "artery" }, Dep { name: "common" }] }
   app/app.blood            # one @derive(artery.Routes) App catch-all GET/POST/PUT/PATCH/DELETE
   app/routes.blood         # fixed chain calling the common routes/session hooks then <Prefix>_route
-  app/core_*.blood         # shared helpers (JSON/b64/errors/auth glue), prefix Core
+  app/core_*.blood         # shared helpers (JSON/b64/errors/auth glue/receipts), prefix Core
   app/store_*.blood        # the one @derive(artery.DurableObject) Store service + generic dispatch
   app/<prefix>_route.blood # route module for one slice (stubs created by Core)
   app/<prefix>_store.blood # Store operation dispatch helper for one slice
@@ -149,7 +149,8 @@ once available; made-up data only; no production, no browsers; one workerd at a 
   `app/package.blood`, `app/app.blood`, `app/routes.blood`, `app/core_*.blood`, `app/store_*.blood`
   (`Store` service: `write`/`read`/lifecycle generic dispatch + stubs for every prefix),
   `app/<prefix>_route.blood` + `app/<prefix>_store.blood` stubs, `dev/local.py`, `dev/check_core.py`.
-- Deliverables: Artery build/test; `/healthz` (200 text/plain `ok`, ASGI semantics); CORS/headers
+- Deliverables: request-id generator and Worker retry with stored object receipts (RULES Storage);
+  Artery build/test; `/healthz` (200 text/plain `ok`, ASGI semantics); CORS/headers
   wrapper; catch-all route chain; common adapter stubs (sign-in/session/SSE/email/test hooks);
   generic Store dispatch with no cross-object waits; health/404/405 baseline. Host/address config from
   settings (`ADDRESSES.md`): one Worker answers both old and new API hosts (`vchat.crowdersoup.com`,
@@ -163,7 +164,8 @@ once available; made-up data only; no production, no browsers; one workerd at a 
 **Slice 1 — `Schema`: object SQLite schema + init/meta/import tables**
 - Files: `app/schema_*.blood`, `app/schema_route.blood` if internal inspect, `migrations/0001_schema.sql`
   (or Blood init SQL constant; common schema hook), `dev/check_schema.py`.
-- Deliverables: `Store.init` creates all vChat tables/indexes/constraints from DATA §3 plus common
+- Deliverables: `Store.init` creates all vChat tables/indexes/constraints from DATA §3 including
+  `receipts` (id, answer, created_at; pruned after one day) plus common
   package's schema hook; `meta`, `import_state`, `work_outbox`, `typing_rate`; sequence seeding
   helpers; schema version; tests creating/dropping temp local object, FK/integrity checks, migration
   of table definitions idempotent on restart.
@@ -185,7 +187,8 @@ once available; made-up data only; no production, no browsers; one workerd at a 
 
 **Slice 3 — `Auth`: device bearer auth and device sign-in API**
 - Files: `app/auth_*.blood`, `app/auth_route.blood`, `app/auth_store.blood`, `dev/check_auth.py`.
-- Deliverables: object auth operation (token SHA-256 lookup, revoked/user-active checks, idle
+- Deliverables: every write object op checks/inserts `(request_id, answer)` receipt atomically;
+  object auth operation (token SHA-256 lookup, revoked/user-active checks, idle
   browser revoke + atomic departures, last_seen throttle 5 min), `POST /api/login/start` (`verification_uri`/
   `complete` built from the API host asked — old or new; `/link` queried at either), `/poll`
   (single atomic consume+device create+token once; no D1 batch), `GET /api/me`, `POST
@@ -318,7 +321,9 @@ once available; made-up data only; no production, no browsers; one workerd at a 
 **Slice 15 — `Check`: contract, ordering/crash tests, cutover verification**
 - Files: `worker/dev/check_all.py`, `worker/dev/check_contract.py`, `worker/dev/check_ordering.py`
   (plus fixtures), `worker/app/check_tests.blood` if needed; no app logic duplication.
-- Deliverables: implement and run `port/TESTS.md` ordering/crash/concurrency tests on local
+- Deliverables: tests A1-A8, B1-B3, C1-C2 first and include A9 cross-group commit/ack gap and
+  Worker→object receipt retry after commit for commit/message/claim/login poll; implement and run
+  `port/TESTS.md` ordering/crash/concurrency tests on local
   workerd/Miniflare (one at a time, fake FCM/OIDC, local R2, real SQLite object with eviction/
   persistence/fault injection), full HTTP contract checks via `check_contract.py`, per-slice
   checks in order; run existing CLI contract harness; cutover runbook checks. Also test at max-size

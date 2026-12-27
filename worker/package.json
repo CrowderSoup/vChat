@@ -1,0 +1,19 @@
+{
+	"name": "vchat",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"postinstall": "node tools/patch.mjs",
+		"build": "artery build",
+		"dev": "artery dev",
+		"test": "node test.mjs",
+		"compare": "node dev/compare.mjs"
+	},
+	"artery": { "package": "vchat", "app": "vchat.App", "layer": "vchat.App.Live" },
+	"devDependencies": {
+		"artery-workers": "0.3.0",
+		"cf": "^1.3.0",
+		"miniflare": "5.20261217.1",
+		"wrangler": "4.177.0"
+	}
+}

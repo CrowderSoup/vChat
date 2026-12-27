@@ -1,0 +1,249 @@
+/// Worker route dispatch: headers -> args JSON -> one atomic Store call -> HTTP response.
+namespace vchat
+
+pub fn Core_hash_text(s: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
+    Core_hex(artery.sha256_of(std.bytes.of_str(s))?)
+}
+
+pub fn Core_new_id() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let b = artery.random_bytes(16)?
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = Core_hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn Core_random_chars(alphabet: str, n: u64) -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let bytes = artery.random_bytes(n)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let idx = bytes[i].to_u64() % alphabet.len()
+        out.push_byte(alphabet.byte(idx))
+    }
+    out.into_str_lossy()
+}
+
+pub fn Core_new_url_token() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    Core_random_chars("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 43)?
+}
+
+pub fn Core_new_token() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    "vct_${Core_new_url_token()?}"
+}
+
+pub fn Core_new_user_code() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let raw = Core_random_chars("BCDFGHJKLMNPQRSTVWXZ23456789", 8)?
+    "${raw[0..4]}-${raw[4..8]}"
+}
+
+pub fn Core_bearer_hash(req: artery.Request) -> str needs { artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    let h = req.header("authorization") ?? ""
+    let sp = h.find(" ") ?? h.len()
+    if sp >= h.len() { return "" }
+    let scheme = Core_lower(h[0..sp].clone())
+    if scheme != "bearer" { return "" }
+    let tok = Core_trim(h[sp + 1..].clone())
+    if !tok.starts_with("vct_") || tok.len() < 5 { return "" }
+    Core_hash_text(tok)?
+}
+
+pub fn Core_make_args(token_hash: str, now_s: str, now_sec: i64, rid: str, fault: str, body: str, origin: str, extra: str) -> str {
+    let out = "{\"token_hash\":${Core_quote(token_hash)},\"now\":${Core_quote(now_s)},\"now_sec\":$now_sec,\"request_id\":${Core_quote(rid)},\"body\":${Core_quote(body)},\"origin\":${Core_quote(origin)}"
+    if fault.len() > 0 { out.push(",\"_fault\":${Core_quote(fault)}") }
+    if extra.len() > 0 { out.push(",$extra") }
+    out.push("}")
+    out
+}
+
+pub fn Core_server_failure(binding: str, reason: str) -> artery.Response {
+    let res = artery.Response.server_error("$binding: $reason")
+    res.headers.set("x-vchat-retry", "1")
+    res
+}
+
+pub fn Core_not_found() -> artery.Response {
+    let res = artery.Response.text(404, "")
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res
+}
+
+pub fn Core_405(allow: str) -> artery.Response {
+    let res = artery.Response.text(405, "")
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("allow", allow.clone())
+    res
+}
+
+pub fn Core_call(op: str, args: str) -> artery.Response needs { Store } fails { artery.BindingError } {
+    let env = Store.write(Store.named("global"), op, args)?
+    let (status, body) = Core_env_split(env)
+    artery.Response.json(status, Core_spaced_json(body))
+}
+
+pub fn Core_test_mode() -> bool needs { artery.Vars } {
+    let v = artery.Vars.get("TEST_MODE") ?? ""
+    v == "1"
+}
+
+pub fn Core_route_device_code_hash(body: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let v = Core_body_object(body)
+    let code = Core_coerce_py_str(Core_value_at(v, "device_code"))
+    if code.len() == 0 { return "" }
+    Core_hash_text(code)?
+}
+
+pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let path = req.path()
+    let method = Core_upper(req.method.clone())
+    if path == "/healthz" { return artery.Response.text(200, "ok") }
+    let now_raw = req.header("x-vchat-now") ?? "0"
+    let now_sec: i64 = (try std.num.parse_i64(now_raw.clone())).ok() ?? 0
+    let now_s = Core_iso(now_sec)
+    let rid = req.header("x-vchat-request-id") ?? ""
+    let fault = req.header("x-vchat-fault") ?? ""
+    let body = req.text()
+    let origin = Core_origin_of(req.url.clone())
+    let token_hash = Core_bearer_hash(req)?
+    let base_args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body.clone(), origin, "")
+
+    if path == "/api/login/start" {
+        if method != "POST" { return Core_405("POST") }
+        let code = Core_new_url_token()?
+        let code_hash = Core_hash_text(code.clone())?
+        let user_code = Core_new_user_code()?
+        let extra = "\"device_code\":${Core_quote(code)},\"device_code_hash\":${Core_quote(code_hash)},\"user_code\":${Core_quote(user_code)}"
+        let args = Core_make_args(Core_bearer_hash(req)?, now_s, now_sec, rid, fault, body, origin, extra)
+        return Core_call("login_start", args)?
+    }
+    if path == "/api/login/poll" {
+        if method != "POST" { return Core_405("POST") }
+        let code_hash = Core_route_device_code_hash(body.clone())?
+        let new_id = Core_new_id()?
+        let token = Core_new_token()?
+        let token_hash2 = Core_hash_text(token.clone())?
+        let extra = "\"device_code_hash\":${Core_quote(code_hash)},\"new_device_id\":${Core_quote(new_id)},\"new_token\":${Core_quote(token)},\"new_token_hash\":${Core_quote(token_hash2)}"
+        let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+        return Core_call("login_poll", args)?
+    }
+    if path == "/api/me" {
+        if method != "GET" && method != "HEAD" { return Core_405("GET") }
+        return Core_call("me", base_args)?
+    }
+    if path == "/api/devices/current/sign-out" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("sign_out", base_args)?
+    }
+    if path == "/api/devices/current/mls" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("register_key", base_args)?
+    }
+    if path == "/api/keypackages" {
+        if method == "GET" || method == "HEAD" { return Core_call("keypackages_get", base_args)? }
+        if method == "POST" { return Core_call("keypackages_post", base_args)? }
+        return Core_call("keypackages_other", base_args)?
+    }
+    if path == "/api/keypackages/claim" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("claim", base_args)?
+    }
+    if path == "/api/groups" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("create_group", base_args)?
+    }
+    if path == "/api/groups/commit" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("commit", base_args)?
+    }
+    if path == "/api/groups/messages" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("message", base_args)?
+    }
+    if path == "/api/groups/leave" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("leave", base_args)?
+    }
+    if path == "/api/sync" {
+        if method != "GET" && method != "HEAD" { return Core_405("GET") }
+        let after = artery.Request.query(req.clone(), "after") ?? ""
+        let extra = "\"after\":${Core_quote(after)}"
+        let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+        return Core_call("sync", args)?
+    }
+    if path == "/api/ack" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("ack", base_args)?
+    }
+    if path == "/api/delivered" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("delivered", base_args)?
+    }
+    if path == "/api/typing" {
+        if method != "POST" { return Core_405("POST") }
+        return Core_call("typing", base_args)?
+    }
+    if path == "/api/events" {
+        let res = Core_call("events_hello", base_args)?
+        if res.status == 200 {
+            let ev = artery.Response.text(200, "event: wake\ndata: {}\n\n")
+            ev.headers.set("content-type", "text/event-stream")
+            ev.headers.set("cache-control", "no-cache")
+            ev.headers.set("x-accel-buffering", "no")
+            return ev
+        }
+        return res
+    }
+    if path.starts_with("/api/users/") {
+        let rest = path[11..].clone()
+        if rest.ends_with("/wait") && rest.len() > 5 {
+            if method != "POST" { return Core_405("POST") }
+            let handle = rest[0..rest.len() - 5].clone()
+            let extra = "\"handle\":${Core_quote(handle)}"
+            let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+            return Core_call("wait", args)?
+        }
+        if rest.len() > 0 && !rest.contains("/") {
+            if method != "GET" && method != "HEAD" { return Core_405("GET") }
+            let extra = "\"handle\":${Core_quote(rest)}"
+            let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+            return Core_call("user", args)?
+        }
+        return Core_not_found()
+    }
+    if path.starts_with("/api/devices/") {
+        let rest = path[13..].clone()
+        let is_revoke = rest.ends_with("/revoke")
+        let is_approve = rest.ends_with("/approve")
+        if is_revoke || is_approve {
+            let cut = if is_revoke { 7 } else { 8 }
+            if rest.len() > cut {
+                if method != "POST" { return Core_405("POST") }
+                let raw_id = rest[0..rest.len() - cut].clone()
+                let Some(did) = Core_id_from_path(raw_id) else { return Core_not_found() }
+                let extra = "\"device_id\":${Core_quote(did)}"
+                let args = Core_make_args(token_hash, now_s, now_sec, rid, fault, body, origin, extra)
+                return Core_call(if is_revoke { "revoke_sibling" } else { "approve_sibling" }, args)?
+            }
+        }
+        return Core_not_found()
+    }
+    if path.starts_with("/api/_test/") {
+        if !Core_test_mode() { return Core_not_found() }
+        if method != "POST" { return Core_405("POST") }
+        if path == "/api/_test/seed-account" { return Core_call("test_seed_account", base_args)? }
+        if path == "/api/_test/approve-login" { return Core_call("test_approve_login", base_args)? }
+        if path == "/api/_test/query" { return Core_call("test_query", base_args)? }
+        if path == "/api/_test/seed-seq" { return Core_call("test_seed_seq", base_args)? }
+        if path == "/api/_test/create-device" {
+            let v = Core_body_object(body.clone())
+            let mut_tok = Core_text_at(v, "token") ?? ""
+            let token: str = if mut_tok.len() == 0 { Core_new_token()? } else { mut_tok }
+            let token_hash2 = Core_hash_text(token.clone())?
+            let did = Core_new_id()?
+            let extra = "\"device_id\":${Core_quote(did)},\"token\":${Core_quote(token)}"
+            let args = Core_make_args(token_hash2, now_s, now_sec, rid, fault, body, origin, extra)
+            return Core_call("test_create_device", args)?
+        }
+        return Core_not_found()
+    }
+    Core_not_found()
+}

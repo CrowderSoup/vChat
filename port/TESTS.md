@@ -69,9 +69,23 @@ losers, and each one-time package appears at most once across all responses; DB 
 rows, last-resort still present. Repeat claim after single request loses answer (simulate worker
 discards answer after object commit): next claim returns next package, never deleted package id1
 again. Trap/rollback claim returns 500 and deletes nothing; retry returns package id1. Multi-device
-claim with one target trap rolls back all target deletions. Upload concurrency: two uploads of 150
-one-time packages concurrent → total one-time <=200, exactly one last-resort, first-upload work row
-created once per first package-bearing upload, no duplicate rows; failed upload rolls back all.
+claim with one target trap rolls back all target deletions. Upload concurrency: two uploads of 100
+one-time packages (the Django `MAX_UPLOAD` per request) concurrent → total one-time 200 (and a third
+upload is capped at 200), exactly one last-resort, first-upload work row created once per first
+package-bearing upload, no duplicate rows; failed upload rolls back all. (An upload of 150 in one
+request is 400 `key_packages: up to 100`, like Django.)
+
+**A8b — Request-id receipt loss (server-internal).** For each of commit, message, key-package
+claim and login poll: send a write request with a known request id; inject a failure on the Worker's
+object call **after** the object transaction commits (test hook drops first object answer); Worker
+retries the same request id and returns the original 200/JSON (or stored 409/error) without doing
+the work twice. Assert single effect: commit advances epoch once/envelopes once; message has one
+envelope family/Delivery once; claim deletes one-time package once; login poll creates one Device
+and token once, login status consumed once, second HTTP request with a new id/request gets
+today's behavior. Assert `receipts` contains id/answer and old receipts >1 day are pruned; after
+exhausting retries the client gets 500 but a later retry with same id (if within day) returns the
+stored answer. **Client repeats** with a new request id still follow B1/B2/B3 (duplicate message
+envelopes, commit 409, poll expired).
 
 **A8 — Delivery/ack ordering and idempotence.**
 Message with message_id m reaches 2 users' devices; ack by one device of user U removes U from
@@ -103,6 +117,16 @@ issued twice, Device count 1). Key-package claim lost covered A7. Prune lost ans
 and returns remaining counts.
 
 ## C. Crash, trap, restart, eviction
+
+**A9 — Cross-group cursor ordering (fixes Django BUGS 9).** Setup two groups A and B sharing a
+recipient device D, both at epoch N. Fire a commit/message on A and one on B concurrently several
+times with barrier start. Interleave `GET /api/sync?after=<cursor>` and `POST /api/ack {up_to:
+last_id}` from D between them: assert every envelope committed by group A or B is eventually
+returned to D before any ack that could delete it; cursor never advances past an uncommitted lower
+id; after both operations complete, sync (or sync+ack sequence) contains all envelopes in increasing
+global id order, no id is skipped, and a commit on A is always seen before later A messages. Repeat
+with transaction/fault injection at each write stage. This is impossible in old Django under two
+overlapping Postgres transactions (BUGS 9); test must pass on one object.
 
 **C1 — Atomic fault/trap matrix.** For every atomic operation (login_poll, register_key,
 keypackages upload/claim, message, commit, leave, revoke, ack, typing rate? read, prune, import

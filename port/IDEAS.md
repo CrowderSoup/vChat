@@ -49,3 +49,19 @@ Do not build any of these without Aaron's approval. None is required for parity.
     `typing_rate` in DO SQLite (proposed) rather than memory; typing remains content-free.
 14. **Admin UX replacement** — if keeping admin routes, a small Workers admin UI or Cloudflare Access
     pages for users/devices/revoke/groups/releases; do not run Django admin in a Worker.
+15. **Client fix for a lost commit answer (keep the pending commit and retry the identical commit)**
+    — `core/crates/vchat-core/src/client.rs` clears the MLS pending commit on any error that is not
+    `Error::Conflict` in `add_to_group` (lines 604-634, clear at 629), `remove_members` (906-953, clear
+    at 948) and `update_keys` (1505-1535, clear at 1530), and `new_group` clears at 582-584 too. If
+    the server committed but the 200 was lost (timeout/reset/5xx), the client deletes its pending
+    commit and can never follow that group again (not merely stuck until repair: the next operation
+    regenerates nothing and the group is unusable). Fix: keep the pending commit serialized on disk
+    with the request's `epoch`, `commit`, `welcome`, `add_devices`, `remove_devices`; on a network/5xx
+    error resend the **identical** bytes (same MLS commit) instead of clearing it, and on retry after
+    a lost 200 the server replies **200** (not 409) when the identical commit is repeated by the same
+    sender at the epoch it already advanced (stored receipt/commit-hash per group+sender+epoch);
+    only clear/rebuild on a real 409 from a different commit or an explicitly stale receipt. Covers
+    adding devices, removing members, key updates and initial group creation; needs a server change
+    (identical commit receipt/self-echo) and tests for lost 200/timeout/5xx. The port's server now
+    only protects Worker→object call loss with request ids/receipts (RULES Storage); this client fix
+    is still needed for client↔Worker loss and must wait for approval.

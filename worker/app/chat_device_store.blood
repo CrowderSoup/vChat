@@ -1,0 +1,267 @@
+/// Device sign-in, bearer auth routes, key packages and sibling approvals.
+namespace vchat
+
+pub fn Device_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "login_start" { return Device_login_start(o, args)? }
+    if op == "login_poll" { return Device_login_poll(o, args)? }
+    let a = Core_auth(o, args)?
+    if !a.ok { return Core_unauthorized() }
+    if op == "me" { return Device_me(a) }
+    if op == "sign_out" { Core_device_revoke(o, a.device_id.clone(), a.user_id, Core_arg_text(args, "now"))?; Core_fault_at(args, "mid")?; return Core_ok("{\"status\":\"signed_out\"}") }
+    if op == "register_key" { return Device_register_key(o, args, a)? }
+    if op == "keypackages_get" { return Core_ok("{\"available\":${Core_key_count(o, a.device_id)?}}") }
+    if op == "keypackages_other" { return Device_keypackages_other(a) }
+    if op == "keypackages_post" { return Device_keypackages_post(o, args, a)? }
+    if op == "claim" { return Device_claim(o, args, a)? }
+    if op == "user" { return Device_user(o, args, a)? }
+    if op == "revoke_sibling" { return Device_revoke_sibling(o, args, a)? }
+    if op == "approve_sibling" { return Device_approve_sibling(o, args, a)? }
+    if op == "wait" { return Device_wait(o, args, a)? }
+    Core_json_err(404, "not found")
+}
+
+pub fn Device_login_start(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    let raw_name = Core_coerce_py_str(Core_value_at(v, "name"))
+    let trimmed = Core_trim(raw_name)
+    let name: str = if trimmed.len() == 0 { "Phone".clone() } else if trimmed.len() > 80 { trimmed[0..80].clone() } else { trimmed }
+    let platform = Core_text_at(v, "platform") ?? ""
+    if !Core_platform_ok(platform) { return Core_json_err(400, "invalid_platform") }
+    let idle: Option<i64> = if platform == "web" {
+        if Core_bool_at(v, "remember") is .Some(false) { .Some(24) } else { .Some(336) }
+    } else { .None }
+    let now_s = Core_arg_text(args, "now")
+    let now_sec = Core_arg_i64(args, "now_sec")
+    let old_cutoff = Core_iso(now_sec - 86400)
+    let _ = o.exec("DELETE FROM devices_devicelogin WHERE expires_at < ?", [Core_t(old_cutoff)])?
+    let pending = o.sql("SELECT count(*) AS n FROM devices_devicelogin WHERE status = 'pending' AND expires_at > ?", [Core_t(now_s.clone())])?
+    if pending.len() > 0 && pending[0].int("n") >= 50 {
+        return Core_json_err(429, "slow_down")
+    }
+    let user_code = Core_arg_text(args, "user_code")
+    let code_hash = Core_arg_text(args, "device_code_hash")
+    let expires = Core_iso(now_sec + 600)
+    let _ = o.exec("INSERT INTO devices_devicelogin (device_code_hash, user_code, name, platform, status, created_at, expires_at, approved_by_id, device_id, idle_hours) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?)", [Core_t(code_hash), Core_t(user_code.clone()), Core_t(name), Core_t(platform), Core_t(now_s), Core_t(expires), Core_opt_int_val(idle)])?
+    Core_fault_at(args, "mid")?
+    let origin = Core_arg_text(args, "origin")
+    let link = "$origin/link"
+    let device_code = Core_arg_text(args, "device_code")
+    let body = "{\"device_code\":${Core_quote(device_code)},\"user_code\":${Core_quote(user_code)},\"verification_uri\":${Core_quote(link)},\"verification_uri_complete\":${Core_quote("$link?code=$user_code")},\"interval\":3,\"expires_in\":600}"
+    Core_ok(body)
+}
+
+pub fn Device_login_poll(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let hash = Core_arg_text(args, "device_code_hash")
+    if hash.len() == 0 { return Core_json_err(400, "invalid_request") }
+    let now_s = Core_arg_text(args, "now")
+    let rows = o.sql("SELECT id, user_code, name, platform, status, created_at, expires_at, approved_by_id, device_id, idle_hours FROM devices_devicelogin WHERE device_code_hash = ? LIMIT 1", [Core_t(hash)])?
+    if rows.len() == 0 { return Core_ok("{\"status\":\"expired\"}") }
+    let row = rows[0]
+    let status = row.text("status")
+    if status == "consumed" { return Core_ok("{\"status\":\"expired\"}") }
+    if status == "denied" { return Core_ok("{\"status\":\"denied\"}") }
+    if row.text("expires_at") <= now_s { return Core_ok("{\"status\":\"expired\"}") }
+    if status == "pending" { return Core_ok("{\"status\":\"pending\"}") }
+    if row.is_null("approved_by_id") { return Core_ok("{\"status\":\"expired\"}") }
+    let user_id = row.int("approved_by_id")
+    let new_id = Core_arg_text(args, "new_device_id")
+    let token = Core_arg_text(args, "new_token")
+    let token_hash = Core_arg_text(args, "new_token_hash")
+    let _ = o.exec("INSERT INTO devices_device (id, user_id, name, platform, token_hash, created_at, last_seen_at, revoked_at, fcm_token, fcm_token_updated_at, signature_key, approved_at, idle_hours) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', NULL, NULL, NULL, ?)", [Core_t(new_id.clone()), Core_i(user_id), Core_t(row.text("name")), Core_t(row.text("platform")), Core_t(token_hash), Core_t(now_s.clone()), if row.is_null("idle_hours") { artery.Value.Null } else { Core_i(row.int("idle_hours")) }])?
+    Core_fault_at(args, "mid")?
+    let _ = o.exec("UPDATE devices_devicelogin SET device_id = ?, status = 'consumed' WHERE id = ?", [Core_t(new_id.clone()), Core_i(row.int("id"))])?
+    let users = o.sql("SELECT username, first_name FROM accounts WHERE id = ? LIMIT 1", [Core_i(user_id)])?
+    let handle: str = if users.len() > 0 { users[0].text("username") } else { "" }
+    let first: str = if users.len() > 0 { users[0].text("first_name") } else { "" }
+    let display: str = if first.len() > 0 { first } else { handle.clone() }
+    let body = "{\"status\":\"approved\",\"token\":${Core_quote(token)},\"device\":{\"id\":${Core_quote(new_id)},\"name\":${Core_quote(row.text("name"))},\"platform\":${Core_quote(row.text("platform"))},\"created_at\":${Core_quote(now_s)}},\"user\":{\"handle\":${Core_quote(handle)},\"display_name\":${Core_quote(display)}}}"
+    Core_ok(body)
+}
+
+pub fn Device_me(a: Core_Auth) -> str {
+    let body = "{\"user\":{\"handle\":${Core_quote(a.username)},\"display_name\":${Core_quote(a.display_name)}},\"device\":{\"id\":${Core_quote(a.device_id)},\"name\":${Core_quote(a.name)},\"platform\":${Core_quote(a.platform)},\"created_at\":${Core_quote(a.created_at)}}}"
+    Core_ok(body)
+}
+
+pub fn Device_register_key(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let (okb, errb, key) = Core_bytes_field(v, "signature_key", 65)
+    if !okb { return Core_bad(errb) }
+    if key.len() != 65 || key[0] != 4 { return Core_bad("signature_key must be an uncompressed P-256 point") }
+    let rows = o.sql("SELECT signature_key FROM devices_device WHERE id = ? LIMIT 1", [Core_t(a.device_id.clone())])?
+    if rows.len() > 0 && !rows[0].is_null("signature_key") {
+        match Core_row_blob(rows[0], "signature_key") {
+            .Some(old) => if old != key { return Core_json_err(409, "this device already has a different key") },
+            .None => {}
+        }
+    } else {
+        let _ = o.exec("UPDATE devices_device SET signature_key = ? WHERE id = ?", [Core_b(key), Core_t(a.device_id.clone())])?
+        Core_fault_at(args, "mid")?
+    }
+    Core_ok("{\"status\":\"ok\"}")
+}
+
+pub fn Device_keypackages_post(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if a.signature_key is .None { return Core_json_err(409, "register the device's signature key first") }
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let pkg_val = Core_value_at(v, "key_packages")
+    let pkg_raw: Vec<Vec<u8>> = []
+    let pkg_list: Vec<std.json.Value> = []
+    if pkg_val is .Some(pv) {
+        match pv {
+            .List { items } => { for i in 0..items.len() { pkg_list.push(items[i].clone()) } },
+            .Null => {},
+            .Str { value } => if value.len() > 0 { return Core_bad("key_packages: up to 100") },
+            .Bool { value } => if value { return Core_bad("key_packages: up to 100") },
+            .Number { value } => if value.text != "0" { return Core_bad("key_packages: up to 100") },
+            .Object { .. } => return Core_bad("key_packages: up to 100"),
+        }
+    }
+    if pkg_list.len() > 100 { return Core_bad("key_packages: up to 100") }
+    for x in pkg_list {
+        let (oki, erri, bytes) = Core_bytes_value(x, "key_packages[]", 16384)
+        if !oki { return Core_bad(erri) }
+        pkg_raw.push(bytes)
+    }
+    let lr_val = Core_value_at(v, "last_resort")
+    let lr_bytes: Option<Vec<u8>> = match lr_val {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => if value.len() == 0 { .None } else {
+            let (okl, errl, bytes) = Core_bytes_value(.Str { value }, "last_resort", 16384)
+            if !okl { return Core_bad(errl) }
+            .Some(bytes)
+        },
+        .Some(.Bool { value }) => if value { return Core_bad("last_resort is required") } else { .None },
+        .Some(.Number { value }) => if value.text == "0" { .None } else { return Core_bad("last_resort is required") },
+        .Some(.List { items }) => if items.len() == 0 { .None } else { return Core_bad("last_resort is required") },
+        .Some(.Object { .. }) => return Core_bad("last_resort is required"),
+    }
+    let count_rows = o.sql("SELECT count(*) AS n FROM mls_keypackage WHERE device_id = ?", [Core_t(a.device_id.clone())])?
+    let first: bool = count_rows.len() == 0 || count_rows[0].int("n") == 0
+    let now_s = Core_arg_text(args, "now")
+    let available = Core_key_count(o, a.device_id.clone())?
+    let room: u64 = if available >= 200 { 0 } else { (200 - available).to_u64() }
+    let n = if pkg_raw.len() < room { pkg_raw.len() } else { room }
+    for i in 0..n {
+        let _ = o.exec("INSERT INTO mls_keypackage (device_id, data, last_resort, created_at) VALUES (?, ?, 0, ?)", [Core_t(a.device_id.clone()), Core_b(pkg_raw[i].clone()), Core_t(now_s.clone())])?
+    }
+    Core_fault_at(args, "mid")?
+    if lr_bytes is .Some(bytes) {
+        let _ = o.exec("DELETE FROM mls_keypackage WHERE device_id = ? AND last_resort = 1", [Core_t(a.device_id.clone())])?
+        let _ = o.exec("INSERT INTO mls_keypackage (device_id, data, last_resort, created_at) VALUES (?, ?, 1, ?)", [Core_t(a.device_id.clone()), Core_b(bytes), Core_t(now_s.clone())])?
+    }
+    if first {
+        let woken_rows = o.sql("SELECT d.id FROM devices_device d WHERE d.revoked_at IS NULL AND d.id != ? AND (d.user_id = ? OR d.user_id IN (SELECT waiter_id FROM mls_waiting WHERE target_id = ?))", [Core_t(a.device_id.clone()), Core_i(a.user_id), Core_i(a.user_id)])?
+        let ids: Vec<str> = []
+        for r in woken_rows { ids.push(r.text("id")) }
+        let _ = o.exec("DELETE FROM mls_waiting WHERE target_id = ?", [Core_i(a.user_id)])?
+        Core_wake(o, ids, now_s.clone())?
+    }
+    Core_ok("{\"available\":${Core_key_count(o, a.device_id.clone())?}}")
+}
+
+pub fn Device_claim(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let handle = Core_text_at(v, "handle") ?? ""
+    let uid = Core_users_by_handle(o, handle)?
+    if uid == 0 { return Core_json_err(404, "not found") }
+    let targets = o.sql("SELECT id FROM devices_device WHERE user_id = ? AND revoked_at IS NULL AND signature_key IS NOT NULL AND id != ? ORDER BY created_at, rowid", [Core_i(uid), Core_t(a.device_id.clone())])?
+    let parts: Vec<str> = []
+    for t in targets {
+        let did = t.text("id")
+        let one = o.sql("SELECT id, data FROM mls_keypackage WHERE device_id = ? AND last_resort = 0 ORDER BY id LIMIT 1", [Core_t(did.clone())])?
+        let picked: Option<Vec<u8>> = if one.len() > 0 {
+            let data = Core_row_blob(one[0], "data") ?? []
+            let _ = o.exec("DELETE FROM mls_keypackage WHERE id = ?", [Core_i(one[0].int("id"))])?
+            .Some(data)
+        } else {
+            let last = o.sql("SELECT id, data FROM mls_keypackage WHERE device_id = ? AND last_resort = 1 ORDER BY id LIMIT 1", [Core_t(did.clone())])?
+            if last.len() > 0 { Core_row_blob(last[0], "data") } else { .None }
+        }
+        if picked is .Some(bytes) {
+            parts.push("{\"device_id\":${Core_quote(did)},\"key_package\":${Core_quote(Core_b64(bytes))}}")
+        }
+    }
+    if parts.len() == 0 { return Core_json_err(404, "not found") }
+    Core_fault_at(args, "mid")?
+    let joined = std.text.join(parts, ",")
+    Core_ok("{\"key_packages\":[$joined]}")
+}
+
+pub fn Device_user(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let uid = Core_users_by_handle(o, Core_arg_text(args, "handle"))?
+    if uid == 0 { return Core_json_err(404, "not found") }
+    let urows = o.sql("SELECT id, username, first_name FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
+    if urows.len() == 0 { return Core_json_err(404, "not found") }
+    let user = urows[0]
+    let now_s = Core_arg_text(args, "now")
+    let now_sec = Core_arg_i64(args, "now_sec")
+    let ready = o.sql("SELECT id, name, platform, created_at, last_seen_at, revoked_at, signature_key, approved_at, idle_hours FROM devices_device WHERE user_id = ? AND revoked_at IS NULL AND signature_key IS NOT NULL ORDER BY created_at, rowid", [Core_i(uid)])?
+    if ready.len() == 0 { return Core_json_err(404, "not installed") }
+    for r in ready {
+        if !r.is_null("idle_hours") {
+            let hours = r.int("idle_hours")
+            let basis: str = if r.is_null("last_seen_at") { r.text("created_at") } else { r.text("last_seen_at") }
+            if basis < Core_iso(now_sec - hours * 3600) {
+                Core_device_revoke(o, r.text("id"), uid, now_s.clone())?
+            }
+        }
+    }
+    let active = o.sql("SELECT id, name, platform, created_at, last_seen_at, signature_key, approved_at FROM devices_device WHERE user_id = ? AND revoked_at IS NULL AND signature_key IS NOT NULL ORDER BY created_at, rowid", [Core_i(uid)])?
+    if active.len() == 0 { return Core_json_err(404, "not installed") }
+    let own = uid == a.user_id
+    let parts: Vec<str> = []
+    for r in active {
+        let keybytes = Core_row_blob(r, "signature_key") ?? []
+        let base = "{\"id\":${Core_quote(r.text("id"))},\"signature_key\":${Core_quote(Core_b64(keybytes))}"
+        if own {
+            let last = if r.is_null("last_seen_at") { r.text("created_at") } else { r.text("last_seen_at") }
+            let approved = if r.is_null("approved_at") { "false" } else { "true" }
+            parts.push("$base,\"name\":${Core_quote(r.text("name"))},\"platform\":${Core_quote(r.text("platform"))},\"created_at\":${Core_quote(r.text("created_at"))},\"last_seen\":${Core_quote(last)},\"approved\":$approved}")
+        } else {
+            parts.push("$base}")
+        }
+    }
+    let joined = std.text.join(parts, ",")
+    let display: str = if user.text("first_name").len() > 0 { user.text("first_name") } else { user.text("username") }
+    Core_ok("{\"handle\":${Core_quote(user.text("username"))},\"display_name\":${Core_quote(display)},\"devices\":[$joined]}")
+}
+
+pub fn Device_revoke_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let did = Core_arg_text(args, "device_id")
+    let rows = o.sql("SELECT id FROM devices_device WHERE id = ? AND user_id = ? AND id != ? LIMIT 1", [Core_t(did.clone()), Core_i(a.user_id), Core_t(a.device_id.clone())])?
+    if rows.len() == 0 { return Core_json_err(404, "not found") }
+    Core_device_revoke(o, did, a.user_id, Core_arg_text(args, "now"))?
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"status\":\"revoked\"}")
+}
+
+pub fn Device_approve_sibling(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let did = Core_arg_text(args, "device_id")
+    let rows = o.sql("SELECT id FROM devices_device WHERE id = ? AND user_id = ? AND id != ? LIMIT 1", [Core_t(did.clone()), Core_i(a.user_id), Core_t(a.device_id.clone())])?
+    if rows.len() == 0 { return Core_json_err(404, "not found") }
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("UPDATE devices_device SET approved_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND approved_at IS NULL AND id != ?", [Core_t(now_s.clone()), Core_t(did.clone()), Core_i(a.user_id), Core_t(a.device_id.clone())])?
+    Core_fault_at(args, "mid")?
+    Core_wake(o, [did], now_s.clone())?
+    Core_ok("{\"status\":\"approved\"}")
+}
+
+pub fn Device_wait(o: artery.Durable, args: str, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let uid = Core_users_by_handle(o, Core_arg_text(args, "handle"))?
+    if uid == 0 { return Core_json_err(404, "not found") }
+    if uid != a.user_id {
+        let _ = o.exec("INSERT OR IGNORE INTO mls_waiting (created_at, waiter_id, target_id) VALUES (?, ?, ?)", [Core_t(Core_arg_text(args, "now")), Core_i(a.user_id), Core_i(uid)])?
+        Core_fault_at(args, "mid")?
+    }
+    Core_env(202, "{\"status\":\"waiting\"}")
+}
+
+pub fn Device_keypackages_other(a: Core_Auth) -> str {
+    let _ = a
+    Core_json_err(405, "method not allowed")
+}

@@ -1,0 +1,114 @@
+/// Test-only operations, exposed only when TEST_MODE=1 by the route.
+namespace vchat
+
+pub fn Test_store(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "test_seed_account" { return Test_seed_account(o, args)? }
+    if op == "test_create_device" { return Test_create_device(o, args)? }
+    if op == "test_approve_login" { return Test_approve_login(o, args)? }
+    if op == "test_query" { return Test_query(o, args)? }
+    if op == "test_seed_seq" { return Test_seed_seq(o, args)? }
+    Core_json_err(404, "not found")
+}
+
+pub fn Test_seed_account(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let username = Core_text_at(v, "username") ?? ""
+    if username.len() == 0 { return Core_bad("username is required") }
+    let first = Core_text_at(v, "first_name") ?? ""
+    let email = Core_text_at(v, "email") ?? ""
+    let active: i64 = if Core_bool_at(v, "is_active") is .Some(false) { 0 } else { 1 }
+    let now_s = Core_arg_text(args, "now")
+    let run = o.exec("INSERT INTO accounts (username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined, last_login) VALUES (?, ?, ?, '', ?, ?, '', ?, 0, 0, ?, NULL)", [Core_t(username.clone()), Core_t(Core_lower(username.clone())), Core_t(first.clone()), Core_t(if first.len() > 0 { first } else { username.clone() }), Core_t(email), Core_i(active), Core_t(now_s)])?
+    Core_env(200, "{\"id\":${run.last_row_id},\"username\":${Core_quote(username)}}")
+}
+
+pub fn Test_create_device(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let username = Core_text_at(v, "username") ?? ""
+    let uid = Core_users_by_handle(o, username)?
+    if uid == 0 { return Core_json_err(404, "not found") }
+    let name = Core_text_at(v, "name") ?? "Phone"
+    let platform = Core_text_at(v, "platform") ?? "android"
+    if !Core_platform_ok(platform) { return Core_bad("invalid_platform") }
+    let device_id = Core_arg_text(args, "device_id")
+    let token = Core_arg_text(args, "token")
+    let token_hash = Core_arg_text(args, "token_hash")
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("INSERT INTO devices_device (id, user_id, name, platform, token_hash, created_at, last_seen_at, revoked_at, fcm_token, fcm_token_updated_at, signature_key, approved_at, idle_hours) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', NULL, NULL, NULL, NULL)", [Core_t(device_id.clone()), Core_i(uid), Core_t(name), Core_t(platform), Core_t(token_hash), Core_t(now_s)])?
+    Core_ok("{\"id\":${Core_quote(device_id)},\"token\":${Core_quote(token)}}")
+}
+
+pub fn Test_approve_login(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let code = Core_normalize_user_code(Core_text_at(v, "user_code") ?? "")
+    if code.len() == 0 { return Core_json_err(404, "not found") }
+    let username = Core_text_at(v, "username") ?? ""
+    let uid = Core_users_by_handle(o, username)?
+    if uid == 0 { return Core_json_err(404, "not found") }
+    let now_s = Core_arg_text(args, "now")
+    let rows = o.sql("SELECT id FROM devices_devicelogin WHERE user_code = ? AND status = 'pending' AND expires_at > ? LIMIT 1", [Core_t(code), Core_t(now_s)])?
+    if rows.len() == 0 { return Core_json_err(404, "not found") }
+    let _ = o.exec("UPDATE devices_devicelogin SET status = 'approved', approved_by_id = ? WHERE id = ?", [Core_i(uid), Core_i(rows[0].int("id"))])?
+    Core_ok("{\"status\":\"approved\"}")
+}
+
+pub fn Test_json_value(v: artery.Value) -> str {
+    match v {
+        artery.Value.Null => "null".clone(),
+        artery.Value.Int { value } => "$value",
+        artery.Value.Real { value } => "$value",
+        artery.Value.Text { value } => Core_quote(value),
+        artery.Value.Blob { value } => Core_quote(Core_b64(value)),
+    }
+}
+
+pub fn Test_query(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let sql = Core_text_at(v, "sql") ?? ""
+    let check = Core_upper(Core_trim(sql))
+    if !check.starts_with("SELECT") && !check.starts_with("WITH") && !check.starts_with("PRAGMA") {
+        return Core_bad("only SELECT")
+    }
+    let rows = o.sql(sql, [])?
+    let out_rows: Vec<str> = []
+    for r in rows {
+        let parts: Vec<str> = []
+        for i in 0..r.columns.len() {
+            let val = r.values[i].clone()
+            parts.push("${Core_quote(r.columns[i])}:${Test_json_value(val)}")
+        }
+        out_rows.push("{${std.text.join(parts, ",")}}")
+    }
+    Core_ok("[${std.text.join(out_rows, ",")}]")
+}
+
+pub fn Test_seed_seq(o: artery.Durable, args: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let table = Core_text_at(v, "table") ?? ""
+    let seq = Core_int_at(v, "seq") ?? 0
+    let allowed = Core_table_allowed(table)
+    if !allowed { return Core_bad("table") }
+    let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(table.clone())])?
+    if seq > 0 {
+        let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [Core_t(table), Core_i(seq)])?
+    }
+    Core_ok("{\"status\":\"ok\"}")
+}
+
+pub fn Core_table_allowed(t: str) -> bool {
+    t == "mls_envelope" || t == "mls_delivery" || t == "mls_groupmember" || t == "mls_keypackage" || t == "mls_waiting" || t == "devices_devicelogin" || t == "work_outbox" || t == "accounts"
+}
+
+pub fn Core_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.into_str_lossy()
+}
