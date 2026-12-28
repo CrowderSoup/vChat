@@ -37,7 +37,7 @@ On the last commit: `node test.mjs` 55 passed; `node dev/compare.mjs` 43 the sam
 | 3 | a055bfe | the export reads by rows and bytes (500 rows, 512 KB) and makes the digest outside the object (section EXPORT-20K) |
 | 4 | the commit after | measured times in `port/CUTOVER.md` |
 
-The new export hasn't run on Cloudflare. Making the snapshot is still one call, since it is the one moment in time: 46 ms for 20,000 messages here, and it grows with the rows.
+On the last commit: `node test.mjs` 56 passed; `node dev/compare.mjs` 43 the same; both rehearsals passed. The new export hasn't run on Cloudflare. Making the snapshot is still one call, since it is the one moment in time: 46 ms for 20,000 messages here, and it grows with the rows.
 
 ## Open
 
