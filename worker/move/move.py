@@ -517,10 +517,11 @@ def object_digest(table):
     return int(js["rows"]), str(js["digest"])
 
 
-def verify_all(paths, opening=False):
+def verify_all(paths, missing_ok, opening=False):
+    # missing_ok: photos whose upload never finished. The row is there and the bytes were never anywhere; each is confirmed by its key.
     errors = []
     if not opening:  # the object does this itself in the call that opens it; see cmd_finalize
-        st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": False}, {"x-load-key": load_key()})
+        st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": False, "missing_ok": missing_ok}, {"x-load-key": load_key()})
         if st != 200 or not isinstance(js, dict) or js.get("status") != "verified" or js.get("finalized") is not False:
             raise MoveError(f"object verification failed: HTTP {st} {txt[:1000]}")
     if not paths["export"].exists() or not paths["mapping"].exists():
@@ -572,7 +573,8 @@ def verify_all(paths, opening=False):
         for blob in old_blobs:
             key = f"blobs/{blob['id']}"
             if key not in old_by_key:
-                errors.append(f"old bucket missing blob object {key} for blob row size {blob['size']}")
+                if key not in missing_ok:
+                    errors.append(f"{key} isn't in the old bucket either: its upload never finished, or it was lost there. To go on without it: --missing-ok {key}")
                 continue
             if old_by_key[key]["size"] != blob["size"]:
                 errors.append(f"old bucket blob {key} size {old_by_key[key]['size']} != row {blob['size']}")
@@ -612,15 +614,15 @@ def verify_all(paths, opening=False):
 
 def cmd_verify(args, paths):
     check_not_finalized()
-    verify_all(paths)
+    verify_all(paths, args.missing_ok)
 
 
 def cmd_finalize(args, paths):
     check_not_finalized()
     # Old database and bucket against the new ones; then the object's own checks (counts, digests, sequences, rows that point
     # nowhere, files in R2), and only if all of that is right it opens, in the same call. Running `verify` just before adds nothing.
-    verify_all(paths, opening=True)
-    st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": True}, {"x-load-key": load_key()})
+    verify_all(paths, args.missing_ok, opening=True)
+    st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": True, "missing_ok": args.missing_ok}, {"x-load-key": load_key()})
     if st != 200 or not isinstance(js, dict) or js.get("status") != "verified" or js.get("finalized") is not True:
         raise MoveError(f"finalize failed: HTTP {st} {txt[:500]}")
     final = {
@@ -815,10 +817,12 @@ def read_old_account_state(db_url):
     return old_users, social_ids, has_social
 
 
-def required_back_objects(new_rows):
+def required_back_objects(new_rows, missing_ok):
     objects = {}
     for row in new_rows.get("blobs_blob", []):
         key = f"blobs/{row['id']}"
+        if key in missing_ok:
+            continue
         objects[key] = {"table": "blobs_blob", "row": row, "size": int(row["size"]), "sha256": None}
     for row in new_rows.get("releases_release", []):
         key = row["blob_key"]
@@ -862,12 +866,16 @@ def back_account_plan(new_rows, old_users, social_ids):
     }
 
 
-def back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket):
+def back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, missing_ok):
     old_users, social_ids, has_social = read_old_account_state(db_url)
     acct = back_account_plan(new_rows, old_users, social_ids)
     old_objects = {o["key"]: o for o in s3_list(old_client, old_bucket)}
-    required = required_back_objects(new_rows)
+    required = required_back_objects(new_rows, missing_ok)
     copy_needed = []
+    # Before anything is written: afterwards the old database would be replaced already.
+    gone = sorted(set(required) - {o["key"] for o in s3_list(new_client, new_bucket)})
+    if gone:
+        raise MoveError(f"{len(gone)} files aren't in the new bucket: their upload never finished, or they are lost. To go back without them: " + " ".join(f"--missing-ok {k}" for k in gone))
     size_conflicts = []
     present = 0
     for key, info in sorted(required.items()):
@@ -992,9 +1000,8 @@ def old_head(client, bucket, key):
 
 
 def copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required, tmpdir):
-    copied = []
-    verified_existing = []
-    for key, info in sorted(required.items()):
+    def copy(item):
+        key, info = item
         with tempfile.TemporaryFile(dir=tmpdir) as tmp:  # no name: gone by itself if the tool dies
             new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, sink=tmp)
             if new_size != info["size"]:
@@ -1004,18 +1011,19 @@ def copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required
             if old_head(old_client, old_bucket, key) is not None:
                 if s3_stream_hash(old_client, old_bucket, key) != (new_size, new_sha):
                     raise MoveError(f"old Spaces object {key} differs from new object; refusing to overwrite")
-                verified_existing.append(key)
-                continue
+                return key, None
             ctype = str(new_client.head_object(Bucket=new_bucket, Key=key).get("ContentType") or "application/octet-stream")
             tmp.seek(0)
             old_client.put_object(Bucket=old_bucket, Key=key, Body=tmp, ContentLength=new_size, ContentType=ctype)
         if s3_stream_hash(old_client, old_bucket, key) != (new_size, new_sha):
             raise MoveError(f"old Spaces copy checksum mismatch for {key}")
-        copied.append({"key": key, "size": new_size, "sha256": new_sha})
-    return {"copied": copied, "already_present_verified": verified_existing}
+        return key, {"key": key, "size": new_size, "sha256": new_sha}
+
+    done = sorted(at_once(copy, sorted(required.items())), key=lambda d: d[0])
+    return {"copied": [d for _, d in done if d], "already_present_verified": [k for k, d in done if not d]}
 
 
-def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before):
+def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before, missing_ok):
     errors = []
     table_report = {}
     with Snapshot(db_url) as snap:
@@ -1051,24 +1059,30 @@ def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket
             seq_report.append({"name": name, "old_next": old_next, "expected_next": expected_next})
             if old_next != expected_next:
                 errors.append(f"sequence {name}: old next={old_next} expected={expected_next}")
-    required = required_back_objects(new_rows)
+    required = required_back_objects(new_rows, missing_ok)
     obj_report = []
-    for key, info in sorted(required.items()):
+
+    def compare(item):
+        key, info = item
         try:
             new_size, new_sha = s3_stream_hash(new_client, new_bucket, key)
         except Exception as e:
             errors.append(f"new R2 missing/unreadable {key}: {e}")
-            continue
+            return
         if new_size != info["size"] or (info["sha256"] is not None and new_sha != info["sha256"]):
             errors.append(f"new R2 {key} size/sha {new_size}/{new_sha} != row {info['size']}/{info['sha256']}")
         try:
             old_size, old_sha = s3_stream_hash(old_client, old_bucket, key)
         except Exception as e:
             errors.append(f"old Spaces missing/unreadable {key}: {e}")
-            continue
+            return
         if old_size != new_size or old_sha != new_sha:
             errors.append(f"object mismatch both ways {key}: new {new_size}/{new_sha} old {old_size}/{old_sha}")
         obj_report.append({"key": key, "size": new_size, "sha256": new_sha})
+
+    for _ in at_once(compare, sorted(required.items())):
+        pass
+    obj_report.sort(key=lambda o: o["key"])
     old_now = {o["key"]: o for o in s3_list(old_client, old_bucket)}
     for key, size in old_keys_before.items():
         if key not in old_now:
@@ -1126,7 +1140,7 @@ def cmd_back(args, paths):
     for row in new_rows.get("accounts", []):
         row["display_name"] = row["first_name"] or row["username"]
     old_client, old_bucket = make_s3("old")
-    plan = back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket)
+    plan = back_plan(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, args.missing_ok)
     if args.dry_run:
         report = {"dry_run": True, "new_export_run": latest.get("run"), **plan}
         write_json_atomic(paths["back_dry"], report)
@@ -1139,9 +1153,9 @@ def cmd_back(args, paths):
     log(f"back: saved old Postgres dump {dump_path}")
     seq_report = replace_old_database(db_url, new_rows)
     log(f"back: replaced old Postgres tables and raised {len(seq_report)} sequences in one transaction")
-    objects_report = copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required_back_objects(new_rows), paths["root"])
+    objects_report = copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required_back_objects(new_rows, args.missing_ok), paths["root"])
     log(f"back: copied {len(objects_report['copied'])} new objects to Spaces, verified {len(objects_report['already_present_verified'])} existing; nothing deleted")
-    verification = verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before)
+    verification = verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before, args.missing_ok)
     report = {
         "back_at": datetime.now(timezone.utc).isoformat(),
         "dump": str(dump_path),
@@ -1170,6 +1184,7 @@ class Args:
         self.mapping = None
         self.out = None
         self.dry_run = False
+        self.missing_ok = []
         i = 1
         while i < len(argv):
             a = argv[i]
@@ -1185,6 +1200,9 @@ class Args:
             elif a == "--out":
                 i += 1
                 self.out = argv[i]
+            elif a == "--missing-ok":
+                i += 1
+                self.missing_ok.append(argv[i])
             elif a == "--dry-run":
                 self.dry_run = True
             else:

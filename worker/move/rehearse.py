@@ -59,6 +59,7 @@ from botocore.config import Config
 HERE = Path(__file__).resolve().parent
 BLOOD_ROOT = HERE.parent.parent
 WORKER = BLOOD_ROOT / "worker"
+UNFINISHED = "11111111-2222-4333-8444-555555555555"
 MOVE = WORKER / "move" / "move.py"
 HARNESS = WORKER / "move" / "worker_harness.mjs"
 SERVER = Path(os.environ.get("VCHAT_OLD_SERVER", str(BLOOD_ROOT.parent / "vChat" / "server"))).resolve()
@@ -599,6 +600,8 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
                 "INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES (%s, %s, NOW(), %s)",
                 (new_id, len(data), str(alice_id)),
             )
+            # A phone that lost its connection halfway through a photo: Django has the row, the bucket never got the bytes.
+            conn.execute("INSERT INTO blobs_blob (id, size, created_at, uploader_id) VALUES (%s, 4321, NOW(), %s)", (UNFINISHED, str(alice_id)))
             conn.execute("UPDATE users_user SET last_name = 'Changed' WHERE username = 'synthetic'")
             conn.commit()
         self.changed_key = key
@@ -669,7 +672,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         temp = self.tmp / "watched-temp"
         temp.mkdir()
         env = {**self.move_env(self.worker_a, state), "TMPDIR": str(temp)}
-        res = subprocess.run([sys.executable, str(MOVE), "back", "--state", str(state)], env=env, capture_output=True, text=True, timeout=120,
+        res = subprocess.run([sys.executable, str(MOVE), "back", "--state", str(state), "--missing-ok", f"blobs/{UNFINISHED}"], env=env, capture_output=True, text=True, timeout=120,
                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (200_000, 200_000)))
         assert res.returncode != 0, res.stdout
         left = [p for p in (Path(state) / "backups").glob("*") ] + list(temp.iterdir()) + [p for g in ("copy-*", "back-*") for p in Path(state).glob(g)]
@@ -697,9 +700,20 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         })
         return env
 
-    def run_move(self, worker, state, *args, check=True, timeout=300):
-        cmd = [sys.executable, str(MOVE), args[0], "--state", str(state), *args[1:]]
+    def run_move(self, worker, state, *args, check=True, timeout=300, plain=False):
+        confirmed = ("--missing-ok", f"blobs/{UNFINISHED}") if args[0] in ("verify", "finalize", "back") and not plain else ()
+        cmd = [sys.executable, str(MOVE), args[0], "--state", str(state), *args[1:], *confirmed]
         return run(cmd, env=self.move_env(worker, state), check=check, timeout=timeout)
+
+    def export_now(self, state):
+        """The runbook's command; the harness has no clock of its own, so the minute timer is rung here."""
+        import threading
+        ring = threading.Timer(5, lambda: http_req("POST", self.worker_a["worker_url"] + "/__cron", b"", {"x-cron": "* * * * *"}))
+        ring.start()
+        res = run([sys.executable, str(MOVE.with_name("export_now.py")), "--url", self.worker_a["worker_url"], "--bucket", R2_BUCKET], env=self.move_env(self.worker_a, state), check=False)
+        ring.join()
+        assert res.returncode == 0 and "export ok: vchat run=" in res.stdout, (res.stdout, res.stderr)
+        self.checks.append("an export made right after opening passes check_export.py")
 
     def run_load_with_interrupt(self, worker, state):
         env = self.move_env(worker, state)
@@ -863,6 +877,9 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         orphan_key = "blobs/orphan-after-close"
         new_s3 = s3_client(self.worker_a["s3_endpoint"], "move-r2-key", "move-r2-secret")
         new_s3.put_object(Bucket=R2_BUCKET, Key=orphan_key, Body=b"orphan after close")
+        res = self.run_move(self.worker_a, state, "back", check=False, plain=True)
+        assert res.returncode != 0 and f"--missing-ok blobs/{UNFINISHED}" in res.stderr and not list((state / "backups").glob("*.dump")), res.stderr[-1200:]
+        self.checks.append("the way back names it too, before it writes anything")
         dry = self.run_move(self.worker_a, state, "back", "--dry-run")
         dry_report = json.loads((Path(state) / "back_dry_run.json").read_text())
         assert dry_report["dry_run"] is True
@@ -1098,12 +1115,16 @@ def main():
         r.stop_harness(r.worker_b)
         r.worker_b = None
 
+        res = r.run_move(r.worker_a, state, "finalize", check=False, plain=True); r.verify_http_closed(r.worker_a)
+        assert res.returncode != 0 and f"--missing-ok blobs/{UNFINISHED}" in res.stderr, res.stderr[-1200:]
+        r.checks.append("a photo whose upload never finished is named, and the app opens only once it is confirmed")
         r.step("move finalize (full verification itself)", lambda: r.run_move(r.worker_a, state, "finalize"))
         r.checks.append("finalize passed full verification and opened the app")
         closed = {k: r.timings[k] for k in ("move export (final)", "move copy --phase final", "move load (interrupt + resume)", "move finalize (full verification itself)")}
         print(f"CLOSED {sum(closed.values()):.1f} s: {closed}", flush=True)
         st, _, _, body = http_req("GET", r.worker_a["worker_url"] + "/api/me")
         assert st == 401, (st, body)
+        r.step("the nightly export right after opening", lambda: r.export_now(state))
         r.step("post-switch changes (all kinds) on new app", lambda: r.post_switch_changes(state))
         r.step("an account whose name the unfixed app left half-changed", r.leave_stale_name)
         r.step("close, back dry-run, pg_dump, back transaction, Spaces copy, both-way verify", lambda: r.back_dry_and_back(state))

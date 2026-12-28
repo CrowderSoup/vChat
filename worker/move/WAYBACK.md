@@ -13,7 +13,7 @@ The way back is two explicit commands:
 ... worker/move/move.py close --state STATE
 
 # 2. Inspect the complete plan without changing old Postgres or Spaces.
-... worker/move/move.py back --dry-run --state STATE
+... worker/move/move.py back --dry-run --state STATE   # --missing-ok blobs/ID for each photo it names whose upload never finished
 
 # 3. The real back (old Django must be stopped):
 ... worker/move/move.py back --state STATE
