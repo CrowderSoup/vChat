@@ -39,6 +39,14 @@ On the last commit: `node test.mjs` 55 passed; `node dev/compare.mjs` 43 the sam
 
 On the last commit: `node test.mjs` 56 passed; `node dev/compare.mjs` 43 the same; both rehearsals passed. The new export hasn't run on Cloudflare. Making the snapshot is still one call, since it is the one moment in time: 46 ms for 20,000 messages here, and it grows with the rows.
 
+## Review 2026-12-28 (small review)
+
+| Finding | Commit | What changed |
+|---|---|---|
+| C1 | 1757836 | cleanup takes exports' 30-day/newest-3 retention first; expired photos are tombstoned at prune and deleted in bounded chunks of 50 after a fresh reference check, without the unknown-object guard; the guard stays only for bucket objects no row or tombstone names, so a bad listing refuses once and deletes neither kind's files. `node test.mjs` section CLEAN-2 covers 200 expired photos of 300, exports before a refusal, and 150 missing rows out of 300 refusing and deleting nothing; schema migration 5 adds `expired_blobs` |
+
+On 1757836: `node test.mjs` 57 passed.
+
 ## Open
 
 - An old fault in the clients, also in the live app: last-resort key packages are refused by every client (`UnsupportedExtension`), so nobody can start a chat with a device that has run out of one-time ones. `port/RESTORE.md`, "What happens to the chats". Not changed: it needs a new release of the apps.
