@@ -732,7 +732,7 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
             _ => return Core_bad("rows must be a list"),
         }
     }
-    if mut_rows.len() > 200 { return Core_bad("batch too large") }
+    if mut_rows.len() > 500 { return Core_bad("batch too large") }
     let after = Core_text_at(v, "after") ?? ""
     let source_opt: Option<i64> = Core_int_at(v, "source_rows")
     let digest_opt: Option<str> = Core_text_at(v, "digest")
@@ -974,7 +974,7 @@ pub fn Load_link_email(o: artery.Durable, args: Core_Args) -> str needs { artery
     Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(mut_names[0].clone())}}")
 }
 
-pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
+pub fn Load_verify_rows(o: artery.Durable) -> Vec<str> needs { artery.Storage } fails { artery.BindingError } {
     let failures: Vec<str> = []
     let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
     let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
@@ -1035,6 +1035,11 @@ pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<s
     for t in Ops_seq_source_tables() {
         if !seen_tables.contains(t) { failures.push("missing sequence for $t") }
     }
+    failures
+}
+
+/// What has to be in R2.
+fn Load_files(o: artery.Durable) -> (Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
     let rels = o.sql("SELECT blob_key, size, sha256 FROM releases_release ORDER BY id", [])?
     let rel_json: Vec<str> = []
     for r in rels {
@@ -1045,16 +1050,17 @@ pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<s
     for b in blobs {
         blob_json.push("{\"id\":${Core_quote(b.text("id"))},\"size\":${b.int("size")}}")
     }
-    (failures, rel_json, blob_json)
+    (rel_json, blob_json)
 }
 
 pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let (failures, rel_json, blob_json) = Load_verify_parts(o, args)?
+    let failures: Vec<str> = if Core_bool_at(args.value.clone(), "files_only") ?? false { [] } else { Load_verify_rows(o)? }
+    let (rel_json, blob_json) = Load_files(o)?
     Core_ok("{\"failures\":${Core_json_str_list(failures)},\"releases\":[${std.text.join(rel_json, ",")}],\"blobs\":[${std.text.join(blob_json, ",")}]}")
 }
 
 pub fn Load_finalize(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let (failures, _, _) = Load_verify_parts(o, args)?
+    let failures = Load_verify_rows(o)?
     if failures.len() > 0 {
         return Core_env(409, "{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}")
     }

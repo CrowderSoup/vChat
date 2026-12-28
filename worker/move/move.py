@@ -26,6 +26,7 @@ Environment (no production credentials belong in the repo):
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -72,6 +73,9 @@ SEQ_TABLE = {
     "mls_waiting_id_seq": "mls_waiting", "push_notice_id_seq": "push_notice",
     "releases_release_id_seq": "releases_release", "releases_downloadlink_id_seq": "releases_downloadlink",
 }
+
+
+AT_ONCE = 8  # files at a time
 
 
 class MoveError(RuntimeError):
@@ -204,7 +208,7 @@ def make_s3(which):
         "s3", endpoint_url=endpoint, region_name=region,
         aws_access_key_id=access, aws_secret_access_key=secret,
         config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
-                      retries={"max_attempts": 5, "mode": "standard"}),
+                      max_pool_connections=2 * AT_ONCE, retries={"max_attempts": 5, "mode": "standard"}),
     )
     return client, bucket
 
@@ -275,6 +279,18 @@ def cmd_export(args, paths):
     log(f"exported {len(manifest['tables'])} tables / {rows} rows to {paths['export']} in one REPEATABLE READ snapshot")
 
 
+def at_once(work, items):
+    """work(item) for all, several at a time; answers as they come. Stops at the first error."""
+    with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
+        jobs = [pool.submit(work, i) for i in items]
+        try:
+            for job in concurrent.futures.as_completed(jobs):
+                yield job.result()
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
 def cmd_copy(args, paths):
     check_not_finalized()
     phase = args.phase if args and args.phase else "live"
@@ -286,21 +302,18 @@ def cmd_copy(args, paths):
     inv = json.loads(inv_path.read_text()) if inv_path.exists() else {"objects": {}}
     inv.setdefault("objects", {})
     source = s3_list(old_client, old_bucket)
-    copied = skipped = 0
-    tmpdir = paths["root"]
+    there = {o["key"]: o["size"] for o in s3_list(new_client, new_bucket)}
+    todo = []
     for item in source:
+        prev = inv["objects"].get(item["key"])
+        same = prev and prev.get("source_etag") == item["etag"] and prev.get("size") == item["size"] and prev.get("sha256")
+        # Same source fingerprint and destination object present; final copies only changes.
+        if not (same and there.get(item["key"]) == item["size"]):
+            todo.append(item)
+
+    def copy(item):
         key = item["key"]
-        prev = inv["objects"].get(key)
-        need = True
-        if prev and prev.get("source_etag") == item["etag"] and prev.get("size") == item["size"] and prev.get("sha256"):
-            head = s3_head(new_client, new_bucket, key)
-            if head is not None and head[0] == item["size"]:
-                # Same source fingerprint and destination object present; final copies only changes.
-                need = False
-        if not need:
-            skipped += 1
-            continue
-        with tempfile.TemporaryFile(dir=tmpdir) as tmp:  # no name: gone by itself if the tool dies
+        with tempfile.TemporaryFile(dir=paths["root"]) as tmp:  # no name: gone by itself if the tool dies
             # Re-read source metadata and stream once, hashing as we go.
             try:
                 res = old_client.get_object(Bucket=old_bucket, Key=key)
@@ -309,10 +322,7 @@ def cmd_copy(args, paths):
             body = res["Body"]
             h = hashlib.sha256()
             size = 0
-            while True:
-                chunk = body.read(1024 * 1024)
-                if not chunk:
-                    break
+            while chunk := body.read(1024 * 1024):
                 h.update(chunk)
                 tmp.write(chunk)
                 size += len(chunk)
@@ -329,7 +339,7 @@ def cmd_copy(args, paths):
         new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, expected_size=size)
         if new_size != size or new_sha != src_sha:
             raise MoveError(f"checksum mismatch after copy {key}: source {src_sha}/{size}, dest {new_sha}/{new_size}")
-        inv["objects"][key] = {
+        return key, {
             "size": size,
             "sha256": src_sha,
             "source_etag": item["etag"],
@@ -337,9 +347,15 @@ def cmd_copy(args, paths):
             "phase": phase,
             "copied_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    try:
+        for n, (key, done) in enumerate(at_once(copy, todo), 1):
+            inv["objects"][key] = done
+            if n % 50 == 0:
+                write_json_atomic(inv_path, inv)
+    finally:  # also what was done before an error or a stop: the next run goes on from there
         write_json_atomic(inv_path, inv)
-        copied += 1
-    log(f"copy {phase}: copied {copied}, skipped unchanged {skipped}, total source objects {len(source)}")
+    log(f"copy {phase}: copied {len(todo)}, skipped unchanged {len(source) - len(todo)}, total source objects {len(source)}")
 
 
 def load_mapping(mapping_arg, paths):
@@ -455,7 +471,7 @@ def cmd_load(args, paths):
         while idx < len(rows_parsed):
             row = rows_parsed[idx]
             row_bytes = len(json.dumps(row, separators=(",", ":")))
-            if batch and (len(batch) >= 100 or batch_bytes + row_bytes > 4 * 1024 * 1024):
+            if batch and (len(batch) >= 500 or batch_bytes + row_bytes > 4 * 1024 * 1024):
                 res = load_step(table, after, batch, source_rows, digest)
                 after = str(res.get("next", after) or after)
                 progress["tables"][table] = {"index": idx, "after": after}
@@ -466,7 +482,7 @@ def cmd_load(args, paths):
             batch.append(row)
             batch_bytes += row_bytes
             idx += 1
-            if len(batch) >= 100 or batch_bytes >= 4 * 1024 * 1024:
+            if len(batch) >= 500 or batch_bytes >= 4 * 1024 * 1024:
                 res = load_step(table, after, batch, source_rows, digest)
                 after = str(res.get("next", after) or after)
                 progress["tables"][table] = {"index": idx, "after": after}
@@ -501,11 +517,12 @@ def object_digest(table):
     return int(js["rows"]), str(js["digest"])
 
 
-def verify_all(paths):
+def verify_all(paths, opening=False):
     errors = []
-    st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": False}, {"x-load-key": load_key()})
-    if st != 200 or not isinstance(js, dict) or js.get("status") != "verified" or js.get("finalized") is not False:
-        raise MoveError(f"object verification failed: HTTP {st} {txt[:1000]}")
+    if not opening:  # the object does this itself in the call that opens it; see cmd_finalize
+        st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": False}, {"x-load-key": load_key()})
+        if st != 200 or not isinstance(js, dict) or js.get("status") != "verified" or js.get("finalized") is not False:
+            raise MoveError(f"object verification failed: HTTP {st} {txt[:1000]}")
     if not paths["export"].exists() or not paths["mapping"].exists():
         raise MoveError("state needs export/ and mapping.json (run export and load --mapping first)")
     links, _ = load_mapping(None, paths)
@@ -537,18 +554,20 @@ def verify_all(paths):
         old_by_key = {o["key"]: o for o in old_objects}
         old_hashes = {}
 
-        for obj in old_objects:
+        def compare(obj):
             key = obj["key"]
-            old_size, old_sha = s3_stream_hash(old_client, old_bucket, key, expected_size=obj["size"])
-            old_hashes[key] = (old_size, old_sha)
+            old = s3_stream_hash(old_client, old_bucket, key, expected_size=obj["size"])
             try:
-                new_size, new_sha = s3_stream_hash(new_client, new_bucket, key)
+                new = s3_stream_hash(new_client, new_bucket, key)
             except MoveError as e:
-                errors.append(f"new bucket missing/unreadable object {key}: {e}")
-                continue
-            if new_size != old_size or new_sha != old_sha:
-                errors.append(f"bucket object mismatch {key}: old {old_size}/{old_sha} != new {new_size}/{new_sha}")
+                return key, old, f"new bucket missing/unreadable object {key}: {e}"
+            return key, old, None if new == old else f"bucket object mismatch {key}: old {old[0]}/{old[1]} != new {new[0]}/{new[1]}"
+
+        for key, old, wrong in at_once(compare, old_objects):
+            old_hashes[key] = old
             checked_objects += 1
+            if wrong:
+                errors.append(wrong)
 
         for blob in old_blobs:
             key = f"blobs/{blob['id']}"
@@ -598,7 +617,9 @@ def cmd_verify(args, paths):
 
 def cmd_finalize(args, paths):
     check_not_finalized()
-    verify_all(paths)
+    # Old database and bucket against the new ones; then the object's own checks (counts, digests, sequences, rows that point
+    # nowhere, files in R2), and only if all of that is right it opens, in the same call. Running `verify` just before adds nothing.
+    verify_all(paths, opening=True)
     st, js, txt = http_json("POST", "/api/_load/verify", {"finalize": True}, {"x-load-key": load_key()})
     if st != 200 or not isinstance(js, dict) or js.get("status") != "verified" or js.get("finalized") is not True:
         raise MoveError(f"finalize failed: HTTP {st} {txt[:500]}")

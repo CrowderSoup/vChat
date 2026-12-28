@@ -130,8 +130,14 @@ function objectEtag(obj) {
 	return obj.etag || obj.httpEtag || `"${obj.size}-${obj.uploaded ? obj.uploaded.getTime() : obj.uploaded}"`;
 }
 
+// VCHAT_DELAY=1: every answer as late as the trial on Cloudflare saw it from the laptop (2026-12-27), so that a rehearsal
+// shows what a move costs there. Here everything answers at once, which hides a loop that asks for one thing after another.
+const later = (ms) => process.env.VCHAT_DELAY === "1" ? new Promise((r) => setTimeout(r, ms)) : null;
+let s3Now = 0, s3Most = 0;
 const proxy = http.createServer(async (req, res) => {
 	try {
+		await later(180);
+		if (req.url === "/__s3") { res.end(String(s3Most)); s3Most = 0; return; }
 		const chunks = [];
 		for await (const c of req) chunks.push(c);
 		const buf = Buffer.concat(chunks);
@@ -179,7 +185,10 @@ const proxy = http.createServer(async (req, res) => {
 });
 
 const s3 = http.createServer(async (req, res) => {
+	s3Most = Math.max(s3Most, ++s3Now);
+	res.on("close", () => s3Now--);
 	try {
+		await later({ PUT: 900, GET: 100 }[req.method] ?? 60);
 		const u = new URL(req.url, `http://127.0.0.1:${s3.address().port}`);
 		const segs = u.pathname.split("/").filter(Boolean);
 		const bucket = segs.shift() ?? "";

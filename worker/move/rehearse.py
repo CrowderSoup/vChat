@@ -557,11 +557,11 @@ gid = base64.b64encode(os.urandom(18)).decode()
 g = Group.objects.create(id=gid, epoch=0, created_by=synth_dev)
 GroupMember.objects.create(group=g, device=synth_dev)
 existing = Envelope.objects.count()
-need = max(0, 20000 - existing)
+need = max(0, int(os.environ.get("VCHAT_ENVELOPES", "20000")) - existing)
 rows = [Envelope(recipient=synth_dev, group=g, kind="application", epoch=0, sender=synth_dev, data=os.urandom(96)) for _ in range(need)]
 Envelope.objects.bulk_create(rows, batch_size=1000)
 existing_blobs = Blob.objects.count()
-for i in range(max(0, 300 - existing_blobs)):
+for i in range(max(0, int(os.environ.get("VCHAT_PHOTOS", "300")) - existing_blobs)):
     bid = __import__("uuid").UUID(bytes=os.urandom(16))
     data = (f"synthetic-blob-{i:04d}-".encode() * 16)[:256]
     Blob.objects.create(id=bid, uploader=alice_dev, size=len(data))
@@ -1018,7 +1018,11 @@ def main():
         state = r.tmp / "state-a"
         r.step("move export (live)", lambda: r.run_move(r.worker_a, state, "export"))
         r.step("exports are private and never left behind", lambda: r.private_exports(state))
+        http_req("GET", r.worker_a["worker_url"] + "/__s3")
         r.step("move copy --phase live", lambda: r.run_move(r.worker_a, state, "copy", "--phase", "live"))
+        most = int(http_req("GET", r.worker_a["worker_url"] + "/__s3")[3])
+        assert most >= 4, f"files are copied one after another (at most {most} at a time)"
+        r.checks.append(f"up to {most} files are copied at a time")
         r.step("move load of the live export (given up later)", lambda: r.run_move(r.worker_a, state, "load", "--mapping", str(r.mapping_path)))
         r.step("live source changes", r.live_mutation)
         r.step("freeze old server (stop Django)", r.stop_django)
@@ -1057,9 +1061,9 @@ def main():
         (state_b / "export" / "manifest.json").write_text(json.dumps(manifest_b, indent=2, sort_keys=True) + "\n")
         r.run_move(r.worker_b, state_b, "copy", "--phase", "live")
         r.run_move(r.worker_b, state_b, "load", "--mapping", str(r.mapping_path))
-        res = r.run_move(r.worker_b, state_b, "verify", check=False)
+        res = r.run_move(r.worker_b, state_b, "finalize", check=False); r.verify_http_closed(r.worker_b)
         assert res.returncode != 0 and ("mls_envelope" in res.stderr and "!=" in res.stderr), res.stderr[-1200:]
-        r.checks.append("omitted row refused by verify (old DB digest differed)")
+        r.checks.append("omitted row refused by finalize alone, and the app stays closed (old DB digest differed)")
         req_body = json.dumps({
             "table": "mls_envelope", "after": "", "rows": [omitted],
             "source_rows": real_meta["rows"], "digest": real_meta["sha256"],
@@ -1078,17 +1082,17 @@ def main():
         target_key = f"blobs/{blob[0]}"
         orig_bytes = old_s3.get_object(Bucket=OLD_BUCKET, Key=target_key)["Body"].read()
         new_b.delete_object(Bucket=R2_BUCKET, Key=target_key)
-        res = r.run_move(r.worker_b, state_b, "verify", check=False)
+        res = r.run_move(r.worker_b, state_b, "finalize", check=False); r.verify_http_closed(r.worker_b)
         assert res.returncode != 0 and target_key in (res.stderr + res.stdout), res.stderr[-1200:]
-        r.checks.append("omitted blob refused by verify")
+        r.checks.append("omitted blob refused by finalize alone, and the app stays closed")
         new_b.put_object(Bucket=R2_BUCKET, Key=target_key, Body=orig_bytes)
         r.run_move(r.worker_b, state_b, "verify")
         bad_bytes = bytearray(orig_bytes)
         bad_bytes[0] ^= 0xFF
         new_b.put_object(Bucket=R2_BUCKET, Key=target_key, Body=bytes(bad_bytes))
-        res = r.run_move(r.worker_b, state_b, "verify", check=False)
+        res = r.run_move(r.worker_b, state_b, "finalize", check=False); r.verify_http_closed(r.worker_b)
         assert res.returncode != 0 and target_key in (res.stderr + res.stdout), res.stderr[-1200:]
-        r.checks.append("changed byte refused by verify (old vs new bucket checksum)")
+        r.checks.append("changed byte refused by finalize alone, and the app stays closed (old vs new bucket checksum)")
         new_b.put_object(Bucket=R2_BUCKET, Key=target_key, Body=orig_bytes)
         r.run_move(r.worker_b, state_b, "verify")
         r.stop_harness(r.worker_b)
@@ -1096,6 +1100,8 @@ def main():
 
         r.step("move finalize (full verification itself)", lambda: r.run_move(r.worker_a, state, "finalize"))
         r.checks.append("finalize passed full verification and opened the app")
+        closed = {k: r.timings[k] for k in ("move export (final)", "move copy --phase final", "move load (interrupt + resume)", "move finalize (full verification itself)")}
+        print(f"CLOSED {sum(closed.values()):.1f} s: {closed}", flush=True)
         st, _, _, body = http_req("GET", r.worker_a["worker_url"] + "/api/me")
         assert st == 401, (st, body)
         r.step("post-switch changes (all kinds) on new app", lambda: r.post_switch_changes(state))

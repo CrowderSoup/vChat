@@ -2324,7 +2324,7 @@ section("D1 repeatable load steps, lost answers, conflicts and rollback", async 
 		assert.equal(r.status, 400);
 		assert.ok(r.json.error.includes("handle_fold"), r.text);
 		// batch too large
-		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: Array.from({ length: 201 }, (_, i) => acct(100 + i, `u${i}`)) });
+		r = await loadCall(call, "/api/_load/step", { table: "accounts", after: "", rows: Array.from({ length: 501 }, (_, i) => acct(100 + i, `u${i}`)) });
 		assert.equal(r.status, 400);
 		// lock/auth and disabled route when finalized
 		assert.equal((await call("POST", "/api/_load/step", { table: "accounts", after: "", rows: [] })).status, 404);

@@ -45,7 +45,7 @@ class Object:
             def send(): self.call("step", {"table": t, "after": "", "rows": batch, "source_rows": len(rows[t]), "digest": digest})
             for r in rows[t]:
                 n = len(json.dumps(r))
-                if batch and (len(batch) == 100 or size + n > 4 << 20): send(); batch, size = [], 0
+                if batch and (len(batch) == 500 or size + n > 4 << 20): send(); batch, size = [], 0
                 batch.append(r); size += n
             send()
 

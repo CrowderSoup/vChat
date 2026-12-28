@@ -510,7 +510,6 @@ pub fn Core_cron_export_cleanup_done(checked: i64, candidates: u64, deleted: i64
 }
 
 pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
-    let args = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body.clone(), origin.clone(), "")
     let env = ""
     let custom = false
     if Core_test_mode() {
@@ -527,7 +526,9 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
         }
     }
     if !custom {
-        env = Store.write(Store.named("global"), "load_read_verify", args)?
+        // When it opens the app, load_finalize checks the rows itself, in the same atomic call. Once is enough.
+        let rargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body.clone(), origin.clone(), "\"files_only\":${if finalize { "true" } else { "false" }}")
+        env = Store.write(Store.named("global"), "load_read_verify", rargs)?
     }
     let (vst, vb) = Core_env_split(env)
     if vst != 200 { return Core_resp_error(503, "verification unavailable status $vst") }
@@ -572,27 +573,25 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
         }
     }
     let Some(blob_items) = Core_list_at(v.clone(), "blobs") else { return Core_resp_error(503, "verification response missing blobs") }
+    // R2 lists a thousand files with their sizes in one call; asking for each file would be a call for every photo. Both are in
+    // the order of their names, so one walk along the two finds what is missing.
+    let names: Vec<str> = []
+    let sizes: Vec<i64> = []
+    let cursor = ""
+    while blob_items.len() > 0 {
+        let page = Files.list(artery.R2List { prefix: "blobs/", cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+        for obj in page.objects { names.push(obj.key.clone()); sizes.push(obj.size.to_i64()) }
+        if !page.truncated || page.cursor.len() == 0 || page.cursor == cursor { break }
+        cursor = page.cursor.clone()
+    }
+    let at: u64 = 0
     for x in blob_items {
-        if !Core_is_obj(x.clone()) { failures.push("malformed blob record".clone()); continue }
-        let id = Core_text_at(x.clone(), "id")
-        let size = Core_int_at(x, "size")
-        if id is .None || size is .None {
-            failures.push("malformed blob record".clone())
-            continue
-        }
-        let bid = id ?? ""
-        let bsize = size ?? -1
-        if bid.len() == 0 || bsize < 0 {
-            failures.push("malformed blob record".clone())
-            continue
-        }
-        let bkey = "blobs/$bid"
-        match Files.get(bkey.clone())? {
-            .None => { if !missing_ok.contains(bkey.clone()) { failures.push("missing R2 blob $bkey") } },
-            .Some(obj) => {
-                if obj.size.to_i64() != bsize { failures.push("R2 blob size mismatch $bkey") }
-            },
-        }
+        let bkey = "blobs/${Core_text_at(x.clone(), "id") ?? ""}"
+        let bsize = Core_int_at(x, "size") ?? -1
+        if bkey.len() == 6 || bsize < 0 { failures.push("malformed blob record".clone()); continue }
+        while at < names.len() && names[at] < bkey { at += 1 }
+        if at >= names.len() || names[at] != bkey { if !missing_ok.contains(bkey.clone()) { failures.push("missing R2 blob $bkey") } }
+        else if sizes[at] != bsize { failures.push("R2 blob size mismatch $bkey") }
     }
     if failures.len() > 0 {
         return artery.Response.json(409, Core_spaced_json("{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}"))
