@@ -19,7 +19,7 @@ docker run -d --name vchat-port-test-$$ -e POSTGRES_PASSWORD=postgres -e POSTGRE
 cd server && uv sync --locked
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat uv run python manage.py makemigrations --check --dry-run
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55539/vchat uv run pytest -q -p no:xdist
-docker rm -f vchat-port-test-...
+docker rm -f -v vchat-port-test-...
 ```
 
 Verified: **No changes detected**; **83 passed, 23 skipped in 5.16s** (23 skips =

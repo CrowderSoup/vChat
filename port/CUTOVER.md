@@ -10,15 +10,19 @@ loaded again; there is no force option. The old database and bucket are only rea
 
 | | first copy (nobody waits) | closed: export, last copy, load, finalize |
 |---|---:|---:|
-| on Cloudflare, trial of 2026-12-27: 20,000 messages, 300 photos | 389 s | 143 s (0.8 + 17.7 + 42.2 + verify 40.3 + finalize 42.4) |
-| the same size now, estimated | 40 s | 25 s (1.2 + 2.7 + 12.2 + 8.9) |
-| **50,000 messages, 1,500 photos**, estimated | 195 s | **61 s** (2.0 + 4.7 + 25.0 + 29.2) |
+| **measured on Cloudflare**, second trial, 2026-12-28: 20,000 messages, 300 photos | 50 s | **20 to 22 s** (0.7 + 2.1 + 10.8 + 6.0) |
+| the first trial, 2026-12-27, before the changes below | 389 s | 143 to 155 s |
+| 50,000 messages, 1,500 photos, **estimated** | 195 s | **61 s** (2.0 + 4.7 + 25.0 + 29.2) |
 
 Files go eight at a time now, a step loads 500 rows, and everything is compared once instead of twice while people wait: `finalize` does all of it itself. **The estimate** is
 `VCHAT_DELAY=1 VCHAT_ENVELOPES=50000 VCHAT_PHOTOS=1500 worker/move/rehearse.py`: the real programs against the local Worker, where every answer to the laptop takes 180 ms, a file written 900 ms and one read 100 ms, as the trial saw them.
-It hasn't run on Cloudflare since. It has one message to a row; 50,000 waiting is far more than there will be, since the server only holds what a device hasn't fetched yet. Photos from the last 30 days count most.
+For the measured size it said 25 s closed (20 to 22 measured) and 40 s for the first copy (50 measured), so expect the first copy to take longer than it says. It has one message to a row; 50,000 waiting is far more than there will be, since the server only holds what a device hasn't fetched yet. Photos from the last 30 days count most.
 
 That is the programs. By hand come stopping (3 minutes), the look in step 6 (10), the export and backup in step 7 (5 to 15) and the names (5). Tell people **30 to 45 minutes**.
+
+Also measured there: a photo whose upload was cut off costs 6.5 s more (`finalize` refuses once); close 0.5 s, `back --dry-run` 71 s, `back` 83 s with 301 new photos, reopen 0.8 s; a restore from the backup 63 s.
+Most of both `back` times was the app's export, which read ten rows at a time then: `export_now.py` took 132 to 633 s. It reads by size now: 20,000 messages took 59 s before and take 3 s now, on the laptop with 25 ms
+for each call to the object. **Not measured on Cloudflare since.**
 
 ## 1. Days before (nobody waits)
 
@@ -50,7 +54,7 @@ move() { uv run -q --with psycopg --with boto3 python worker/move/move.py "$@" -
 move status            # {"finalized": false, "closed": false}
 ```
 
-## 3. First copy (people go on chatting; about 3 minutes for 1,500 photos)
+## 3. First copy (people go on chatting; about 4 minutes for 1,500 photos)
 
 ```sh
 move export
@@ -64,7 +68,7 @@ Stopped halfway? The same command goes on from there. Do it again the same eveni
 In the old app's folder: `kamal app stop`. Check that `kamal app containers` shows nothing running and `https://vchat.crowdersoup.com/healthz` doesn't answer. The old database and bucket stay on. If something still writes there,
 step 6 sees it and refuses.
 
-## 5. Export, last copy, load (32 s)
+## 5. Export, last copy, load (13 s measured for 20,000 messages; 32 s estimated for 50,000)
 
 ```sh
 move export
@@ -74,7 +78,7 @@ move load --mapping /path/to/reviewed-mapping.json
 
 Stopped halfway? The same command goes on from there. The mapping misses an account? Add it and run `load` again. A newer export after a load was started: `move reset`, then these three again.
 
-## 6. Verify and open (29 s), then look
+## 6. Verify and open (6 s measured with 300 photos; 29 s estimated with 1,500), then look
 
 ```sh
 move finalize
@@ -98,7 +102,8 @@ The new address is open now; the phones still ask the old name. Look:
 python3 worker/move/export_now.py --url $VCHAT_NEW_SERVER --bucket vchat-files          # and LOAD_KEY, R2_* from step 2
 ```
 
-It asks the app for its nightly export now, waits until it is published (a minute, plus the export: some seconds) and checks it with `check_export.py`. It has to end with
+It asks the app for its nightly export now, waits until it is published (a minute, plus the export: some seconds) and checks it with `check_export.py`. After a deploy the minute timer needs about 100 s for its first run: don't deploy in between.
+It has to end with
 `export ok: vchat run=…`. `the export failed`: read why, and run it again; two never run together.
 
 Then on the home server `"enabled": true` for `vchat` in `/etc/vsuite-backup/apps.json`, and the rest of "Switching an app on" in `vSuite-blood/common/backup/README.md`, until it says `vchat: ok` with that run and `backup ok`.

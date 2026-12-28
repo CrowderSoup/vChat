@@ -27,7 +27,17 @@ U+2028 and U+0085, and a newer export replaces a started load.
 | M14 | f81c043 | `move/restore.py`, `port/RESTORE.md`, `move/rehearse_restore.py` (fails without each of its four protections) |
 
 On the last commit: `node test.mjs` 55 passed; `node dev/compare.mjs` 43 the same, 0 different; `python3 move/rehearse.py` and `python3 move/rehearse_restore.py` passed.
-All local: nothing after the trial was tried on Cloudflare, so the closed times in the runbook are estimates that say so.
+
+## After the second trial (`vSuite-blood/trial/small2/REPORT.md`)
+
+| Point | Commit | What changed |
+|---|---|---|
+| 1 | 02bcfd1 | the local bucket refuses an empty list cursor like R2 (`dev/as_cloudflare.mjs`); the app never sent one |
+| 2 | 9608880 | `verify_back`: a row made on a whole second. The way there and the restore compare a text with itself, and vHub brings every time to one form first: no other place has it |
+| 3 | a055bfe | the export reads by rows and bytes (500 rows, 512 KB) and makes the digest outside the object (section EXPORT-20K) |
+| 4 | the commit after | measured times in `port/CUTOVER.md` |
+
+The new export hasn't run on Cloudflare. Making the snapshot is still one call, since it is the one moment in time: 46 ms for 20,000 messages here, and it grows with the rows.
 
 ## Open
 
