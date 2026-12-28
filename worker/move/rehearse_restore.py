@@ -10,7 +10,7 @@ What port/RESTORE.md says about chats that are stuck or unsafe is checked here, 
 import glob, json, os, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[2] / "vSuite-blood/common/backup")]
+sys.path[:0] = [str(HERE.parents[2] / "vSuite-blood/common/backup"), str(HERE)]
 import rehearse
 from rehearse import CRON_KEY, LOAD_KEY, OPS_KEY, http_req
 from export_postgres import spec_pairs, table_digest
@@ -100,15 +100,17 @@ try:
     load(now, "verify", {"finalize": True})
     device("old", "alice")                      # Alice's old phone
     device("alice", "alice"); do("old", "approve", r.ids["alice"]); do("alice", "sync")
-    device("tablet", "alice"); do("alice", "approve", r.ids["tablet"]); do("tablet", "sync"); do("alice", "sync")
+    device("tablet", "alice"); do("alice", "sync"); do("alice", "approve", r.ids["tablet"]); do("tablet", "sync"); do("alice", "sync")
     for n in PEOPLE[1:7]: device(n, n)
     ab, cd, fg = do("alice", "dm", "bob")[0]["id"], do("carol", "dm", "dave")[0]["id"], do("frank", "dm", "gina")[0]["id"]
     for who, chat in (("alice", ab), ("carol", cd), ("frank", fg)): do(who, "send", chat, "hello")
     for n in PEOPLE[1:7] + ["tablet", "old", "alice"]: do(n, "sync")
+    for n in ("tablet", "bob", "old"): do(n, "sync")  # Alice's sync let her other devices in
+    assert epoch("tablet", ab) == epoch("alice", ab) == epoch("bob", ab)
     (r.tmp / "photo.jpg").write_bytes(b"\xff\xd8 PHOTO \xff\xd9" * 99)
     photo = do("alice", "photo", ab, str(r.tmp / "photo.jpg"), "a photo")[0]["id"]; do("bob", "sync")
     bearer = {"authorization": f"Bearer {r.cli_tokens['bob']}"}
-    st = http_req("POST", now["worker_url"] + "/api/push/token", {"fcm_token": "bobs-phone"}, bearer)[0]
+    st = http_req("POST", now["worker_url"] + "/api/devices/current/push", {"fcm_token": "bobs-phone"}, bearer)[0]
     started = http_req("POST", now["worker_url"] + "/api/blobs", {"size": 1234}, bearer)
     do("alice", "send", ab, "waiting at the time of the export")
     ok("people chat, a phone has push, and one photo's upload never finished", st == 200 and started[0] in (200, 201), (st, started))
@@ -116,6 +118,7 @@ try:
 
     # --- the night, and what happens after it ---
     night = cron(now); lost = everything("a"); T = int(time.time())
+    os.environ["LOAD_KEY"] = LOAD_KEY
     R = rehearsal.Rehearsal(f"{r.tmp}/backup", "vchat", "vchat-files"); print("with the real age" if R.real_age else "with a stand-in for age")
     said = R.backup(now["s3_endpoint"], T + 3600)
     ok("an encrypted backup of the night", night["outcome"] == "ok" and "backup ok" in said and sum(map(len, lost.values())) > 50, (night, said))
@@ -131,7 +134,7 @@ try:
 
     # --- everything is lost. A new, empty Worker ---
     now = r.worker_b = r.start_harness("b"); base = now["worker_url"]
-    script = HERE / "restore.py"; target = f"worker={base},bucket=vchat-files"; os.environ["LOAD_KEY"] = LOAD_KEY
+    script = HERE / "restore.py"; target = f"worker={base},bucket=vchat-files"
     restore = lambda *more: R.restore(script, target, now["s3_endpoint"], *more)
     s3 = rehearsal.client(now["s3_endpoint"])
     cron(now)
@@ -149,7 +152,6 @@ try:
     again = restore("--missing-ok", never); ok("a second time is refused", again.returncode == 1 and "has been open" in again.stderr and everything("b") == back, again.stderr)
 
     # --- the same, apart from the two things that devices need ---
-    last_resort = sorted(map(repr, []))
     packages = {t: back.pop(t) for t in ["mls_keypackage"]}["mls_keypackage"]; had = lost.pop("mls_keypackage")
     jump = back["sequences"].pop("mls_envelope") - lost["sequences"].pop("mls_envelope")
     ok("every table has every row and every sequence its number: accounts, links, devices, push tokens, chats, members, waiting messages",
@@ -171,7 +173,8 @@ try:
     ok("and Alice his answer", cli("bob", "send", ab, "yes")[0] and got("alice") == (["yes"], 0))
     ok("a photo from before the export is there", cli("bob", "getphoto", photo, str(r.tmp / "got.jpg"))[0] and (r.tmp / "got.jpg").read_bytes() == (r.tmp / "photo.jpg").read_bytes())
     ok("the signed-out phone isn't put back into the chat", epoch("alice", ab) == ahead, (epoch("alice", ab), ahead))
-    ok("STUCK: the tablet missed changes that are lost: it can't read the chat, and can't write in it", got("tablet")[1] > 0 and not cli("tablet", "send", ab, "from the tablet")[0])
+    raw = do("tablet", "sync"); tried = cli("tablet", "send", ab, "from the tablet")
+    ok("STUCK: the tablet missed changes that are lost: it can't read the chat, and can't write in it", any(e.get("event") == "undecryptable" for e in raw) and not tried[0], (raw, tried))
     revoke("tablet"); device("tablet again", "alice"); do("alice", "sync"); do("alice", "approve", r.ids["tablet again"]); do("alice", "sync"); do("tablet again", "sync"); do("bob", "sync")
     ok("signing out and in on it, and letting it in, repairs that", cli("tablet again", "send", ab, "from the tablet")[0] and got("bob")[0] == ["from the tablet"])
 
@@ -188,12 +191,15 @@ try:
 
     # --- a chat that was made after the backup ---
     ok("DEAD: a chat from after the backup can't be written in or left", not cli("erin", "send", made_after, "hello?")[0] and not cli("erin", "leave", made_after)[0] and do("erin", "dm", "frank")[0]["id"] == made_after)
-    device("hal", "hal"); hello = do("hal", "dm", "erin")[0]["id"]; do("hal", "send", hello, "I'm new")
+    device("hal", "hal"); early = cli("hal", "dm", "erin"); do("erin", "sync")
+    ok("nobody can start a chat with Erin until her device has been online again and made new key packages (no client accepts a last-resort one)", not early[0] and "UnsupportedExtension" in early[2], early)
+    hello = do("hal", "dm", "erin")[0]["id"]; do("hal", "send", hello, "I'm new")
     ok("somebody new reaches Erin, whose used key package isn't given out again", got("erin")[0] == ["I'm new"])
     device("frank again", "frank"); fresh = do("frank again", "dm", "erin")[0]["id"]; do("frank again", "send", fresh, "from my new sign-in")
     ok("one of the two signs out and in, and starts the chat anew", got("erin")[0] == ["from my new sign-in"])
     ok("devices have made new key packages by themselves", sql("b", "SELECT COUNT(*) FROM mls_keypackage WHERE last_resort = 0 AND device_id = ?", r.ids["bob"])[0][0] >= 5)
-    ok("and the restored app makes its own nightly export", cron(now)["outcome"] == "ok" and any(k["key"] == "exports/latest.json" for k in s3_all()) if (s3_all := lambda: list(rehearsal.client(now["s3_endpoint"]).list_all("vchat-files"))) else False)
+    night = cron(now); keys = [k["key"] for k in rehearsal.client(now["s3_endpoint"]).list_all("vchat-files")]
+    ok("and the restored app makes its own nightly export", night["outcome"] == "ok" and "exports/latest.json" in keys, (night, keys))
 finally: r.cleanup()
 
 if failed: print(f"\n{len(failed)} FAILED: {failed}"); sys.exit(1)

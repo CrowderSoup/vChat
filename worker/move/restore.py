@@ -8,7 +8,7 @@ end-to-end encrypted chats, is in port/RESTORE.md. Read that first.
 import argparse, json, os, sys, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
-sys.path[:0] = [HERE, os.path.join(os.path.dirname(os.path.dirname(WORKER)), "vSuite-blood/common/backup")]
+sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(WORKER)), "vSuite-blood/common/backup"), HERE]  # this order: this file is called restore too
 import restore
 from export_postgres import SPECS, spec_pairs, table_digest
 

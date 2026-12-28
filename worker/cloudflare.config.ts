@@ -2,7 +2,7 @@ import { bindings, defineConfig, exports } from "cf/config";
 
 export default defineConfig({
 	worker: {
-		name: "vchat",
+		name: process.env.VCHAT_WORKER_NAME ?? "vchat", // another name is another, empty object: port/RESTORE.md
 		compatibilityDate: "2026-12-22",
 		entrypoint: "./worker.js",
 		exports: { Store: exports.durableObject({ storage: "sqlite" }) },
