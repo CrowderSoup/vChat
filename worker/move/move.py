@@ -131,7 +131,8 @@ def load_key():
 def http_json(method, path, body=None, headers=None, timeout=180):
     base = server_url()
     data = None
-    hdrs = {"accept": "application/json"}
+    # Cloudflare refuses urllib's own name (403, error 1010).
+    hdrs = {"accept": "application/json", "user-agent": "vchat-move/1"}
     if body is not None:
         data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         hdrs["content-type"] = "application/json"
@@ -153,7 +154,7 @@ def http_json(method, path, body=None, headers=None, timeout=180):
 
 
 def http_get(path, timeout=30):
-    req = urllib.request.Request(server_url() + path, method="GET")
+    req = urllib.request.Request(server_url() + path, method="GET", headers={"user-agent": "vchat-move/1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read().decode("utf-8", "replace")

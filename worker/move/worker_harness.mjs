@@ -142,6 +142,8 @@ const proxy = http.createServer(async (req, res) => {
 			res.end("{}");
 			return;
 		}
+		// Cloudflare turns away programs that call themselves Python (error 1010) before the Worker sees anything.
+		if (/^python/i.test(req.headers["user-agent"] ?? "") || !req.headers["user-agent"]) { res.statusCode = 403; res.end("error code: 1010"); return; }
 		if (req.url === "/__cron" && req.method === "POST") {
 			// The nightly trigger, through the Worker's own scheduled().
 			const out = await (await mf.getWorker()).scheduled({ cron: "0 3 * * *", scheduledTime: new Date() });

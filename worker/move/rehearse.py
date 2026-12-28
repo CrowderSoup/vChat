@@ -83,7 +83,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def http_req(method, url, body=None, headers=None, redirect=True, timeout=60):
-    hdrs = dict(headers or {})
+    hdrs = {"user-agent": "vchat-move/1", **(headers or {})}
     data = None
     if body is not None:
         if isinstance(body, (bytes, bytearray)):
@@ -1066,7 +1066,7 @@ def main():
         }).encode()
         req = urllib.request.Request(
             r.worker_b["worker_url"] + "/api/_load/step", data=req_body, method="POST",
-            headers={"content-type": "application/json", "x-load-key": LOAD_KEY},
+            headers={"content-type": "application/json", "x-load-key": LOAD_KEY, "user-agent": "vchat-move/1"},
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             assert resp.status == 200, resp.status
