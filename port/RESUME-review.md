@@ -50,6 +50,6 @@ On 1757836: `node test.mjs` 57 passed. Follow-up test adaptation 8b05a3c: `node 
 ## Open
 
 - An old fault in the clients, also in the live app: last-resort key packages are refused by every client (`UnsupportedExtension`), so nobody can start a chat with a device that has run out of one-time ones. `port/RESTORE.md`, "What happens to the chats". Not changed: it needs a new release of the apps.
-- `Mls_epoch` follows a member after a restore: a choice for Aaron to confirm (`port/RESTORE.md`).
+- `Mls_epoch` follows a member after a restore: confirmed by Aaron on 2026-12-28 (`port/RESTORE.md`).
 - `reset` empties the tables but not the new bucket. Files copied for the earlier export stay there; the next `copy`
   and `verify` check every file the old server has, not extra ones.
