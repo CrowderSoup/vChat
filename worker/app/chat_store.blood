@@ -9,8 +9,8 @@ pub fn Core_apply_schema_migrations(o: artery.Durable) -> i64 needs { artery.Sto
         let parsed = (try std.num.parse_i64(rows[0].text("v"))).ok()
         if parsed is .Some(n) { ver = n }
     }
-    if ver > 4 {
-        fail artery.BindingError { binding: "schema", reason: "database schema ${ver} is newer than this app (4)" }
+    if ver > 5 {
+        fail artery.BindingError { binding: "schema", reason: "database schema ${ver} is newer than this app (5)" }
     }
     if ver < 2 {
         let _ = o.exec("CREATE TABLE IF NOT EXISTS export_snapshots (run TEXT NOT NULL, table_name TEXT NOT NULL, PRIMARY KEY (run, table_name))", [])?
@@ -26,6 +26,11 @@ pub fn Core_apply_schema_migrations(o: artery.Durable) -> i64 needs { artery.Sto
         let _ = o.exec("CREATE TABLE IF NOT EXISTS release_uploads (upload_id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, version TEXT NOT NULL, version_code INTEGER NOT NULL, size INTEGER NOT NULL, filename TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','failed','aborted')), response TEXT NOT NULL DEFAULT '', completed_at TEXT, error TEXT NOT NULL DEFAULT '')", [])?
         let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '4') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
         ver = 4
+    }
+    if ver < 5 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS expired_blobs (id TEXT PRIMARY KEY, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '5') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 5
     }
     ver
 }
@@ -193,7 +198,7 @@ pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, a
             Blobs_store(o, op, args)?
         } else if op == "release_upsert" || op == "release_upload_admin" || op == "dl_index" || op == "dl_file" {
             Releases_store(o, op, args)?
-        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_export_now" || op == "ops_read_snapshot_page" || op == "ops_job_record" || op == "ops_service_close" || op == "ops_service_reopen" || op == "media_guard" || op == "load_step" || op == "load_reset" || op == "load_restore" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_expired_done" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_export_now" || op == "ops_read_snapshot_page" || op == "ops_job_record" || op == "ops_service_close" || op == "ops_service_reopen" || op == "media_guard" || op == "load_step" || op == "load_reset" || op == "load_restore" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
             Ops_store(o, op, args)?
         } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
             Web_store(o, op, args)?

@@ -540,7 +540,8 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "ops_service_reopen" { return Ops_service_reopen(o, args)? }
     if op == "media_guard" { return Core_ok("{\"ok\":true}") }
     if op == "ops_prune" { return Ops_prune(o, args)? }
-    if op == "ops_read_r2_refs" { return Ops_r2_refs(o)? }
+    if op == "ops_read_r2_refs" { return Ops_r2_refs(o, Core_arg_now_ms(args))? }
+    if op == "ops_expired_done" { return Ops_expired_done(o, args)? }
     if op == "ops_read_import_status" {
         let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
         let finalized = fin.len() > 0 && fin[0].text("v") == "1"
@@ -614,19 +615,49 @@ pub fn Ops_prune(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
     let r1 = o.exec("DELETE FROM mls_envelope WHERE created_at < ?", [Core_t(cutoff.clone())])?
     Core_fault_at(args, "mid")?
     let r2 = o.exec("DELETE FROM mls_delivery WHERE created_at < ?", [Core_t(cutoff.clone())])?
+    let _ = o.exec("INSERT OR IGNORE INTO expired_blobs (id, created_at) SELECT id, created_at FROM blobs_blob WHERE created_at < ?", [Core_t(cutoff.clone())])?
     let r3 = o.exec("DELETE FROM blobs_blob WHERE created_at < ?", [Core_t(cutoff.clone())])?
     let r4 = o.exec("DELETE FROM push_notice WHERE claimed_at IS NOT NULL AND claimed_at < ?", [Core_t(cutoff.clone())])?
     Core_housekeeping(o, Core_arg_text(args, "now"))?
     Core_ok("{\"deleted_envelopes\":${r1.changes},\"deleted_deliveries\":${r2.changes},\"deleted_blobs\":${r3.changes},\"deleted_notices\":${r4.changes}}")
 }
 
-pub fn Ops_r2_refs(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn Ops_r2_refs(o: artery.Durable, now_ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let keys: Vec<str> = []
-    let b = o.sql("SELECT id FROM blobs_blob ORDER BY id", [])?
-    for r in b { keys.push("blobs/${r.text("id")}") }
+    let expired: Vec<str> = []
+    let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let b = o.sql("SELECT id, created_at FROM blobs_blob ORDER BY id", [])?
+    for r in b {
+        let k = "blobs/${r.text("id")}"
+        if r.text("created_at") < cutoff {
+            if !expired.contains(k.clone()) { expired.push(k) }
+        } else if !keys.contains(k.clone()) { keys.push(k) }
+    }
+    let eb = o.sql("SELECT id FROM expired_blobs ORDER BY id", [])?
+    for r in eb {
+        let k = "blobs/${r.text("id")}"
+        if !keys.contains(k.clone()) && !expired.contains(k.clone()) { expired.push(k) }
+    }
     let rel = o.sql("SELECT blob_key FROM releases_release ORDER BY blob_key", [])?
-    for r in rel { keys.push(r.text("blob_key")) }
-    Core_ok("{\"keys\":${Core_json_str_list(keys)}}")
+    for r in rel {
+        let k = r.text("blob_key")
+        if !keys.contains(k.clone()) { keys.push(k) }
+    }
+    Core_ok("{\"keys\":${Core_json_str_list(keys)},\"expired\":${Core_json_str_list(expired)}}")
+}
+
+pub fn Ops_expired_done(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    let Some(items) = Core_list_at(v, "ids") else { return Core_bad("ids is required") }
+    let ids: Vec<str> = []
+    for x in items {
+        match x {
+            .Str { value } => ids.push(value.clone()),
+            _ => return Core_bad("ids must be strings"),
+        }
+    }
+    let _ = o.exec("DELETE FROM expired_blobs WHERE id IN (SELECT value FROM json_each(?))", [Core_t(Core_json_str_list(ids))])?
+    Core_ok("{\"ok\":true}")
 }
 
 pub fn Load_text_at(v: std.json.Value, key: str) -> str {
@@ -689,7 +720,7 @@ pub fn Load_reset(o: artery.Durable) -> str needs { artery.Storage } fails { art
     let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
     if (fin.len() > 0 && fin[0].text("v") == "1") || Core_service_closed(o)? { return Core_json_err(409, "load finalized") }
     // Rows that point at others go first.
-    for t in ["mls_envelope", "mls_delivery", "mls_groupmember", "mls_waiting", "mls_keypackage", "mls_group", "push_notice", "devices_devicelogin", "blobs_blob", "releases_downloadlink", "releases_release", "devices_device", "account_links", "account_no_link", "accounts", "source_sequences", "import_state"] {
+    for t in ["mls_envelope", "mls_delivery", "mls_groupmember", "mls_waiting", "mls_keypackage", "mls_group", "push_notice", "devices_devicelogin", "blobs_blob", "expired_blobs", "releases_downloadlink", "releases_release", "devices_device", "account_links", "account_no_link", "accounts", "source_sequences", "import_state"] {
         let _ = o.exec("DELETE FROM $t", [])?
     }
     for t in Ops_seq_source_tables() { let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(t)])? }
@@ -708,7 +739,7 @@ pub fn Load_restore(o: artery.Durable, args: Core_Args) -> str needs { artery.St
     if (Core_text_at(v, "action") ?? "") == "begin" {
         let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
         if fin.len() > 0 { return Core_json_err(409, "the target isn't empty: this app has been open") }
-        for t in ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "release_uploads", "releases_downloadlink", "push_notice", "push_timers", "work_outbox", "sessions", "source_sequences", "import_state", "sqlite_sequence"] {
+        for t in ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "expired_blobs", "releases_release", "release_uploads", "releases_downloadlink", "push_notice", "push_timers", "work_outbox", "sessions", "source_sequences", "import_state", "sqlite_sequence"] {
             let n = (o.sql("SELECT COUNT(*) AS n FROM $t", [])?)[0].int("n")
             if n > 0 { return Core_json_err(409, "the target isn't empty: $t has $n rows") }
         }

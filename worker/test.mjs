@@ -3496,7 +3496,7 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			assert.ok(await bucket.get("other/not-ours"));
 			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
 			for (let i = 0; i < 20; i++) {
-				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2025-01-01T00:00:00.000000+00:00',NULL)` });
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'${isoAt(future - 86400000)}',NULL)` });
 				await bucket.put(`blobs/keep-${i}`, Buffer.from("k"));
 			}
 			await bucket.put("blobs/orphan", Buffer.from("o"));
@@ -3516,7 +3516,7 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			const future = Date.now() + 25 * 3600 * 1000;
 			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
 			for (let i = 0; i < 20; i++) {
-				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'2025-01-01T00:00:00.000000+00:00',NULL)` });
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('keep-${i}',1,'${isoAt(future - 86400000)}',NULL)` });
 				await bucket.put(`blobs/keep-${i}`, Buffer.from("k"));
 			}
 			await bucket.put("blobs/orphan-a", Buffer.from("a"));
@@ -3577,6 +3577,66 @@ section("CLEAN-1 cleanup rejects bad refs, waits for finalize, keeps exports ret
 			}
 			assert.ok(!(await bucket.get("exports/rinv36/manifest.json")), "invalid export outside 30 days removed");
 			assert.ok(await bucket.get("exports/latest.json"), "latest pointer kept");
+		} finally { await mf.dispose(); }
+	}
+});
+
+// ---------------------------------------------------------------------------
+section("CLEAN-2 expired photos go without the guard; unknown objects still refuse; export retention first", async () => {
+	{
+		const { mf, call } = await start({ unfinalized: true });
+		try {
+			const bucket = await mf.getR2Bucket("FILES");
+			const future = Date.now() + 31 * 86400 * 1000;
+			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			for (let i = 0; i < 300; i++) {
+				const created = i < 200 ? isoAt(future - 31 * 86400000) : isoAt(future);
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('p-${i}',1,'${created}',NULL)` });
+				await bucket.put(`blobs/p-${i}`, Buffer.from("x"));
+			}
+			let r = await cron(call, "prune", { testNowMs: future });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.deleted_blobs, 200, r.text);
+			r = await cron(call, "cleanup", { testNowMs: future });
+			assert.equal(r.status, 200, r.text);
+			assert.equal(r.json.deleted, 200, r.text);
+			for (let i = 0; i < 200; i++) assert.ok(!(await bucket.get(`blobs/p-${i}`)), `expired photo ${i} should be gone`);
+			for (let i = 200; i < 300; i++) assert.ok(await bucket.get(`blobs/p-${i}`), `living photo ${i} must stay`);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM expired_blobs"))[0].n, 0, "tombstones cleared after deletion");
+		} finally { await mf.dispose(); }
+	}
+	{
+		// A bug where rows are missing for half of the bucket: the unknown objects are refused and nothing is deleted;
+		// old exports are still pruned first.
+		const { mf, call } = await start({ unfinalized: true });
+		try {
+			const bucket = await mf.getR2Bucket("FILES");
+			const future = Date.now() + 25 * 3600 * 1000;
+			await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
+			for (let i = 0; i < 300; i++) await bucket.put(`blobs/m-${i}`, Buffer.from("m"));
+			for (let i = 0; i < 150; i++) {
+				await call("POST", "/api/_test/exec", { sql: `INSERT INTO blobs_blob (id,size,created_at,uploader_id) VALUES ('m-${i}',1,'${isoAt(future)}',NULL)` });
+			}
+			const exportRuns = [["old-run", 50], ["keep-1", 45], ["keep-2", 40], ["keep-3", 35]];
+			for (const [run, days] of exportRuns) {
+				const key = `exports/${run}/accounts-0.ndjson`;
+				const data = Buffer.from('{"id":1}\n');
+				await bucket.put(key, data);
+				const manifest = { version: 2, run, created_at: isoAt(future - days * 86400000), rows: 1,
+					tables: [{ table: "accounts", rows: 1, row_digest: "a".repeat(64), pieces: [{ key, rows: 1, bytes: data.length, file_sha256: crypto.createHash("sha256").update(data).digest("hex") }] }] };
+				await bucket.put(`exports/${run}/manifest.json`, Buffer.from(JSON.stringify(manifest)));
+			}
+			const key = "exports/old-run/accounts-0.ndjson";
+			await bucket.put("exports/latest.json", Buffer.from('{"run":"old-run"}'));
+			const r = await cron(call, "cleanup", { testNowMs: future });
+			assert.equal(r.status, 409, r.text);
+			assert.ok(r.text.includes("too much"), r.text);
+			for (let i = 0; i < 300; i++) assert.ok(await bucket.get(`blobs/m-${i}`), `unknown or living blob ${i} must not be deleted`);
+			assert.equal((await query(call, "SELECT count(*) AS n FROM blobs_blob"))[0].n, 150);
+			assert.ok(!(await bucket.get("exports/old-run/manifest.json")), "old export is still deleted before the refusal");
+			assert.ok(!(await bucket.get(key)), "old export piece is still deleted before the refusal");
+			for (const run of ["keep-1", "keep-2", "keep-3"]) assert.ok(await bucket.get(`exports/${run}/manifest.json`), `${run} stays as one of newest three`);
+			assert.ok(await bucket.get("exports/latest.json"), "latest pointer is kept");
 		} finally { await mf.dispose(); }
 	}
 });
@@ -4058,17 +4118,17 @@ section("SCHEMA-1 numbered schema migrations run once and restore v1 objects on 
 	try {
 		let s = await start({ persist: dir });
 		let q = await query(s.call, "SELECT v FROM meta WHERE k='schema'");
-		assert.equal(q[0].v, "4");
-		for (const t of ["job_state", "release_uploads", "export_snapshots"]) {
+		assert.equal(q[0].v, "5");
+		for (const t of ["job_state", "release_uploads", "export_snapshots", "expired_blobs"]) {
 			assert.equal((await s.call("POST", "/api/_test/direct", { sql: `DROP TABLE ${t}` })).status, 200);
 		}
 		await s.call("POST", "/api/_test/exec", { sql: "UPDATE meta SET v='1' WHERE k='schema'" });
 		await s.mf.dispose();
 		s = await start({ persist: dir });
 		q = await query(s.call, "SELECT v FROM meta WHERE k='schema'");
-		assert.equal(q[0].v, "4");
-		const names = await query(s.call, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('export_snapshots','job_state','release_uploads') ORDER BY name");
-		assert.deepEqual(names.map((x) => x.name), ["export_snapshots", "job_state", "release_uploads"]);
+		assert.equal(q[0].v, "5");
+		const names = await query(s.call, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('export_snapshots','job_state','release_uploads','expired_blobs') ORDER BY name");
+		assert.deepEqual(names.map((x) => x.name), ["expired_blobs", "export_snapshots", "job_state", "release_uploads"]);
 		await s.mf.dispose();
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });

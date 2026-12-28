@@ -272,17 +272,30 @@ pub fn Core_resp_error(status: u16, msg: str) -> artery.Response {
     res
 }
 
-pub fn Core_parse_ref_keys(body: str) -> Option<Vec<str>> {
+pub struct Core_Refs {
+    pub keys: Vec<str> = [],
+    pub expired: Vec<str> = [],
+}
+
+pub fn Core_parse_refs(body: str) -> Option<Core_Refs> {
     let Some(v) = Core_parse(body) else { return .None }
-    let Some(items) = Core_list_at(v, "keys") else { return .None }
-    let out: Vec<str> = []
+    let Some(items) = Core_list_at(v.clone(), "keys") else { return .None }
+    let Some(exp_items) = Core_list_at(v, "expired") else { return .None }
+    let keys: Vec<str> = []
     for x in items {
         match x {
-            .Str { value } => out.push(value.clone()),
+            .Str { value } => keys.push(value.clone()),
             _ => return .None,
         }
     }
-    .Some(out)
+    let expired: Vec<str> = []
+    for x in exp_items {
+        match x {
+            .Str { value } => expired.push(value.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(Core_Refs { keys, expired })
 }
 
 pub fn Core_cleanup_refs(now_s: str, now_sec: i64, now_ms: i64, origin: str, force_status: Option<i64>, force_body: Option<str>) -> (u16, str) needs { Store } fails { artery.BindingError } {
@@ -295,6 +308,15 @@ pub fn Core_cleanup_refs(now_s: str, now_sec: i64, now_ms: i64, origin: str, for
     let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), "", origin, "")
     let env = Store.write(Store.named("global"), "ops_read_r2_refs", args)?
     Core_env_split(env)
+}
+
+pub fn Core_ack_expired(now_s: str, now_sec: i64, now_ms: i64, origin: str, ids: Vec<str>) -> bool needs { Store } fails { artery.BindingError } {
+    if ids.len() == 0 { return true }
+    let body = "{\"ids\":${Core_json_str_list(ids)}}"
+    let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
+    let env = Store.write(Store.named("global"), "ops_expired_done", args)?
+    let (st, _) = Core_env_split(env)
+    st == 200
 }
 
 pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
@@ -311,59 +333,9 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
     let finalized = Core_bool_at(gv, "finalized") ?? false
     if !finalized { return Core_resp_error(409, "cleanup refused before import_finalized") }
     if Core_bool_at(gv, "closed") ?? false { return Core_resp_error(503, "service closed") }
-    // Only blobs/ and releases/; find old keys, check fresh references before any delete and enforce limits.
-    let old_keys: Vec<str> = []
-    let checked: i64 = 0
-    for prefix in ["blobs/", "releases/"] {
-        let cursor = ""
-        while true {
-            let page = Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
-            for obj in page.objects {
-                checked += 1
-                let up = obj.uploaded.to_i64()
-                if up > 0 && now_ms > up + 86400000 {
-                    old_keys.push(obj.key.clone())
-                }
-            }
-            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
-                cursor = page.cursor.clone()
-            } else { break }
-        }
-    }
-    let (first_status, first_body) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
-    if first_status != 200 { return Core_resp_error(503, "cleanup references status ${first_status}") }
-    let Some(first_keys) = Core_parse_ref_keys(first_body) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
-    let candidates: Vec<str> = []
-    for key in old_keys {
-        if (key.starts_with("blobs/") || key.starts_with("releases/")) && !first_keys.contains(key.clone()) {
-            candidates.push(key.clone())
-        }
-    }
-    if candidates.len().to_i64() > 100 || (checked > 0 && candidates.len().to_i64() * 10 > checked) {
-        return artery.Response.json(409, Core_spaced_json("{\"error\":\"cleanup would delete too much\",\"candidates\":${candidates.len()},\"checked\":$checked}"))
-    }
-    let deleted: i64 = 0
-    let kept_ref: i64 = 0
-    let at: u64 = 0
-    while at < candidates.len() {
-        let end: u64 = if at + 50 > candidates.len() { candidates.len() } else { at + 50 }
-        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
-        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
-        let Some(keys) = Core_parse_ref_keys(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
-        let i = at
-        while i < end {
-            let key = candidates[i].clone()
-            if keys.contains(key.clone()) {
-                kept_ref += 1
-            } else {
-                Files.delete(key.clone())?
-                deleted += 1
-            }
-            i += 1
-        }
-        at = end
-    }
-    // Exports: keep 30 days and always the newest three that verify; never treat them as orphan R2 files.
+
+    // Exports: own retention (30 days plus newest three verified) comes before any refusal, so a
+    // guard refusal never stops old exports (who talks to whom) from going.
     let export_keys: Vec<str> = []
     let ecursor = ""
     while true {
@@ -383,7 +355,7 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
             if !runs.contains(run.clone()) { runs.push(run) }
         }
     }
-    let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let export_cutoff = Core_timestamp(now_ms - 30 * 86400000)
     let valid_runs: Vec<str> = []
     let valid_times: Vec<str> = []
     let run_times: Vec<str> = []
@@ -450,7 +422,7 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
     }
     let keep: Vec<str> = []
     for i in 0..valid_runs.len() {
-        if valid_times[i] >= cutoff { keep.push(valid_runs[i].clone()) }
+        if valid_times[i] >= export_cutoff { keep.push(valid_runs[i].clone()) }
     }
     // Newest three valid by created_at (descending).
     let order: Vec<u64> = []
@@ -480,13 +452,112 @@ pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str,
         for ri in 0..runs.len() {
             if runs[ri] == run { run_time = run_times[ri].clone(); break }
         }
-        let old = run_time.len() > 0 && run_time < cutoff
+        let old = run_time.len() > 0 && run_time < export_cutoff
         if !keep.contains(run.clone()) && old {
             Files.delete(key.clone())?
             mut_export_deleted += 1
         }
     }
-    Core_cron_export_cleanup_done(checked, candidates.len(), deleted, kept_ref, mut_export_deleted, keep.len())
+
+    // Only blobs/ and releases/; find old keys, check fresh references before any delete.
+    let old_keys: Vec<str> = []
+    let all_keys: Vec<str> = []
+    let checked: i64 = 0
+    for prefix in ["blobs/", "releases/"] {
+        let cursor = ""
+        while true {
+            let page = Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                checked += 1
+                all_keys.push(obj.key.clone())
+                let up = obj.uploaded.to_i64()
+                if up > 0 && now_ms > up + 86400000 {
+                    old_keys.push(obj.key.clone())
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { break }
+        }
+    }
+    let (first_status, first_body) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+    if first_status != 200 { return Core_resp_error(503, "cleanup references status ${first_status}") }
+    let Some(state0) = Core_parse_refs(first_body) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+    let live_keys = state0.keys
+    let expired_keys = state0.expired
+
+    // Objects whose own row says why they go (expired photos, kept as tombstones by prune):
+    // deleted in bounded portions with a fresh reference check right before each part, without
+    // the unknown-object guard. Clear tombstones whose object is already absent.
+    let expired_due: Vec<str> = []
+    let expired_absent: Vec<str> = []
+    for k in expired_keys.clone() {
+        if live_keys.contains(k.clone()) { continue }
+        if all_keys.contains(k.clone()) {
+            if old_keys.contains(k.clone()) { expired_due.push(k.clone()) }
+        } else {
+            expired_absent.push(k.clone())
+        }
+    }
+    if expired_absent.len() > 0 {
+        let _ = Core_ack_expired(now_s.clone(), now_sec, now_ms, origin.clone(), expired_absent.clone())?
+    }
+    let mut_expired_deleted: i64 = 0
+    let eat: u64 = 0
+    while eat < expired_due.len() {
+        let eend: u64 = if eat + 50 > expired_due.len() { expired_due.len() } else { eat + 50 }
+        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
+        let Some(rs) = Core_parse_refs(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+        let done_ids: Vec<str> = []
+        let i = eat
+        while i < eend {
+            let key = expired_due[i].clone()
+            if !rs.keys.contains(key.clone()) && rs.expired.contains(key.clone()) {
+                Files.delete(key.clone())?
+                mut_expired_deleted += 1
+                if key.starts_with("blobs/") { done_ids.push(key[6..].clone()) }
+            }
+            i += 1
+        }
+        if done_ids.len() > 0 {
+            let _ = Core_ack_expired(now_s.clone(), now_sec, now_ms, origin.clone(), done_ids.clone())?
+        }
+        eat = eend
+    }
+
+    // Objects nobody knows (found only by listing the bucket) are still guarded.
+    let candidates: Vec<str> = []
+    for key in old_keys.clone() {
+        if (key.starts_with("blobs/") || key.starts_with("releases/")) && !live_keys.contains(key.clone()) && !expired_keys.contains(key.clone()) {
+            candidates.push(key.clone())
+        }
+    }
+    if candidates.len().to_i64() > 100 || (checked > 0 && candidates.len().to_i64() * 10 > checked) {
+        return artery.Response.json(409, Core_spaced_json("{\"error\":\"cleanup would delete too much\",\"candidates\":${candidates.len()},\"checked\":$checked}"))
+    }
+    let mut_deleted: i64 = mut_expired_deleted
+    let kept_ref: i64 = 0
+    let at: u64 = 0
+    while at < candidates.len() {
+        let end: u64 = if at + 50 > candidates.len() { candidates.len() } else { at + 50 }
+        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
+        let Some(rs) = Core_parse_refs(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+        let i = at
+        while i < end {
+            let key = candidates[i].clone()
+            if rs.keys.contains(key.clone()) || rs.expired.contains(key.clone()) {
+                kept_ref += 1
+            } else {
+                Files.delete(key.clone())?
+                mut_deleted += 1
+            }
+            i += 1
+        }
+        at = end
+    }
+    Core_cron_export_cleanup_done(checked, candidates.len(), mut_deleted, kept_ref, mut_export_deleted, keep.len())
 }
 
 pub fn Core_cron_export_cleanup_done(checked: i64, candidates: u64, deleted: i64, kept_ref: i64, export_deleted: i64, exports_kept: u64) -> artery.Response {
