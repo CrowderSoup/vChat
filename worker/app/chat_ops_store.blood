@@ -530,6 +530,7 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
     if op == "load_step" { return Load_step(o, args)? }
     if op == "load_reset" { return Load_reset(o)? }
+    if op == "load_restore" { return Load_restore(o, args)? }
     if op == "load_link_email" { return Load_link_email(o, args)? }
     if op == "load_read_verify" { return Load_read_verify(o, args)? }
     if op == "load_finalize" { return Load_finalize(o, args)? }
@@ -670,7 +671,48 @@ pub fn Load_reset(o: artery.Durable) -> str needs { artery.Storage } fails { art
         let _ = o.exec("DELETE FROM $t", [])?
     }
     for t in Ops_seq_source_tables() { let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(t)])? }
+    let _ = o.exec("DELETE FROM meta WHERE k = 'import_restore'", [])?
     Core_ok("{\"reset\":true}")
+}
+
+pub fn Load_restoring(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    o.sql("SELECT v FROM meta WHERE k = 'import_restore' LIMIT 1", [])?.len() > 0
+}
+
+/// Putting a backup back (move/restore.py). "begin" only in an object where nothing was ever written. From then on, rows go in
+/// as they are: the mapping rules of a move are about old accounts, and here people have signed up since.
+pub fn Load_restore(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    if (Core_text_at(v, "action") ?? "") == "begin" {
+        let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+        if fin.len() > 0 { return Core_json_err(409, "the target isn't empty: this app has been open") }
+        for t in ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "release_uploads", "releases_downloadlink", "push_notice", "push_timers", "work_outbox", "sessions", "source_sequences", "import_state", "sqlite_sequence"] {
+            let n = (o.sql("SELECT COUNT(*) AS n FROM $t", [])?)[0].int("n")
+            if n > 0 { return Core_json_err(409, "the target isn't empty: $t has $n rows") }
+        }
+        let _ = o.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('import_restore', '1')", [])?
+    }
+    let seqs: Vec<str> = []
+    for t in Ops_seq_source_tables() {
+        let cur = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(t.clone())])?
+        seqs.push("${Core_quote(t)}:${if cur.len() > 0 { cur[0].int("seq") } else { 0 }}")
+    }
+    Core_ok("{\"restoring\":${if Load_restoring(o)? { "true" } else { "false" }},\"sequences\":{${std.text.join(seqs, ",")}}}")
+}
+
+/// Devices know things that happened after the backup. In the same atomic call that opens the app:
+/// - They ask for envelopes after the last id they have seen, and that id is higher than the restored sequence. Without a jump
+///   everything new would be skipped, and then acknowledged and deleted.
+/// - A one-time key package that was used after the backup would be given out again. Its owner has thrown the key away, so that
+///   person would never get into the chat. The last-resort one stays, and every device makes new ones when it syncs.
+/// - push_timers isn't in the export, but notices point at its numbers.
+fn Load_restored(o: artery.Durable, now_s: str) needs { artery.Storage } fails { artery.BindingError } {
+    let seq = o.sql("SELECT seq FROM sqlite_sequence WHERE name = 'mls_envelope' LIMIT 1", [])?
+    Ops_seed_seq(o, "mls_envelope", (if seq.len() > 0 { seq[0].int("seq") } else { 0 }) + 1000000000)?
+    let _ = o.exec("DELETE FROM mls_keypackage WHERE last_resort = 0", [])?
+    Ops_seed_seq(o, "push_timers", (o.sql("SELECT COALESCE(MAX(timer_id), 0) AS m FROM push_notice", [])?)[0].int("m"))?
+    let _ = o.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('restored_at', ?)", [Core_t(now_s)])?
+    let _ = o.exec("DELETE FROM meta WHERE k = 'import_restore'", [])?
 }
 
 pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -695,7 +737,7 @@ pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Stora
     let source_opt: Option<i64> = Core_int_at(v, "source_rows")
     let digest_opt: Option<str> = Core_text_at(v, "digest")
     let now_s = Core_arg_text(args, "now")
-    if table == "account_links" { return Load_step_links(o, args, v, spec, pkspec, source_opt, digest_opt)? }
+    if table == "account_links" && !Load_restoring(o)? { return Load_step_links(o, args, v, spec, pkspec, source_opt, digest_opt)? }
     let target_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
     let cols = Ops_cols_names(spec.clone())
     let placeholders = Ops_placeholders(spec.split(",").len())
@@ -939,13 +981,14 @@ pub fn Load_verify_parts(o: artery.Durable, args: Core_Args) -> (Vec<str>, Vec<s
     if acct_state.len() == 0 { failures.push("accounts source count missing") }
     else if accts.len().to_i64() != acct_state[0].int("source_rows") { failures.push("accounts count ${accts.len()} != ${acct_state[0].int("source_rows")}") }
     let unmapped = o.sql("SELECT a.id, a.username FROM accounts a LEFT JOIN account_links l ON l.account_id = a.id LEFT JOIN account_no_link n ON n.account_id = a.id WHERE l.account_id IS NULL AND n.account_id IS NULL ORDER BY a.id", [])?
-    if unmapped.len() > 0 {
+    let restoring = Load_restoring(o)?
+    if unmapped.len() > 0 && !restoring {
         let parts: Vec<str> = []
         for a in unmapped { parts.push("${a.int("id")}:${a.text("username")}") }
         failures.push("unmapped accounts: ${std.text.join(parts, ", ")}")
     }
     let both = o.sql("SELECT count(*) AS n FROM account_no_link n JOIN account_links l ON l.account_id = n.account_id", [])?
-    if both.len() > 0 && both[0].int("n") > 0 { failures.push("accounts both linked and marked no link") }
+    if both.len() > 0 && both[0].int("n") > 0 && !restoring { failures.push("accounts both linked and marked no link") }
     let states = o.sql("SELECT table_name, source_rows, digest, done FROM import_state ORDER BY table_name", [])?
     for s in states {
         let t = s.text("table_name")
@@ -1016,6 +1059,7 @@ pub fn Load_finalize(o: artery.Durable, args: Core_Args) -> str needs { artery.S
         return Core_env(409, "{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}")
     }
     let now_s = Core_arg_text(args, "now")
+    if Load_restoring(o)? { Load_restored(o, now_s.clone())? }
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_phase', 'done') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_finalized', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
     let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_verified_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [Core_t(now_s)])?

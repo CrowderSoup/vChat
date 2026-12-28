@@ -78,6 +78,15 @@ pub fn Mls_leave(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs 
     Core_ok("{\"status\":\"left\"}")
 }
 
+/// After a restore the members can be further than the server: the commits since the backup are lost here, but not on their
+/// devices. Refusing them would leave that chat dead for everybody, so in a chat from before the restore the server follows
+/// whoever is ahead. It is only bookkeeping: what is true is decided by the devices.
+fn Mls_epoch(o: artery.Durable, gid: str, cur: i64, epoch: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    if epoch <= cur || epoch > cur + 1000 { return cur }
+    let run = o.exec("UPDATE mls_group SET epoch = ? WHERE id = ? AND created_at < (SELECT v FROM meta WHERE k = 'restored_at')", [Core_i(epoch), Core_t(gid)])?
+    if run.changes > 0 { epoch } else { cur }
+}
+
 pub fn Mls_commit(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
@@ -99,7 +108,7 @@ pub fn Mls_commit(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str needs
     if group_rows.len() == 0 || !Mls_locked_group(o, gid.clone(), a.device_id.clone())? {
         return Core_json_err(404, "not found")
     }
-    let cur = group_rows[0].int("epoch")
+    let cur = Mls_epoch(o, gid.clone(), group_rows[0].int("epoch"), epoch)?
     if epoch != cur { return Core_env(409, "{\"error\":\"stale epoch\",\"epoch\":$cur}") }
     // validate add/remove devices
     let add_ids: Vec<str> = []
@@ -178,7 +187,7 @@ pub fn Mls_message(o: artery.Durable, args: Core_Args, a: Core_Auth) -> str need
     if group_rows.len() == 0 || !Mls_locked_group(o, gid.clone(), a.device_id.clone())? {
         return Core_json_err(404, "not found")
     }
-    let cur = group_rows[0].int("epoch")
+    let cur = Mls_epoch(o, gid.clone(), group_rows[0].int("epoch"), epoch)?
     if epoch != cur { return Core_env(409, "{\"error\":\"stale epoch\",\"epoch\":$cur}") }
     let now_s = Core_arg_text(args, "now")
     let recipients = o.sql("SELECT d.id, d.user_id, d.revoked_at FROM devices_device d JOIN mls_groupmember gm ON gm.device_id = d.id WHERE gm.group_id = ? AND d.id != ? ORDER BY d.id", [Core_t(gid.clone()), Core_t(a.device_id.clone())])?

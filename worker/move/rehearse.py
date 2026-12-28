@@ -45,7 +45,7 @@ def _bootstrap_deps():
         cmd = ["uv", "run"]
         for dep in needed:
             cmd += ["--with", dep]
-        cmd += ["python", str(Path(__file__).resolve()), *sys.argv[1:]]
+        cmd += ["python", str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]  # also for rehearse_restore.py
         os.execvp("uv", cmd)
     print("rehearsal missing Python dependencies: " + ", ".join(needed) +
           "\nrun with: uv run --with psycopg --with boto3 python " + str(Path(__file__).resolve()), file=sys.stderr)

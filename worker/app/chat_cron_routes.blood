@@ -532,6 +532,11 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
     let (vst, vb) = Core_env_split(env)
     if vst != 200 { return Core_resp_error(503, "verification unavailable status $vst") }
     let Some(v) = Core_parse(vb) else { return Core_resp_error(503, "verification response unparsable") }
+    // Confirmed one by one by the operator: a row was written and its upload never finished, so nobody has the bytes.
+    let missing_ok: Vec<str> = []
+    if Core_list_at(Core_body_object(body.clone()), "missing_ok") is .Some(items) {
+        for x in items { if x is .Str { let .Str { value } = x else { continue }; missing_ok.push(value.clone()) } }
+    }
     let failures: Vec<str> = []
     let Some(failure_items) = Core_list_at(v.clone(), "failures") else { return Core_resp_error(503, "verification response missing failures") }
     for x in failure_items {
@@ -583,7 +588,7 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
         }
         let bkey = "blobs/$bid"
         match Files.get(bkey.clone())? {
-            .None => failures.push("missing R2 blob $bkey"),
+            .None => { if !missing_ok.contains(bkey.clone()) { failures.push("missing R2 blob $bkey") } },
             .Some(obj) => {
                 if obj.size.to_i64() != bsize { failures.push("R2 blob size mismatch $bkey") }
             },

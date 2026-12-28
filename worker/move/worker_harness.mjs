@@ -142,6 +142,12 @@ const proxy = http.createServer(async (req, res) => {
 			res.end("{}");
 			return;
 		}
+		if (req.url === "/__cron" && req.method === "POST") {
+			// The nightly trigger, through the Worker's own scheduled().
+			const out = await (await mf.getWorker()).scheduled({ cron: "0 3 * * *", scheduledTime: new Date() });
+			res.end(JSON.stringify(out));
+			return;
+		}
 		const headers = new Headers();
 		for (const [k, v] of Object.entries(req.headers)) {
 			if (v === undefined) continue;
@@ -179,13 +185,13 @@ const s3 = http.createServer(async (req, res) => {
 		const isList = !key && req.method === "GET" && (u.searchParams.get("list-type") === "2" || u.searchParams.has("prefix"));
 		if (isList) {
 			const prefix = u.searchParams.get("prefix") ?? "";
-			const listed = await r2.list({ prefix, limit: 1000 });
+			const listed = await r2.list({ prefix, limit: 1000, cursor: u.searchParams.get("continuation-token") ?? undefined });
 			const parts = [];
 			for (const obj of listed.objects) {
 				const modified = obj.uploaded instanceof Date ? obj.uploaded.toISOString() : new Date(obj.uploaded ?? 0).toISOString();
 				parts.push(`<Contents><Key>${xmlEsc(obj.key)}</Key><LastModified>${modified}</LastModified><ETag>${xmlEsc(objectEtag(obj))}</ETag><Size>${obj.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`);
 			}
-			const xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${xmlEsc(bucket)}</Name><Prefix>${xmlEsc(prefix)}</Prefix><KeyCount>${parts.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${parts.join("")}</ListBucketResult>`;
+			const xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${xmlEsc(bucket)}</Name><Prefix>${xmlEsc(prefix)}</Prefix><KeyCount>${parts.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>${listed.truncated}</IsTruncated>${listed.truncated ? `<NextContinuationToken>${xmlEsc(listed.cursor)}</NextContinuationToken>` : ""}${parts.join("")}</ListBucketResult>`;
 			res.statusCode = 200;
 			res.setHeader("content-type", "application/xml");
 			res.end(xml);

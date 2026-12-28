@@ -20,11 +20,13 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-import psycopg
+try: import psycopg
+except ImportError: psycopg = None  # restore.py only needs the digests
 
 # Logical object table -> (columns in object order, primary key columns, columns holding bytes, column types)
 SPECS = {
     "accounts": ("id,username,handle_fold,first_name,last_name,display_name,email,password,is_active,is_staff,is_superuser,date_joined,last_login", "id", set(), "i,s,s,s,s,s,s,s,i,i,i,s,S"),
+    "account_no_link": ("account_id", "account_id", set(), "i"),
     "account_links": ("issuer,sub,account_id", "issuer,sub", set(), "s,s,i"),
     "devices_device": ("id,user_id,name,platform,token_hash,created_at,last_seen_at,revoked_at,fcm_token,fcm_token_updated_at,signature_key,approved_at,idle_hours", "id", {"signature_key"}, "s,i,s,s,s,s,S,S,s,S,B,S,I"),
     "devices_devicelogin": ("id,device_code_hash,user_code,name,platform,status,created_at,expires_at,approved_by_id,device_id,idle_hours", "id", set(), "i,s,s,s,s,s,s,s,I,S,I"),

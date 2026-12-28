@@ -669,7 +669,8 @@ async function recordScheduledJob(env, ctx, nowMs, job, ok, status, error) {
 async function runScheduled(event, env, ctx, opts = {}) {
 	const nowMs = opts.nowMs ?? (event && event.scheduledTime) ?? Date.now();
 	const state = await loadState(env, ctx);
-	if (state.ok && state.closed) return { ok: true, closed: true, failed: [], jobs: [] };
+	// Before it is opened too: its export would be of a half-loaded app, and the backup would take it for a good one.
+	if (state.ok && (state.closed || !state.finalized)) return { ok: true, closed: true, failed: [], jobs: [] };
 	const jobs = event && event.cron === "0 3 * * *" ? ["prune", "cleanup", "export", "alarm"] : ["alarm"];
 	const results = [];
 	const failed = [];
