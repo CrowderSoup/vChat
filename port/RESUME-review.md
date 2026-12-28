@@ -15,19 +15,23 @@ All four were real, and each test failed before its fix. M7 and S6 are in `test.
 M7, M13 and M15 are in `move/rehearse.py`: an existing person signs in with another name, a name holds
 U+2028 and U+0085, and a newer export replaces a started load.
 
-## Proven on bb6ee9d
+## After the review: M14, M19 and the trial on Cloudflare (`vSuite-blood/trial/small/REPORT.md`)
 
-- `node test.mjs`: 54 passed, 0 failed (2 minutes).
-- `node dev/compare.mjs`: 43 the same, 0 different.
-- `python3 move/rehearse.py`: passed (2 minutes), with real Django, Postgres, MinIO and the real CLI.
-- The part of M7 for accounts that already differ was proven once, by a full rehearsal with the fix in `back` but not
-  yet in the app. The rehearsal no longer makes such an account now that the app is fixed, so no test keeps watch over it.
+| Point | Commit | What changed |
+|---|---|---|
+| B | aa38ad6 | the move tool says its own name; the rehearsal refuses Python's like Cloudflare does |
+| C | 1817e08 | 8 files at a time, 500 rows a step, everything checked once while closed |
+| F | 293fc9d | `move/export_now.py`: the nightly export right after opening; one lock with the timer |
+| 4 | 1dc8f50 | `--missing-ok` for a photo whose upload never finished, both ways; `back` 8 files at a time |
+| D, E, 4 | 1dc8f50 | `port/CUTOVER.md` in the order of the rehearsal |
+| M14 | f81c043 | `move/restore.py`, `port/RESTORE.md`, `move/rehearse_restore.py` (fails without each of its four protections) |
 
-All local. Nothing was tried on Cloudflare.
+On the last commit: `node test.mjs` 55 passed; `node dev/compare.mjs` 43 the same, 0 different; `python3 move/rehearse.py` and `python3 move/rehearse_restore.py` passed.
+All local: nothing after the trial was tried on Cloudflare, so the closed times in the runbook are estimates that say so.
 
 ## Open
 
-- Nothing is left of the four findings.
-- `reset` being refused was run on a finalized, open app. That it is also refused after `close` was only read in the code.
+- An old fault in the clients, also in the live app: last-resort key packages are refused by every client (`UnsupportedExtension`), so nobody can start a chat with a device that has run out of one-time ones. `port/RESTORE.md`, "What happens to the chats". Not changed: it needs a new release of the apps.
+- `Mls_epoch` follows a member after a restore: a choice for Aaron to confirm (`port/RESTORE.md`).
 - `reset` empties the tables but not the new bucket. Files copied for the earlier export stay there; the next `copy`
   and `verify` check every file the old server has, not extra ones.

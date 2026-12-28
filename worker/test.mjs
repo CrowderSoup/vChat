@@ -3693,6 +3693,11 @@ section("EXPORT-NOW the operator has the nightly export made at once, and nobody
 		assert.equal((await timer("* * * * *")).status, 200);
 		assert.equal((await now("state")).json.state, "done");
 		assert.equal(await runs(), 2);
+		// Closed: refused, and nothing is written.
+		assert.equal((await loadCall(call, "/api/_load/close", {})).status, 200);
+		assert.equal((await now()).status, 409);
+		assert.equal((await now("state")).json.state, "done");
+		assert.equal((await loadCall(call, "/api/_load/reopen", {})).status, 200);
 		// One that was cut off is cleared away after 16 minutes, not before.
 		const cut = (minutes) => call("POST", "/api/_test/exec", { sql: `INSERT INTO export_snapshots (run, table_name) VALUES ('${Date.now() - minutes * 60000}abcdef01', 'accounts')` });
 		await cut(10);
@@ -3713,12 +3718,19 @@ section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record l
 		reports.push({ url: request.url, headers: Object.fromEntries(request.headers), body });
 		return new Response("{}", { status: 200 });
 	};
-	const { mf, call } = await start({ unfinalized: true, outbound, envExtra: { SENTRY_DSN: "https://pubkey@errors.example/7", SENTRY_ENVIRONMENT: "test" } });
+	const { mf, call } = await start({ outbound, envExtra: { SENTRY_DSN: "https://pubkey@errors.example/7", SENTRY_ENVIRONMENT: "test" } });
 	try {
 		const now1 = 1800000000000;
-		let r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now1, testFaults: { prune: "fail:check" } });
+		// Before the app is opened no job runs at all, so that no export of a half-loaded app reaches the backup.
+		await call("POST", "/api/_test/exec", { sql: "DELETE FROM meta WHERE k = 'import_finalized'" });
+		let r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now1 });
+		assert.deepEqual(r.json.jobs, [], r.text);
+		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1')" });
+		await call("POST", "/api/_test/exec", { sql: "ALTER TABLE release_uploads RENAME TO away" }); // cleanup needs it
+		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now1, testFaults: { prune: "fail:check" } });
 		assert.equal(r.status, 500, r.text);
 		assert.deepEqual(r.json.failed, ["prune", "cleanup"]);
+		await call("POST", "/api/_test/exec", { sql: "ALTER TABLE away RENAME TO release_uploads" });
 		assert.deepEqual(r.json.jobs.map((j) => j.job), ["prune", "cleanup", "export", "alarm"]);
 		assert.equal(r.json.jobs[0].ok, false);
 		assert.equal(r.json.jobs[1].ok, false);
@@ -3737,7 +3749,7 @@ section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record l
 		assert.equal(events[1].tags.job, "cleanup");
 		assert.equal(events[0].environment, "test");
 		assert.match(events[0].exception.values[0].value, /prune.*500|500.*prune/);
-		assert.match(events[1].exception.values[0].value, /cleanup.*409|409.*cleanup/);
+		assert.match(events[1].exception.values[0].value, /cleanup.*50\d|50\d.*cleanup/);
 		r = await ops(call, { action: "job_status" });
 		assert.equal(r.status, 200, r.text);
 		let jobs = Object.fromEntries(r.json.jobs.map((j) => [j.job, j]));
@@ -3746,13 +3758,12 @@ section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record l
 		assert.equal(jobs.prune.consecutive_failures, 1);
 		assert.equal(jobs.prune.last_failure_at, isoAt(now1));
 		assert.equal(jobs.cleanup.last_success_at, null);
-		assert.equal(jobs.cleanup.last_status, 409);
+		assert.ok(jobs.cleanup.last_status >= 500, JSON.stringify(jobs.cleanup));
 		assert.equal(jobs.cleanup.last_failure_at, isoAt(now1));
 		assert.equal(jobs.export.last_success_at, isoAt(now1));
 		assert.equal(jobs.export.last_error, "");
 		assert.equal(jobs.alarm.last_success_at, isoAt(now1));
 		// A later healthy run updates per-job last success and stops reporting.
-		await call("POST", "/api/_test/exec", { sql: "INSERT INTO meta (k,v) VALUES ('import_finalized','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" });
 		const now2 = now1 + 60000;
 		r = await call("POST", "/api/_test/scheduled", { cron: "0 3 * * *", nowMs: now2 });
 		assert.equal(r.status, 200, r.text);
@@ -4163,6 +4174,7 @@ section("CLOSE-GUARD flag inside the object: held writes, 20-writer load, retrie
 	const expectedAllowed = [
 		"load_digest", "load_finalize", "load_link_email", "load_read_verify", "load_step",
 		"ops_export_begin", "ops_export_drop", "ops_export_sequences",
+		"ops_export_now", // tells how the last export went; refuses to start one while closed (EXPORT-NOW)
 		"ops_read_import_status", "ops_read_r2_refs", "ops_read_rows",
 		"ops_read_snapshot_digest", "ops_read_snapshot_page", "ops_service_close", "ops_service_reopen",
 	].sort();
