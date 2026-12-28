@@ -19,7 +19,7 @@ import rehearsal
 rehearse.CLI = Path(os.environ.get("VCHAT_CLI", HERE.parents[1] / "core/target/debug/vchat"))
 PEOPLE = ["alice", "bob", "carol", "dave", "erin", "frank", "gina", "hal"]
 # Not in the export, and why that's fine: port/RESTORE.md, "What isn't in the backup".
-NOT_IN_EXPORT = {"sessions", "push_timers", "work_outbox", "release_uploads", "oauth_tokens", "job_state", "export_snapshots", "import_state",
+NOT_IN_EXPORT = {"sessions", "push_timers", "work_outbox", "release_uploads", "oauth_tokens", "job_state", "export_snapshots", "import_state", "expired_blobs",
                  "source_sequences", "meta", "typing_rate", "vsuite_receipts"}
 failed = []
 
@@ -120,8 +120,17 @@ try:
     night = cron(now); lost = everything("a"); T = int(time.time())
     os.environ["LOAD_KEY"] = LOAD_KEY
     R = rehearsal.Rehearsal(f"{r.tmp}/backup", "vchat", "vchat-files"); print("with the real age" if R.real_age else "with a stand-in for age")
-    said = R.backup(now["s3_endpoint"], T + 3600)
-    ok("an encrypted backup of the night", night["outcome"] == "ok" and "backup ok" in said and sum(map(len, lost.values())) > 50, (night, said))
+    # B3: the unfinished photo upload leaves a blobs_blob row whose bytes never existed; the
+    # nightly backup must fail loudly and name it, while still keeping the verified export and
+    # every object it could fetch for the restore proof below.
+    try:
+        said = R.backup(now["s3_endpoint"], T + 3600)
+    except RuntimeError as e:
+        said = str(e)
+    ok("B3: nightly backup fails naming the unfinished photo's missing object",
+       never in said and "objects named by rows" in said and "missing 1 required objects" in said, said)
+    ok("an encrypted backup of the night keeps the verified export and fetched objects",
+       night["outcome"] == "ok" and (R.state / "vchat/index.json").exists() and sum(map(len, lost.values())) > 50, (night, said))
     ok("Bob reads what was waiting and answers", got("bob")[0] == ["waiting at the time of the export"] and do("bob", "send", ab, "an answer that is lost") and got("alice")[0] == ["an answer that is lost"])
     revoke("old"); do("alice", "sync"); do("bob", "sync")           # Alice sells her old phone
     do("alice", "update", ab); do("bob", "sync")                    # the tablet is in a drawer and sees none of it
