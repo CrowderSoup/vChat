@@ -108,8 +108,15 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
         let piece_idx: u64 = 0
         let piece_parts: Vec<str> = []
         let table_done = false
+        let expected: i64 = -1
+        // The digest over all rows (move/export_postgres.py, table_digest): a chain of SHA-256 over 50 rows at a time. Made here, not in
+        // the object, where it would keep everybody waiting.
+        let (spec, _) = Ops_spec(table.clone())
+        let chain = artery.sha256_of([])?
+        let canon = std.bytes.Bytes.new()
+        canon.push_bytes(chain)
         while !table_done && !failed {
-            let page_extra = "\"run\":${Core_quote(run.clone())},\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())},\"limit\":10"
+            let page_extra = "\"run\":${Core_quote(run.clone())},\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())}"
             let pargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), page_extra)
             let (pok, pst, pb) = Core_export_call("ops_read_snapshot_page", pargs)
             if !pok {
@@ -117,24 +124,12 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
                 fail_msg = "snapshot page $table status $pst"
                 break
             }
-            let Some(pv) = Core_parse(pb) else {
-                failed = true
-                fail_msg = "snapshot page $table unparsable"
-                break
-            }
-            let nd_opt = Core_text_at(pv.clone(), "ndjson")
-            let last_opt = Core_text_at(pv, "last")
-            if nd_opt is .None || last_opt is .None {
-                failed = true
-                fail_msg = "snapshot page $table missing fields"
-                break
-            }
-            let nd_text = nd_opt ?? ""
-            let last_text = last_opt ?? ""
-            if nd_text.len() == 0 {
-                table_done = true
-                break
-            }
+            let head_end: u64 = pb.find("\n") ?? pb.len()
+            let head = Core_body_object(pb[0..head_end].clone())
+            let last_text = Core_text_at(head.clone(), "last") ?? ""
+            if after.len() == 0 { expected = Core_int_at(head, "total") ?? -1 }
+            let nd_text = if head_end < pb.len() { pb[head_end + 1..].clone() } else { "" }
+            if nd_text.len() == 0 { table_done = true; break }
             for line in nd_text.split("\n") {
                 if line.len() == 0 { continue }
                 if piece.len() > 0 && piece.len().to_i64() + line.len().to_i64() + 1 > piece_limit {
@@ -154,6 +149,13 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
                 piece.push("\n")
                 piece_rows += 1
                 table_rows += 1
+                canon.push_str(Ops_canon_line(line, spec.clone()))
+                canon.push_byte(10)
+                if table_rows % 50 == 0 {
+                    chain = artery.sha256_of(canon)?
+                    canon.clear()
+                    canon.push_bytes(chain)
+                }
             }
             if failed { break }
             if last_text.len() == 0 || last_text == after {
@@ -162,6 +164,7 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
                 break
             }
             after = last_text.clone()
+            if table_rows == expected { table_done = true }
         }
         if failed { break }
         if piece.len() > 0 {
@@ -174,30 +177,11 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
             written.push(pr.key.clone())
             piece_parts.push(pr.manifest.clone())
         }
-        let d_extra = "\"run\":${Core_quote(run.clone())},\"table\":${Core_quote(table.clone())}"
-        let dargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), d_extra)
-        let (dok, dst, db) = Core_export_call("ops_read_snapshot_digest", dargs)
-        if !dok {
+        if table_rows % 50 != 0 { chain = artery.sha256_of(canon)? }
+        let digest = Core_hex(chain)
+        if expected != table_rows {
             failed = true
-            fail_msg = "snapshot digest $table status $dst"
-            break
-        }
-        let Some(dv) = Core_parse(db) else {
-            failed = true
-            fail_msg = "snapshot digest $table unparsable"
-            break
-        }
-        let dr = Core_int_at(dv.clone(), "rows")
-        let dg = Core_text_at(dv, "digest")
-        if dr is .None || dg is .None {
-            failed = true
-            fail_msg = "snapshot digest $table missing fields"
-            break
-        }
-        let digest = dg ?? ""
-        if (dr ?? -1) != table_rows || digest.len() != 64 {
-            failed = true
-            fail_msg = "snapshot digest $table mismatch rows=${table_rows} expected=${dr ?? -1}"
+            fail_msg = "snapshot $table has $expected rows, and $table_rows were read"
             break
         }
         let pieces_json = std.text.join(piece_parts, ",")

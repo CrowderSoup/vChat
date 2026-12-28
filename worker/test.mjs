@@ -3652,6 +3652,43 @@ section("EXPORT-2 bounded consistent snapshot, 60 MB envelopes, many pieces, fai
 });
 
 // ---------------------------------------------------------------------------
+section("EXPORT-20K 20,000 messages: few calls to the object, none of them long, one moment in time", async () => {
+	const { mf, call } = await start({ objectDelay: 25 });
+	try {
+		const bucket = await mf.getR2Bucket("FILES");
+		await seedUser(call, "alice", "Alice", "alice@example.com");
+		const A = await newDevice(call, "alice"), B = await newDevice(call, "alice", "B");
+		const { gid } = await setupGroup(call, A, "g", [B]);
+		const filled = await call("POST", "/api/_test/exec", { sql: `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000)
+			INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at)
+			SELECT '${B.id}', '${gid}', 'application', 1, '${A.id}', randomblob(700 + x % 600), NULL, '2026-01-01T00:00:00.000000+00:00' FROM c` });
+		assert.equal(filled.status, 200, filled.text);
+		const digest = async () => (await call("POST", "/api/_load/digest", { table: "mls_envelope" }, { headers: { "x-load-key": "test-load-key" } })).json.digest;
+		const before = await digest();
+		await call("GET", "/__object");
+		const t0 = performance.now();
+		let done = false;
+		const exporting = call("POST", "/api/_cron", { action: "export" }, { headers: { "x-cron-key": "test-cron-key" } }).finally(() => { done = true; });
+		await new Promise((r) => setTimeout(r, 700));
+		const during = await call("POST", "/api/_test/exec", { sql: "DELETE FROM mls_envelope WHERE id IN (SELECT id FROM mls_envelope ORDER BY id DESC LIMIT 5)" });
+		assert.equal(during.status, 200, during.text);
+		assert.equal(done, false, "the write must fall in the middle of the export");
+		const r = await exporting;
+		const seconds = (performance.now() - t0) / 1000;
+		assert.equal(r.status, 200, r.text);
+		assert.ok(r.json.rows >= 20000);
+		const seen = (await call("GET", "/__object")).json;
+		console.log(`EXPORT-20K measured: ${seconds.toFixed(1)} s; ${Object.entries(seen).map(([op, s]) => `${op} ${s.calls} x, longest ${s.longest} ms`).join("; ")}`);
+		const manifest = JSON.parse(await (await bucket.get(r.json.manifest)).text());
+		const table = manifest.tables.find((t) => t.table === "mls_envelope");
+		assert.equal(table.row_digest, before, "all of it is of the moment it began, by the digest that the move and the way back compare with");
+		assert.notEqual(await digest(), before);
+		assert.ok(seconds < 30, `${seconds} s`);
+		for (const [op, s] of Object.entries(seen)) assert.ok(s.longest <= 100, `${op} keeps everybody waiting for ${s.longest} ms`);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 section("EXPORT-NOW the operator has the nightly export made at once, and nobody else can", async () => {
 	const { mf, call } = await start({ unfinalized: true });
 	try {
@@ -4178,7 +4215,7 @@ section("CLOSE-GUARD flag inside the object: held writes, 20-writer load, retrie
 		"ops_export_begin", "ops_export_drop", "ops_export_sequences",
 		"ops_export_now", // tells how the last export went; refuses to start one while closed (EXPORT-NOW)
 		"ops_read_import_status", "ops_read_r2_refs", "ops_read_rows",
-		"ops_read_snapshot_digest", "ops_read_snapshot_page", "ops_service_close", "ops_service_reopen",
+		"ops_read_snapshot_page", "ops_service_close", "ops_service_reopen",
 	].sort();
 	assert.deepEqual(allowed, expectedAllowed, "the closed exception list changed; classify the new operation");
 	// Every operation dispatched in Store.write is either on that list or passes the default-deny

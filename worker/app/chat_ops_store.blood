@@ -174,51 +174,23 @@ pub fn Ops_export_tables() -> Vec<str> {
 
 pub fn Ops_snap_table(run: str, table: str) -> str { "export_snap_${run}_${table}" }
 
-pub fn Ops_fetch_table_rows(o: artery.Durable, table: str, real_table: str, after: str, limit: i64) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+fn Ops_rows_after(table: str, real_table: str, after: str, limit: i64) -> (str, Vec<artery.Value>) {
     let (spec, pkspec) = Ops_spec(table.clone())
     let cols = Ops_cols_names(spec.clone())
     if table == "account_links" {
         let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
         let after_sub = if after.len() == 0 { "" } else { after.split("|")[1].clone() }
-        return o.sql("SELECT $cols FROM $real_table WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?", [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit)])?
+        return ("SELECT $cols FROM $real_table WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?", [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit)])
     }
-    if table == "sequences" {
-        return o.sql("SELECT $cols FROM $real_table WHERE name > ? ORDER BY name LIMIT ?", [Core_t(after), Core_i(limit)])?
-    }
-    let first_part = spec.split(",")[0].clone()
-    let colon = first_part.find(":") ?? first_part.len()
-    let pktype = first_part[colon + 1..].clone()
     let sql = "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
-    if pktype == "i" {
+    let first_part = spec.split(",")[0].clone()
+    if first_part.ends_with(":i") {
         let start: i64 = if after.len() == 0 { -9223372036854775807 } else { (try std.num.parse_i64(after.clone())).ok() ?? -9223372036854775807 }
-        o.sql(sql, [Core_i(start), Core_i(limit)])?
-    } else {
-        o.sql(sql, [Core_t(after.clone()), Core_i(limit)])?
+        return (sql, [Core_i(start), Core_i(limit)])
     }
+    (sql, [Core_t(after), Core_i(limit)])
 }
 
-pub fn Ops_read_table_page_real(o: artery.Durable, table: str, real_table: str, after: str, lim: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let (spec, pkspec) = Ops_spec(table.clone())
-    if spec.len() == 0 { return Core_json_err(404, "unknown table") }
-    let limit: u64 = if lim <= 0 { 50 } else if lim > 100 { 100 } else { lim.to_u64() }
-    let rows = Ops_fetch_table_rows(o, table.clone(), real_table, after, limit.to_i64())?
-    let ndjson = ""
-    let last = ""
-    for r in rows {
-        let parts: Vec<str> = []
-        for part in spec.split(",") {
-            let colon = part.find(":") ?? part.len()
-            let col = part[0..colon].clone()
-            let val = r.get(col.clone())
-            parts.push("${Core_quote(col)}:${Ops_value_json(val)}")
-        }
-        ndjson.push("{${std.text.join(parts, ",")}}\n")
-        let p0 = pkspec.split(",")[0].clone()
-        last = Ops_value_key(r.get(p0.clone()))
-        if table == "account_links" { last = "${r.text("issuer")}|${r.text("sub")}" }
-    }
-    Core_ok("{\"ndjson\":${Core_quote(ndjson)},\"last\":${Core_quote(last)}}")
-}
 
 pub fn Ops_export_begin(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let run = Core_arg_text(args, "run")
@@ -316,46 +288,59 @@ pub fn Ops_export_drop(o: artery.Durable, args: Core_Args) -> str needs { artery
     Core_ok("{\"dropped\":$dropped}")
 }
 
+/// The next rows of the snapshot: at most 500 and about 512 KB, so that it takes far below 100 ms (everybody else waits
+/// meanwhile), and a small table is one call. The first line says where they end, and how many the whole table has when this is the
+/// first portion; then one JSON object to a line.
 pub fn Ops_read_snapshot_page(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let run = Core_arg_text(args, "run")
     let table = Core_arg_text(args, "table")
     let after = Core_arg_text(args, "after")
-    let lim = Core_arg_i64(args, "limit")
     if after.len() > 0 { Core_fault_at(args, "page2")? }
     Core_fault_at(args, "page")?
-    let snap = Ops_snap_table(run, table.clone())
-    Ops_read_table_page_real(o, table, snap, after, lim)?
-}
-
-pub fn Ops_snapshot_digest(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let run = Core_arg_text(args, "run")
-    let table = Core_arg_text(args, "table")
+    let snap = Ops_snap_table(Core_arg_text(args, "run"), table.clone())
     let (spec, pkspec) = Ops_spec(table.clone())
     if spec.len() == 0 { return Core_json_err(404, "unknown table") }
-    let snap = Ops_snap_table(run, table.clone())
-    let empty: Vec<u8> = []
-    let mut_acc = Core_sha256_raw(empty)
-    let after = ""
-    let count: i64 = 0
-    while true {
-        let rows = Ops_fetch_table_rows(o, table.clone(), snap.clone(), after.clone(), 50)?
-        if rows.len() == 0 { break }
-        let page = ""
-        let last = after.clone()
-        for r in rows {
-            page.push(Ops_canon_row(r.clone(), spec.clone()))
-            page.push("\n")
-            last = Ops_row_last_key(r, table.clone(), spec.clone(), pkspec.clone())
-            count += 1
+    let (query, params) = Ops_rows_after(table.clone(), snap.clone(), after.clone(), 500)
+    let cursor = o.sql_open(query, params)?
+    let page = o.sql_next(cursor, 500, 524288)?
+    if page.rows.len() == 0 && page.truncated_bytes { page = o.sql_next(cursor, 1, page.next_row_bytes)? }
+    let _ = o.sql_close(cursor)?
+    let keys: Vec<(str, str)> = []
+    for part in spec.split(",") { let col = part[0..part.find(":") ?? part.len()].clone(); keys.push((col.clone(), "${Core_quote(col)}:")) }
+    let out = ""
+    let last = ""
+    for r in page.rows.to_rows() {
+        let first = true
+        for (col, key) in keys {
+            out.push(if first { "{" } else { "," })
+            first = false
+            out.push(key)
+            out.push(Ops_value_json(r.get(col)))
         }
-        let combined: Vec<u8> = []
-        for b in mut_acc { combined.push(b) }
-        for b in std.bytes.of_str(page) { combined.push(b) }
-        mut_acc = Core_sha256_raw(combined)
-        if page.len() == 0 || last == after { break }
-        after = last
+        out.push("}\n")
+        last = Ops_row_last_key(r, table.clone(), spec.clone(), pkspec.clone())
     }
-    Core_ok("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(Core_hex(mut_acc))}}")
+    let total: i64 = if after.len() == 0 { o.sql("SELECT COUNT(*) AS n FROM \"$snap\"", [])?[0].int("n") } else { -1 }
+    Core_ok("{\"last\":${Core_quote(last)},\"total\":$total}\n$out")
+}
+
+/// A row of the export as the digest takes it: the same text as Ops_canon_row of the row it was made from.
+pub fn Ops_canon_line(line: str, spec: str) -> str {
+    let v = Core_body_object(line)
+    let out = ""
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        let kind = part[colon + 1..].clone()
+        if out.len() > 0 { out.push("|") }
+        match Core_value_at(v, part[0..colon].clone()) {
+            .Some(.Number { value }) => { out.push("I"); out.push(value.text) },
+            .Some(.Str { value }) => {
+                if kind == "b" || kind == "B" { out.push("B") } else { out.push("S${value.len()}:") }
+                out.push(value)
+            },
+            _ => out.push("N"),
+        }
+    }
+    out
 }
 
 pub fn Ops_read_table_page(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -542,7 +527,6 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
     if op == "ops_export_drop" { return Ops_export_drop(o, args)? }
     if op == "ops_export_now" { return Ops_export_now(o, args)? }
     if op == "ops_read_snapshot_page" { return Ops_read_snapshot_page(o, args)? }
-    if op == "ops_read_snapshot_digest" { return Ops_snapshot_digest(o, args)? }
     if op == "ops_export_sequences" { return Ops_export_sequences(o)? }
     if op == "load_digest" {
         let table = Core_arg_text(args, "table")
@@ -588,7 +572,7 @@ pub fn Core_closed_allowed(op: str) -> bool {
     op == "ops_service_reopen" ||
     op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" ||
     op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" ||
-    op == "ops_read_snapshot_page" || op == "ops_read_snapshot_digest" || op == "ops_read_r2_refs"
+    op == "ops_read_snapshot_page" || op == "ops_read_r2_refs"
 }
 
 pub fn Ops_service_close(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
