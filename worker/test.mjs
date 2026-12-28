@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
+import { asCloudflare } from "./dev/as_cloudflare.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
@@ -22,7 +23,7 @@ function build() {
 	if (r.status !== 0) throw new Error(`artery build failed:\n${r.stdout}\n${r.stderr}`);
 }
 
-async function start({ persist, outbound, envExtra, unfinalized } = {}) {
+async function start({ persist, outbound, envExtra, unfinalized, objectDelay } = {}) {
 	const rootJs = read("worker.js").replace("./build/worker.js", "./generated.js");
 	const env = {
 		WEB_ORIGIN: { type: "text", value: "http://localhost:5175" },
@@ -48,8 +49,9 @@ async function start({ persist, outbound, envExtra, unfinalized } = {}) {
 				env,
 				exports: { Store: { type: "durable-object", storage: "sqlite" } },
 				manifest: {
-					mainModule: "worker.js",
+					mainModule: "as_cloudflare.js",
 					modules: {
+						"as_cloudflare.js": { type: "esm", contents: asCloudflare(objectDelay) },
 						"worker.js": { type: "esm", contents: rootJs },
 						"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
 						"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },

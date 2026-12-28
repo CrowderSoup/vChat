@@ -11,6 +11,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
+import { asCloudflare } from "../dev/as_cloudflare.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
@@ -95,8 +96,9 @@ const opts = {
 			env,
 			exports: { Store: { type: "durable-object", storage: "sqlite" } },
 			manifest: {
-				mainModule: "worker.js",
+				mainModule: "as_cloudflare.js",
 				modules: {
+					"as_cloudflare.js": { type: "esm", contents: asCloudflare(process.env.VCHAT_DELAY === "1" ? 25 : undefined) },
 					"worker.js": { type: "esm", contents: read("worker.js").replace("./build/worker.js", "./generated.js") },
 					"static_assets.mjs": { type: "esm", contents: read("static_assets.mjs") },
 					"web_assets.mjs": { type: "esm", contents: read("web_assets.mjs") },
