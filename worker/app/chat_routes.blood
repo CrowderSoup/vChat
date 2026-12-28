@@ -445,6 +445,11 @@ pub fn Core_respond(req: artery.Request) -> artery.Response needs { Store, Files
         if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
         return Core_run_export(now_s, now_sec, now_ms, rid, fault, origin, body)?
     }
+    if path == "/api/_load/export_now" {
+        if method != "POST" { return Core_405("POST") }
+        if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }
+        return Core_call("ops_export_now", base_args, origin, now_ms)?
+    }
     if path == "/api/_load/close" {
         if method != "POST" { return Core_405("POST") }
         if !Core_internal_key_ok(req.clone(), "x-load-key", "LOAD_KEY") { return Core_not_found() }

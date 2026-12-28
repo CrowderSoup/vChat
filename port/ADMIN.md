@@ -18,6 +18,7 @@ node worker/ops/vchat-ops.mjs list-groups
 node worker/ops/vchat-ops.mjs send-push <handle>
 node worker/ops/vchat-ops.mjs jobs   # per-job last success/failure time (also job-status, cron-status)
 VCHAT_CRON_KEY=... node worker/ops/vchat-ops.mjs prune|cleanup|export
+python3 worker/move/export_now.py --url $VCHAT_SERVER --bucket vchat-files   # the nightly export now, waited for and checked (port/CUTOVER.md, step 7)
 ```
 
 This replaces the users/devices/device-login/groups admin pages and the

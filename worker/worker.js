@@ -671,7 +671,7 @@ async function runScheduled(event, env, ctx, opts = {}) {
 	const state = await loadState(env, ctx);
 	// Before it is opened too: its export would be of a half-loaded app, and the backup would take it for a good one.
 	if (state.ok && (state.closed || !state.finalized)) return { ok: true, closed: true, failed: [], jobs: [] };
-	const jobs = event && event.cron === "0 3 * * *" ? ["prune", "cleanup", "export", "alarm"] : ["alarm"];
+	const jobs = event && event.cron === "0 3 * * *" ? ["prune", "cleanup", "export", "alarm"] : state.export_asked ? ["export", "alarm"] : ["alarm"];
 	const results = [];
 	const failed = [];
 	for (const action of jobs) {
@@ -709,6 +709,8 @@ async function runScheduled(event, env, ctx, opts = {}) {
 				}
 			}
 		}
+		// The other timer, or the operator, was first. That run says how it went.
+		if (action === "export" && status === 409) { console.log("vchat: an export is running already"); continue; }
 		await recordScheduledJob(env, ctx, nowMs, action, ok, status, err);
 		if (!ok) {
 			failed.push(action);
@@ -736,7 +738,7 @@ async function loadState(env, ctx) {
 		const res = await app.fetch(new Request("http://vchat/api/_load/status", { method: "POST", headers }), env, ctx);
 		if (res.status !== 200) return { ok: false, finalized: false, closed: false };
 		const v = await res.json();
-		return { ok: true, finalized: v?.finalized === true, closed: v?.closed === true };
+		return { ok: true, finalized: v?.finalized === true, closed: v?.closed === true, export_asked: v?.export_asked === true };
 	} catch { return { ok: false, finalized: false, closed: false }; }
 }
 

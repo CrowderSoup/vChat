@@ -77,6 +77,7 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
     let begin_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), begin_extra)
     let (bok, bst, bb) = Core_export_call("ops_export_begin", begin_args)
     if !bok {
+        if bst == 409 { return Core_resp_error(409, "an export is running") }
         return Core_resp_error(503, "export snapshot failed status $bst")
     }
     if Core_parse(bb) is .None {
@@ -206,12 +207,6 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
     if failed {
         return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "export failed: $fail_msg")
     }
-    let drop_extra = "\"run\":${Core_quote(run.clone())}"
-    let drop_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), drop_extra)
-    let (xok, xst, _) = Core_export_call("ops_export_drop", drop_args)
-    if !xok {
-        return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "export snapshot drop status $xst")
-    }
     let tables_json = std.text.join(manifest_parts, ",")
     let manifest = "{\"version\":2,\"run\":${Core_quote(run.clone())},\"created_at\":${Core_quote(now_s.clone())},\"tables\":[$tables_json],\"rows\":$total_rows}"
     let mkey = "$prefix/manifest.json"
@@ -226,15 +221,20 @@ pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: s
     if Core_hash_text(mback.clone())? != mhash || mback.len().to_i64() != mlen {
         return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "manifest readback mismatch")
     }
-    let latest = "{\"version\":1,\"run\":${Core_quote(run.clone())},\"manifest\":${Core_quote(mkey.clone())},\"manifest_sha256\":${Core_quote(mhash)},\"created_at\":${Core_quote(now_s)}}"
+    // The snapshot goes last: as long as it is there, no other export begins.
+    let drop_extra = "\"run\":${Core_quote(run.clone())}"
+    let drop_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), drop_extra)
+    let latest = "{\"version\":1,\"run\":${Core_quote(run.clone())},\"manifest\":${Core_quote(mkey.clone())},\"manifest_sha256\":${Core_quote(mhash)},\"created_at\":${Core_quote(now_s.clone())}}"
     let _ = Files.put("exports/latest.json", std.bytes.of_str(latest.clone()), "application/json")?
     let lback = match Files.get("exports/latest.json")? {
-        .None => { return Core_resp_error(503, "latest readback missing") },
+        .None => { let _ = Core_export_call("ops_export_drop", drop_args); return Core_resp_error(503, "latest readback missing") },
         .Some(obj) => std.text.from_utf8_lossy(obj.body.clone()),
     }
     if lback != latest {
-        return Core_resp_error(503, "latest readback mismatch")
+        let _ = Core_export_call("ops_export_drop", drop_args); return Core_resp_error(503, "latest readback mismatch")
     }
+    let (xok, xst, _) = Core_export_call("ops_export_drop", drop_args)
+    if !xok { return Core_resp_error(503, "export snapshot drop status $xst") }
     artery.Response.json(200, Core_spaced_json("{\"run\":${Core_quote(run)},\"rows\":$total_rows,\"manifest\":${Core_quote(mkey)},\"objects\":${written.len()}}"))
 }
 

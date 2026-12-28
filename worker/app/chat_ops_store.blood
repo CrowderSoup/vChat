@@ -227,6 +227,7 @@ pub fn Ops_export_begin(o: artery.Durable, args: Core_Args) -> str needs { arter
         let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
         if !ok { return Core_bad("run has bad characters") }
     }
+    if Ops_export_running(o, run.clone(), Core_arg_now_ms(args))? { return Core_json_err(409, "an export is running") }
     // Drop any stale snapshot tables from an interrupted earlier export.
     let olds = o.sql("SELECT run, table_name FROM export_snapshots ORDER BY run, table_name", [])?
     for r in olds {
@@ -266,6 +267,40 @@ pub fn Ops_export_begin(o: artery.Durable, args: Core_Args) -> str needs { arter
     }
     Core_fault_at(args, "mid")?
     Core_ok("{\"run\":${Core_quote(run)},\"tables\":${tables.len()}}")
+}
+
+/// An export holds its snapshot until it is published, so the snapshot is also the lock: the timer's export and one that the
+/// operator asked for never run together. A run's name starts with its moment; older than a timer may take (15 minutes) means
+/// that it was cut off, and the next one clears it away.
+fn Ops_export_running(o: artery.Durable, own: str, now_ms: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT run FROM export_snapshots WHERE run != ? LIMIT 1", [Core_t(own)])?
+    if rows.len() == 0 { return false }
+    let run = rows[0].text("run")
+    if run.len() < 9 { return false }
+    let age = now_ms - ((try std.num.parse_i64(run[0..run.len() - 8].clone())).ok() ?? 0)
+    age >= 0 && age < 960000
+}
+
+fn Ops_export_asked(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    o.sql("SELECT v FROM meta WHERE k = 'export_asked' LIMIT 1", [])?.len() > 0
+}
+
+/// The operator asks for the nightly export now, or how it went. The minute timer makes it, so this answers at once. It never
+/// tells what is in it: that is only in the bucket.
+pub fn Ops_export_now(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let ask = (Core_text_at(Core_body_object(Core_arg_text(args, "body")), "action") ?? "") == "ask"
+    let running = Ops_export_running(o, "", Core_arg_now_ms(args))?
+    if ask {
+        let fin = o.sql("SELECT 1 AS y FROM meta WHERE k = 'import_finalized' AND v = '1'", [])?
+        if fin.len() == 0 || Core_service_closed(o)? { return Core_json_err(409, "vChat isn't open: an export is only made of an app that is") }
+        if running { return Core_json_err(409, "an export is running") }
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('export_asked', '1') ON CONFLICT(k) DO NOTHING", [])?
+        return Core_env(202, "{\"ok\":true,\"state\":\"asked\",\"error\":\"\"}")
+    }
+    let last = o.sql("SELECT last_error, consecutive_failures FROM job_state WHERE job = 'export'", [])?
+    let state = if running { "running" } else if Ops_export_asked(o)? { "asked" } else if last.len() == 0 { "none" } else if last[0].int("consecutive_failures") > 0 { "failed" } else { "done" }
+    let error = if state == "failed" { last[0].text("last_error") } else { "" }
+    Core_ok("{\"ok\":true,\"state\":\"$state\",\"error\":${Core_quote(error)}}")
 }
 
 pub fn Ops_export_drop(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -505,6 +540,7 @@ pub fn Ops_export_sequences(o: artery.Durable) -> str needs { artery.Storage } f
 pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     if op == "ops_export_begin" { return Ops_export_begin(o, args)? }
     if op == "ops_export_drop" { return Ops_export_drop(o, args)? }
+    if op == "ops_export_now" { return Ops_export_now(o, args)? }
     if op == "ops_read_snapshot_page" { return Ops_read_snapshot_page(o, args)? }
     if op == "ops_read_snapshot_digest" { return Ops_snapshot_digest(o, args)? }
     if op == "ops_export_sequences" { return Ops_export_sequences(o)? }
@@ -525,7 +561,8 @@ pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { art
         let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
         let finalized = fin.len() > 0 && fin[0].text("v") == "1"
         let closed = Core_service_closed(o)?
-        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }},\"closed\":${if closed { "true" } else { "false" }}}")
+        let asked = if Ops_export_asked(o)? { ",\"export_asked\":true" } else { "" }
+        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }},\"closed\":${if closed { "true" } else { "false" }}$asked}")
     }
     if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
     if op == "load_step" { return Load_step(o, args)? }
@@ -546,7 +583,7 @@ pub fn Core_service_closed(o: artery.Durable) -> bool needs { artery.Storage } f
 /// load, move, dump/export, verify, health/status, close (idempotent) and reopen. Every other
 /// Store.write operation is refused by the single closed guard at the top of Store.write.
 pub fn Core_closed_allowed(op: str) -> bool {
-    op == "ops_read_import_status" ||
+    op == "ops_read_import_status" || op == "ops_export_now" ||
     op == "ops_service_close" ||
     op == "ops_service_reopen" ||
     op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" ||
@@ -578,6 +615,7 @@ pub fn Ops_job_record(o: artery.Durable, args: Core_Args) -> str needs { artery.
     let status = Core_int_at(v.clone(), "status") ?? 0
     let error = Core_truncate_chars(Core_text_at(v, "error") ?? "", 500)
     let now_s = Core_arg_text(args, "now")
+    if job == "export" { let _ = o.exec("DELETE FROM meta WHERE k = 'export_asked'", [])? }
     if ok {
         let _ = o.exec("INSERT INTO job_state (job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures) VALUES (?, ?, ?, NULL, ?, '', 0) ON CONFLICT(job) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at, last_status = excluded.last_status, last_error = '', consecutive_failures = 0", [Core_t(job.clone()), Core_t(now_s.clone()), Core_t(now_s.clone()), Core_i(status)])?
     } else {

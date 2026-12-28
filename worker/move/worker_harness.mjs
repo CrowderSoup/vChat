@@ -152,7 +152,7 @@ const proxy = http.createServer(async (req, res) => {
 		if (/^python/i.test(req.headers["user-agent"] ?? "") || !req.headers["user-agent"]) { res.statusCode = 403; res.end("error code: 1010"); return; }
 		if (req.url === "/__cron" && req.method === "POST") {
 			// The nightly trigger, through the Worker's own scheduled().
-			const out = await (await mf.getWorker()).scheduled({ cron: "0 3 * * *", scheduledTime: new Date() });
+			const out = await (await mf.getWorker()).scheduled({ cron: req.headers["x-cron"] ?? "0 3 * * *", scheduledTime: new Date() });
 			res.end(JSON.stringify(out));
 			return;
 		}

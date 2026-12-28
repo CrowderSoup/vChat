@@ -3650,6 +3650,62 @@ section("EXPORT-2 bounded consistent snapshot, 60 MB envelopes, many pieces, fai
 });
 
 // ---------------------------------------------------------------------------
+section("EXPORT-NOW the operator has the nightly export made at once, and nobody else can", async () => {
+	const { mf, call } = await start({ unfinalized: true });
+	try {
+		const bucket = await mf.getR2Bucket("FILES");
+		const now = (action = "ask", key = "test-load-key", method = "POST") => call(method, "/api/_load/export_now", method === "POST" ? { action } : undefined, { headers: key === null ? {} : { "x-load-key": key } });
+		const timer = (cron, more = {}) => call("POST", "/api/_test/scheduled", { cron, nowMs: Date.now(), ...more });
+		const runs = async () => (await bucket.list({ prefix: "exports/" })).objects.filter((o) => o.key.endsWith("/manifest.json")).length;
+		for (const r of [await now("ask", null), await now("ask", ""), await now("ask", "wrong"), await now("state", "wrong")]) assert.equal(r.status, 404, r.text);
+		assert.equal((await now("ask", "test-load-key", "GET")).status, 405);
+		assert.equal((await now()).status, 409, "not before the app is open");
+		await call("POST", "/api/_test/exec", { sql: "INSERT OR REPLACE INTO meta (k, v) VALUES ('import_finalized', '1')" });
+		assert.equal((await timer("* * * * *")).status, 200);
+		assert.equal(await runs(), 0, "the minute timer makes none by itself");
+		// Big enough that it takes a while.
+		await seedUser(call, "alice", "Alice", "alice@example.com");
+		const A = await newDevice(call, "alice"), B = await newDevice(call, "alice", "B");
+		const { gid } = await setupGroup(call, A, "g", [B]);
+		const filled = await call("POST", "/api/_test/exec", { sql: `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 60)
+			INSERT INTO mls_envelope (recipient_id, group_id, kind, epoch, sender_id, data, delivery_id, created_at)
+			SELECT '${B.id}', '${gid}', 'application', 1, '${A.id}', randomblob(524288), NULL, '2026-01-01T00:00:00.000000+00:00' FROM c` });
+		assert.equal(filled.status, 200, filled.text);
+		const asked = await now();
+		assert.equal(asked.status, 202, asked.text);
+		assert.deepEqual(asked.json, { ok: true, state: "asked", error: "" }, "it tells nothing else");
+		const first = timer("* * * * *");
+		while ((await now("state")).json.state !== "running") await new Promise((r) => setTimeout(r, 5));
+		assert.equal((await now()).status, 409, "one is running");
+		const night = await call("POST", "/api/_cron", { action: "export" }, { headers: { "x-cron-key": "test-cron-key" } });
+		assert.equal(night.status, 409, "the night's doesn't start beside it");
+		assert.equal((await now("state")).json.state, "running", "and doesn't disturb it");
+		assert.equal((await first).status, 200);
+		assert.equal((await now("state")).json.state, "done");
+		assert.equal(await runs(), 1);
+		// One that fails is told, isn't tried again by itself, and doesn't stand in the way.
+		await now();
+		assert.equal((await timer("* * * * *", { testFaults: { export: "fail:page2" } })).status, 500);
+		assert.equal((await now("state")).json.state, "failed");
+		await timer("* * * * *");
+		assert.equal(await runs(), 1);
+		assert.equal((await now()).status, 202);
+		assert.equal((await timer("* * * * *")).status, 200);
+		assert.equal((await now("state")).json.state, "done");
+		assert.equal(await runs(), 2);
+		// One that was cut off is cleared away after 16 minutes, not before.
+		const cut = (minutes) => call("POST", "/api/_test/exec", { sql: `INSERT INTO export_snapshots (run, table_name) VALUES ('${Date.now() - minutes * 60000}abcdef01', 'accounts')` });
+		await cut(10);
+		assert.equal((await now()).status, 409);
+		await call("POST", "/api/_test/exec", { sql: "DELETE FROM export_snapshots" });
+		await cut(17);
+		assert.equal((await now()).status, 202);
+		assert.equal((await timer("* * * * *")).status, 200);
+		assert.equal(await runs(), 3);
+	} finally { await mf.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
 section("SCHED-1 scheduled failures report to GlitchTip, continue jobs, record last success", async () => {
 	const reports = [];
 	const outbound = async (request) => {
