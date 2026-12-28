@@ -760,7 +760,7 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
         self.stop_harness(getattr(self, "worker_c", None))
         self.stop_django()
         for name in self.containers:
-            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["docker", "rm", "-f", "-v", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if getattr(self, "pg_data", None) and self.pg_data.exists():
             subprocess.run([str(self.pg_bin("pg_ctl")), "-D", str(self.pg_data), "-m", "fast", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not os.environ.get("MOVE_KEEP_TMP"):
@@ -852,12 +852,16 @@ print("SEED_DONE", Envelope.objects.count(), Blob.objects.count())
 
     def leave_stale_name(self):
         """M7: before its fix a sign-in with another name changed first_name only. The app can't make such an account
-        any more, so it is put into the stopped object's own database, as the unfixed app would have left it."""
+        any more, so it is put into the stopped object's own database, as the unfixed app would have left it.
+        And now and then a row is made on a whole second (trial of 2026-12-28), which can't be waited for."""
         self.stop_harness(self.worker_a)
         found = []
         for f in (self.tmp / "worker-a-state").rglob("*.sqlite"):
             with sqlite3.connect(f) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'mls_envelope'").fetchone():
+                    whole = "substr({0}, 1, 19) || '.000000+00:00'"
+                    assert db.execute(f"UPDATE accounts SET date_joined = {whole.format('date_joined')} WHERE username = 'newbie'").rowcount == 1
+                    assert db.execute(f"UPDATE mls_envelope SET created_at = {whole.format('created_at')} WHERE id = (SELECT max(id) FROM mls_envelope)").rowcount == 1
                     found.append(db.execute("UPDATE accounts SET first_name = 'Erinna' WHERE username = 'erin' AND display_name = first_name").rowcount)
         assert found == [1], found
         self.worker_a = self.start_harness("a")

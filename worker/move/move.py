@@ -1023,13 +1023,18 @@ def copy_objects_to_old(new_client, new_bucket, old_client, old_bucket, required
     return {"copied": [d for _, d in done if d], "already_present_verified": [k for k, d in done if not d]}
 
 
+def same_times(row):
+    """The Worker writes a whole second as 12:00:00.000000+00:00, Python's isoformat() as 12:00:00+00:00. Only these columns are times."""
+    return {k: v.replace(".000000+", "+") if (k.endswith("_at") or k in ("date_joined", "last_login")) and isinstance(v, str) else v for k, v in row.items()}
+
+
 def verify_back(db_url, new_rows, new_client, new_bucket, old_client, old_bucket, old_keys_before, missing_ok):
     errors = []
     table_report = {}
     with Snapshot(db_url) as snap:
         for table in ORDER:
             old_count, old_digest = snap.table_digest(table)
-            rows = new_rows.get(table, [])
+            rows = [same_times(r) for r in new_rows.get(table, [])]
             new_digest = table_digest(rows, spec_pairs(table))
             table_report[table] = {"rows": old_count, "digest": old_digest}
             if old_count != len(rows) or old_digest != new_digest:
