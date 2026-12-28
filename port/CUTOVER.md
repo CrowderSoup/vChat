@@ -1,154 +1,134 @@
-# vChat cutover (Django/Postgres/Spaces → Blood Worker/SQLite/R2)
+# Moving vChat: from Django, Postgres and Spaces to the Worker, its Durable Object and R2
 
-Tooling and details: `worker/move/README.md` and `worker/move/WAYBACK.md`.
-The new app is **closed** (all public pages/APIs return `503` with
-`Retry-After: 60`) until `meta.import_finalized=1` is set by `finalize`.
-Move/load commands refuse once finalized; there is no force option.
+Follow it from top to bottom. `python3 worker/move/rehearse.py` runs these same commands in this order, against the real old Django and real clients on
+made-up data, and also what must be refused, the way back, and moving a second time. More about each command: `worker/move/README.md`; the way back: `worker/move/WAYBACK.md`.
 
-## Operator setup (before the cutover window)
+**What protects you.** Until step 6 the new app answers 503 to everybody. It opens only after every row, sequence and file was compared with the old side, and after that it can never be
+loaded again; there is no force option. The old database and bucket are only read, and stay until two weeks after the move. Phones keep what is typed while it is closed and send it afterwards.
 
-1. Deploy the Worker with its production secrets set:
-   `SIGNING_KEY`, `FCM_SERVICE_ACCOUNT`, `RELEASE_UPLOAD_KEY`, `LOAD_KEY`,
-   `CRON_KEY`, `OPS_KEY`, `SENTRY_DSN`, `SENTRY_ENVIRONMENT`,
-   `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, plus the R2 binding
-   (`FILES`) and the `chat-api.crowder.cloud` / `chat.crowder.cloud` routes.
-   Schema migrations run inside the object on first boot (current schema 4:
-   `export_snapshots`, `job_state`, `release_uploads`); a failed migration
-   stops the object loudly.
-2. Check the new Worker is closed and healthy:
-   `GET /healthz` → `200 ok`;
-   `GET /api/me` → `503` with `Retry-After: 60`;
-   `POST /api/_load/status` with `x-load-key: $LOAD_KEY` → `{"finalized":false}`.
-3. On the laptop (environment from `worker/move/README.md`, never committed):
-   set read-only/export credentials for old Postgres and old Spaces, R2 S3
-   credentials, `VCHAT_NEW_SERVER`, `LOAD_KEY` (and `PG_BIN` if `pg_dump` is
-   not on PATH). `CRON_KEY` is only for `vchat-ops prune|cleanup|export`.
-4. Prepare and review the mapping JSON (`issuer`, `links`, `no_link`). Every
-   old account must be covered, including accounts with empty email.
-5. Build the real CLI if doing a smoke test: `cd core && cargo build -p vchat-cli`
-   (the one-command rehearsal finds/builds this automatically).
+## How long it is closed
 
-## Live phase (old app keeps serving users)
+| | first copy (nobody waits) | closed: export, last copy, load, finalize |
+|---|---:|---:|
+| on Cloudflare, trial of 2026-12-27: 20,000 messages, 300 photos | 389 s | 143 s (0.8 + 17.7 + 42.2 + verify 40.3 + finalize 42.4) |
+| the same size now, estimated | 40 s | 25 s (1.2 + 2.7 + 12.2 + 8.9) |
+| **50,000 messages, 1,500 photos**, estimated | 195 s | **61 s** (2.0 + 4.7 + 25.0 + 29.2) |
+
+Files go eight at a time now, a step loads 500 rows, and everything is compared once instead of twice while people wait: `finalize` does all of it itself. **The estimate** is
+`VCHAT_DELAY=1 VCHAT_ENVELOPES=50000 VCHAT_PHOTOS=1500 worker/move/rehearse.py`: the real programs against the local Worker, where every answer to the laptop takes 180 ms, a file written 900 ms and one read 100 ms, as the trial saw them.
+It hasn't run on Cloudflare since. It has one message to a row; 50,000 waiting is far more than there will be, since the server only holds what a device hasn't fetched yet. Photos from the last 30 days count most.
+
+That is the programs. By hand come stopping (3 minutes), the look in step 6 (10), the export and backup in step 7 (5 to 15) and the names (5). Tell people **30 to 45 minutes**.
+
+## 1. Days before (nobody waits)
+
+- [ ] `node test.mjs`, `node dev/compare.mjs`, `python3 move/rehearse.py` and `python3 move/rehearse_restore.py` (in `worker/`) pass on the commit that is deployed.
+- [ ] The Worker is deployed with an empty bucket `vchat-files`, and with its secrets: `SIGNING_KEY`, `FCM_SERVICE_ACCOUNT`, `RELEASE_UPLOAD_KEY`, `LOAD_KEY`, `CRON_KEY`, `OPS_KEY`,
+      `OIDC_CLIENT_SECRET`, `SENTRY_DSN`; and `OIDC_ISSUER`, `OIDC_CLIENT_ID` set. The object makes its own tables.
+- [ ] `chat-api.crowder.cloud` and `chat.crowder.cloud` are new names, so they point at the new Worker already: `/healthz` says `ok` and `/api/me` 503. The old names, `vchat.crowdersoup.com` (what the phones use) and
+      `chat.crowdersoup.com`, still point at the old server, with a DNS time to live of 5 minutes or less.
+- [ ] The mapping (`{"issuer", "links": [{"account_id", "sub"}], "no_link": [ids]}`) names every account, also one without an email. One that is missing stops the load. A `no_link` account is linked by hand later (`vchat-ops.mjs link-account`).
+- [ ] Two temporary keys: one that may read the old Spaces bucket (and write, for the way back), one for `vchat-files` (Object Read & Write).
+- [ ] The home server's backup works, and its private key is at hand.
+
+Don't count on an extra schedule for anything here: one that is deployed 3 minutes ahead never ran at Cloudflare; it takes **20 minutes**, and that would be closed time. Step 7 needs none.
+
+## 2. Terminal (nobody waits)
+
+bash, on the laptop. `private.py` gives a folder that nobody else can open and that is removed when you leave its shell: the exports are everybody's names, devices and who talks to whom.
+**Stay in this shell from the first copy until step 8**: without the folder, the first copy starts again. Lasting several days? Then a folder of your own with `mkdir -m 700`, on an encrypted disk, and `rm -r` it in step 8.
 
 ```sh
-STATE=/var/tmp/vchat-cutover
-uv run --with psycopg --with boto3 python worker/move/move.py export --state "$STATE"
-uv run --with psycopg --with boto3 python worker/move/move.py copy --state "$STATE" --phase live
+cd ~/Projects/git.crowdersoup.com/CrowderSoup && export ROOT=$PWD
+python3 vSuite-blood/common/backup/private.py          # a new shell; now you are in $PRIVATE
+cd $ROOT/vChat-blood
+export SOURCE_DATABASE_URL=postgres://...
+export OLD_S3_ENDPOINT=... OLD_S3_REGION=... OLD_S3_BUCKET=... OLD_S3_ACCESS_KEY_ID=... OLD_S3_SECRET_ACCESS_KEY=...
+export R2_ENDPOINT=... R2_REGION=auto R2_BUCKET=vchat-files R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+export VCHAT_NEW_SERVER=https://chat-api.crowder.cloud LOAD_KEY=...
+move() { uv run -q --with psycopg --with boto3 python worker/move/move.py "$@" --state "$PRIVATE/vchat"; }
+move status            # {"finalized": false, "closed": false}
 ```
 
-- Export is one `REPEATABLE READ READ ONLY` Postgres transaction and fails on
-  unexpected missing tables/columns (`push_notice.timer_id` is the only
-  expected null-filled gap).
-- Live copy copies every old bucket key to new R2, computing and verifying
-  SHA-256 on both sides. Both commands are resumable.
+## 3. First copy (people go on chatting; about 3 minutes for 1,500 photos)
 
-## Freeze and final switch (user impact window)
+```sh
+move export
+move copy --phase live
+```
 
-6. **Freeze old writes.** Stop old Django/API/worker writes (and/or put the
-   old ingress in maintenance); old Postgres and Spaces must not change during
-   steps 7–10. Record the time. Users on the old app are offline during this
-   window; phones/CLI keep messages queued in their local outbox and sync
-   after the switch. The new API is still closed (503), so nobody can write
-   to both sides.
-7. Final consistent snapshot:
-   `... move.py export --state "$STATE"`
-8. Final copy (only changed/new objects):
-   `... move.py copy --state "$STATE" --phase final`
-9. Load (repeatable batches; resume with the same command if interrupted):
-   `... move.py load --state "$STATE" --mapping /secure/reviewed-mapping.json`
-10. Verify against **live old DB and both buckets**:
-    `... move.py verify --state "$STATE"`
-    Any mismatch stops here; fix the source/destination and rerun. Do not
-    finalize on failure. (A missing row, missing blob, or changed byte fails.)
-11. Open the new app with explicit full verification:
-    `... move.py finalize --state "$STATE"`
-    This runs the complete verification again itself, calls the object's
-    finalize (`/api/_load/verify` with `finalize:true`), and only then sets
-    `import_finalized=1`. Check
-    `... move.py status --state "$STATE"` → `{"finalized":true}` and
-    `GET /api/me` → `401` (not 503).
+Stopped halfway? The same command goes on from there. Do it again the same evening if it was days ago: only what is new is copied.
 
-## Measured rehearsal timings
+## 4. Close the old app (**people wait from here until step 8**)
 
-Local rehearsal (`worker/move/rehearse.py`): 20,000 envelopes, 300 blobs, a
-release/notice/waiting row, 5 real `vchat` CLI devices chatting before and
-after, Postgres 17 + MinIO + Miniflare Worker + local R2 bridge.
+In the old app's folder: `kamal app stop`. Check that `kamal app containers` shows nothing running and `https://vchat.crowdersoup.com/healthz` doesn't answer. The old database and bucket stay on. If something still writes there,
+step 6 sees it and refuses.
 
-| Step | Measured locally |
-|---|---:|
-| live export | 0.98 s |
-| live copy (300+ objects, SHA-256 verify) | 6.42 s |
-| final export (freeze window starts) | 1.08 s |
-| final copy (2 changed/new, 300 skipped) | 2.01 s |
-| load (including SIGKILL mid-table + resume) | 2.84 s |
-| verify (old DB + old/new buckets) | 4.74 s |
-| finalize (full verify again + open) | 5.76 s |
-| total freeze-window steps 7–11 | ~16.4 s local |
-| post-switch mixed changes | 5.54 s |
-| close + back dry-run + dump + back transaction + Spaces copy + both-way verify | 12.93 s |
-| chat on old Django after back | 8.57 s |
-| second forward move + chat | 22.20 s |
+## 5. Export, last copy, load (32 s)
 
-Production adds network round trips to Postgres/Spaces/R2; budget several
-times these numbers and measure the live copy separately (step 5 is outside
-the freeze window).
+```sh
+move export
+move copy --phase final
+move load --mapping /path/to/reviewed-mapping.json
+```
 
-## User impact
+Stopped halfway? The same command goes on from there. The mapping misses an account? Add it and run `load` again. A newer export after a load was started: `move reset`, then these three again.
 
-- Before finalize, the old app serves normally; every new public URL/API and
-  web host answers `503` with `Retry-After: 60` (health and load routes work).
-- During the freeze window, old writes/services are unavailable; clients keep
-  queued messages locally and deliver them on first sync after opening.
-  Messages waiting at cutover (undelivered envelopes, pending photos, invites)
-  are preserved and delivered after finalize.
-- After finalize, old device bearer tokens keep working; browser sessions are
-  intentionally new (sign in once more through Antigen). Users may need to
-  refresh/reopen the new app address; old browser/address behavior follows
-  `port/ADDRESSES.md`.
+## 6. Verify and open (29 s), then look
 
-## Aaron / operator manual actions
+```sh
+move finalize
+```
 
-- Review the account/link mapping (especially empty-email/no-email accounts;
-  use explicit `no_link` only when intentionally linking by hand later).
-- Put production secrets and R2/Spaces/Postgres credentials only in the
-  Worker/secret store and the operator's local environment; none in the repo.
-- Approve and perform the freeze (stop old writes) and run steps 6–11 from the
-  laptop; watch `move.py verify` output before approving `finalize`.
-- After opening: do a real device smoke test (send/sync/photo, or existing
-  devices' first sync), check `vchat-ops jobs`/GlitchTip for scheduled jobs,
-  confirm nightly export/cleanup work, and monitor both addresses.
+It compares the old database and both buckets with the new side, then the object checks itself, and only then it opens, in one call. It has to end with `finalized`. There is no need for `move verify` before it: that is the same work twice.
 
-## Go-back point
+- **`--missing-ok blobs/ID`** in the message: the row of a photo whose upload was cut off, so the file never existed; expect a few. Look at the list, then run it again with what it says, and **write the ids down**.
+- **a table or file differs**: the app stays closed. `move export`, `move copy --phase final`, `move reset`, `move load`; twice the same means a fault: "Not going on".
 
-- **Load a newer export after a load was started:** `... move.py reset --state "$STATE"`, then `export`,
-  `copy --phase final` and `load` again. The object is emptied and stays closed. Refused for good once
-  the move is finalized, also after `close`; there is no force option.
-- **Undo a close without going back:** `... move.py reopen --state "$STATE"` clears the closed
-  flag inside the object (idempotent). While closed, the object refuses every write except the
-  explicit load/move/dump/verify/health/close/reopen operations; alarms, sockets, push claiming
-  and media check the same flag inside the object. `test.mjs` covers held saves, upload finish,
-  token/sign-in writes, push claim, media PUT/blob/release, scheduled alarm, 20-writer close under
-  load and retries; `move/rehearse.py` covers close, back and reopen with the state.
-- **Before finalize:** abort the move. The new app is still closed; unfreeze
-  the old app and continue on old Postgres/Spaces (the move only read them).
-- **After finalize:** the complete way back is built and rehearsed:
-  1. `... move.py close --state "$STATE"` — public routes 503 with
-     `Retry-After`, scheduled jobs and alarms/outbox/FCM push stop.
-  2. Stop old Django (it must stay stopped through the back).
-  3. `... move.py back --dry-run --state "$STATE"` — shows the complete plan
-     and lists accounts signed up with Antigen after the move.
-  4. `... move.py back --state "$STATE"` — saves `pg_dump` of old Postgres,
-     replaces contents of every vChat table in one transaction, raises old
-     sequences, copies new blob/release objects to Spaces without deleting
-     anything there, verifies old Postgres/both buckets both ways, and only on
-     success reports that old Django may start.
-  5. Start old Django and smoke-test CLI/device sync. Accounts created after
-     the move have restored `users_user` rows/device tokens but no old Pocket
-     ID socialaccount; `back` lists them (old web login uses Pocket ID and
-     cannot admit Antigen-only accounts without a manual old-server link).
-- The rehearsal (`worker/move/rehearse.py`) proves 5 real devices plus a new
-  device and a post-move Antigen device chat both ways on old Django after
-  back, with new group, add/remove member, key update/epoch, photo, waiting
-  message exactly once, spent key package, and revoked-device refusal all
-  preserved; then a second forward move verifies/finalizes and they chat
-  again. Full detail: `worker/move/WAYBACK.md`.
+The new address is open now; the phones still ask the old name. Look:
+
+- [ ] with a line in `/etc/hosts` for `vchat.crowdersoup.com` at the new Worker's address: a CLI that was signed in before (`vchat sync`) gets its waiting messages, and can send one to another.
+- [ ] sign in in a private window at `https://chat.crowder.cloud`, let that device in, and see a photo from before.
+- [ ] `node worker/ops/vchat-ops.mjs list-users` shows everybody, and `jobs` no failures.
+
+## 7. The first export and the backup (don't skip it)
+
+<!-- The same command and the same words in every app's runbook. -->
+```sh
+python3 worker/move/export_now.py --url $VCHAT_NEW_SERVER --bucket vchat-files          # and LOAD_KEY, R2_* from step 2
+```
+
+It asks the app for its nightly export now, waits until it is published (a minute, plus the export: some seconds) and checks it with `check_export.py`. It has to end with
+`export ok: vchat run=…`. `the export failed`: read why, and run it again; two never run together.
+
+Then on the home server `"enabled": true` for `vchat` in `/etc/vsuite-backup/apps.json`, and the rest of "Switching an app on" in `vSuite-blood/common/backup/README.md`, until it says `vchat: ok` with that run and `backup ok`.
+
+**Until here everything can be dropped, and only the test messages are lost. After step 8 going back takes the whole last section. Aaron says go.**
+
+## 8. The names
+
+1. `vchat.crowdersoup.com`, then `chat.crowdersoup.com`, to the new Worker; remove the line from `/etc/hosts`. Phones and computers find it by themselves and send what they kept. **People can go on.**
+2. Check a real phone: a message both ways, a photo, and a push while the app is closed.
+3. In a browser everybody signs in once more, with Antigen. Who uses vChat at the old browser address keeps it there: its chats can't follow to the new one (`port/ADDRESSES.md`).
+
+Afterwards: watch the errors for half an hour; `exit` the private shell; revoke the two keys, but be able to make them again for two weeks; commit `"enabled": true` in `common/backup/apps.json`; look the next morning
+whether the night's export and backup ran. The old server stays stopped, its database and bucket untouched, for two weeks.
+
+## Not going on (before step 8)
+
+Before step 6 there is nothing to undo: start the old app. After step 6: `move close`, `vchat` in the backup to `false` again, then start the old app. **A device that wrote through the new app in step 6 may be ahead of the old server**; use only test devices there, or
+do the whole way back. An app that was opened can't be loaded again: the next try needs an empty object and bucket, which is a Worker with another name (`VCHAT_WORKER_NAME`, `VCHAT_FILES_BUCKET`).
+
+## Going back (after step 8, up to two weeks; people wait throughout)
+
+Everything goes back, not only what is new: the phones' chats have moved on, and the old server has to know exactly what the new one knows. Prepare the terminal as in step 2, with an empty folder.
+
+1. `move close`. 503 for everybody; jobs, push and live connections stop, and the object refuses every write, also of a request that was under way. The old app stays stopped.
+2. `move back --dry-run` shows the plan and who signed up with Antigen since. Unfinished photos are named, as in step 6: add the same `--missing-ok`, also to the next command.
+3. `move back`. It saves the old database first (`pg_dump`), replaces vChat's tables in one transaction, raises the sequences, copies new files to Spaces without deleting any, and compares both sides again. **Copy the dump out of `$PRIVATE`** if you want to keep it longer than the shell.
+   If it fails, don't start the old app: put right what it says and run it again.
+4. Start the old app; check two phones; then the names back, and `vchat` in the backup to `false`.
+
+Changed your mind after closing: `move reopen`. Never with the old app running.
+
+**Doesn't come along:** who only exists in Antigen keeps devices that work, but can't sign in to the old site, which only knows Pocket ID; the command names them. Browser sessions.
