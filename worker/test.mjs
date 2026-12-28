@@ -1676,6 +1676,23 @@ section("ADMIN-1 laptop commands replace the Django admin pages", async () => {
 		assert.equal(r.status, 200, r.text);
 		const grp = r.json.groups.find((g) => g.id === gid);
 		assert.ok(grp && grp.epoch === 0 && grp.members === 1);
+		// Admin ordering matches Django on Postgres en_US.UTF-8: UserAdmin by username, GroupAdmin by -pk.
+		const sortedNames = ["Ábaco", "ABC", "ábc", "alpha", "apple", "Apple", "📚 Book", "Zebra"];
+		const insertNames = ["Zebra", "apple", "alpha", "📚 Book", "ABC", "ábc", "Apple", "Ábaco"];
+		const accountSql = insertNames.map((n, i) => `('${n}', 'test-fold-${i}', '', '', '${n}', '', '', 1, 0, 0, '2026-01-01T00:00:00+00:00', NULL)`).join(", ");
+		let e = await call("POST", "/api/_test/exec", { sql: `INSERT INTO accounts (username, handle_fold, first_name, last_name, display_name, email, password, is_active, is_staff, is_superuser, date_joined, last_login) VALUES ${accountSql}` });
+		assert.equal(e.status, 200, e.text);
+		r = await ops(call, { action: "list_users" });
+		assert.equal(r.status, 200, r.text);
+		const sortedSeen = r.json.users.map((u) => u.username).filter((n) => sortedNames.includes(n));
+		assert.deepEqual(sortedSeen, sortedNames, "list_users must follow Postgres username en_US order");
+		const groupSql = insertNames.map((name, i) => `('${name}', 0, NULL, '2026-01-0${i + 1}T00:00:00+00:00')`).join(", ");
+		e = await call("POST", "/api/_test/exec", { sql: `INSERT INTO mls_group (id, epoch, created_by_id, created_at) VALUES ${groupSql}` });
+		assert.equal(e.status, 200, e.text);
+		r = await ops(call, { action: "list_groups" });
+		assert.equal(r.status, 200, r.text);
+		const groupSeen = r.json.groups.map((g) => g.id).filter((id) => sortedNames.includes(id));
+		assert.deepEqual(groupSeen, [...sortedNames].reverse(), "list_groups must follow Postgres -pk en_US order");
 		// send-push queues a notice and wake for each active device.
 		r = await ops(call, { action: "send_push", handle: "phoneuser" });
 		assert.equal(r.status, 200, r.text);

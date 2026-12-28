@@ -1,6 +1,20 @@
 /// Laptop commands replacing the Django admin pages: users, devices, logins, groups, account links, test push.
 namespace vchat
 
+struct AdminTextRow { pub key: str, pub n: i64 = 0, pub row: artery.Row }
+
+/// Rows in PostgreSQL en_US.UTF-8 order of a text column (matches the Django admin the laptop commands replace).
+fn Admin_by_text(rows: Vec<artery.Row>, col: str, desc: bool) -> Vec<artery.Row> {
+    let keyed: Vec<AdminTextRow> = []
+    for r in rows {
+        keyed.push(AdminTextRow { key: vsuite.en_us_key(r.text(col)), n: if r.is_null("id") { 0 } else { r.int("id") }, row: r.clone() })
+    }
+    keyed.sort_by { a, b => if desc { b.key.cmp(a.key) } else { a.key.cmp(b.key) } }
+    let out: Vec<artery.Row> = []
+    for x in keyed { out.push(x.row.clone()) }
+    out
+}
+
 pub fn Admin_store(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
     if !okj { return Core_bad(errj) }
@@ -35,7 +49,7 @@ pub fn Admin_store(o: artery.Durable, args: Core_Args) -> str needs { artery.Sto
         return Core_ok("{\"token\":${Core_quote(tok)},\"device_id\":${Core_quote(did)},\"user_id\":$uid,\"username\":${Core_quote(uname)}}")
     }
     if action == "list_users" {
-        let rows = o.sql("SELECT id, username, first_name, last_name, email, is_active, is_staff, is_superuser, date_joined, last_login FROM accounts ORDER BY id", [])?
+        let rows = Admin_by_text(o.sql("SELECT id, username, first_name, last_name, email, is_active, is_staff, is_superuser, date_joined, last_login FROM accounts", [])?, "username", false)
         let parts: Vec<str> = []
         for r in rows {
             let links = o.sql("SELECT issuer, sub FROM account_links WHERE account_id = ? ORDER BY issuer, sub", [Core_i(r.int("id"))])?
@@ -105,7 +119,7 @@ pub fn Admin_store(o: artery.Durable, args: Core_Args) -> str needs { artery.Sto
         return Core_ok("{\"status\":\"approved\",\"name\":${Core_quote(lrows[0].text("name"))},\"username\":${Core_quote(u.clone())}}")
     }
     if action == "list_groups" {
-        let rows = o.sql("SELECT g.id, g.epoch, g.created_by_id, g.created_at, (SELECT count(*) FROM mls_groupmember gm WHERE gm.group_id = g.id) AS members FROM mls_group g ORDER BY g.created_at DESC", [])?
+        let rows = Admin_by_text(o.sql("SELECT g.id, g.epoch, g.created_by_id, g.created_at, (SELECT count(*) FROM mls_groupmember gm WHERE gm.group_id = g.id) AS members FROM mls_group g", [])?, "id", true)
         let parts: Vec<str> = []
         for r in rows {
             let by: str = if r.is_null("created_by_id") { "null".clone() } else { Core_quote(r.text("created_by_id")) }
