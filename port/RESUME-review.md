@@ -45,7 +45,7 @@ On the last commit: `node test.mjs` 56 passed; `node dev/compare.mjs` 43 the sam
 |---|---|---|
 | C1 | 1757836 | cleanup takes exports' 30-day/newest-3 retention first; expired photos are tombstoned at prune and deleted in bounded chunks of 50 after a fresh reference check, without the unknown-object guard; the guard stays only for bucket objects no row or tombstone names, so a bad listing refuses once and deletes neither kind's files. `node test.mjs` section CLEAN-2 covers 200 expired photos of 300, exports before a refusal, and 150 missing rows out of 300 refusing and deleting nothing; schema migration 5 adds `expired_blobs` |
 
-On 1757836: `node test.mjs` 57 passed.
+On 1757836: `node test.mjs` 57 passed. Follow-up test adaptation 8b05a3c: `node dev/compare.mjs` 43 same; `move/rehearse.py` and `move/rehearse_restore.py` pass (the restore rehearsal expects B3 to fail the backup for its unfinished photo object, and treats `expired_blobs` as scheduler state not exported).
 
 ## Open
 
