@@ -1,13 +1,19 @@
 import { bindings, defineConfig, exports } from "cf/config";
 
+// The addresses: names that are this Worker's own, and old names (pattern as in "old.example/*") that only reach it once their DNS goes through Cloudflare.
+const list = (s?: string) => (s || "").split(/[\s,]+/).filter(Boolean);
+const domains = list(process.env.VCHAT_DOMAINS), routes = list(process.env.VCHAT_ROUTES);
+
 export default defineConfig({
 	worker: {
 		name: process.env.VCHAT_WORKER_NAME ?? "vchat", // another name is another, empty object: port/RESTORE.md
 		compatibilityDate: "2026-12-22",
 		entrypoint: "./worker.js",
+		...(domains.length ? { domains, workersDev: false, previewUrls: false } : {}),
 		exports: { Store: exports.durableObject({ storage: "sqlite" }) },
 		// Every minute: fallback dispatch/alarm. Nightly 03:00 UTC: prune, R2 clean-up and export.
 		triggers: [
+			...routes.map((pattern) => ({ type: "fetch" as const, pattern })),
 			{ type: "scheduled", schedule: "* * * * *" },
 			{ type: "scheduled", schedule: "0 3 * * *" },
 		],
