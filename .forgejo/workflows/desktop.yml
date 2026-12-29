@@ -90,10 +90,7 @@ jobs:
         env:
           RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
         run: |
-          curl -fsS -X POST -H "X-Release-Key: $RELEASE_UPLOAD_KEY" \
-            -F "apk=@dist/$TARBALL" --form-string "version=$VERSION" \
-            --form-string "version_code=${{ github.run_number }}" --form-string "platform=linux-$CARCH" \
-            https://vchat.crowdersoup.com/api/releases
+          "$GITHUB_WORKSPACE/scripts/publish-release.sh" "dist/$TARBALL" "linux-$CARCH" "$VERSION" "${{ github.run_number }}"
 
   macos:
     # A label of the MacBook runner: the job runs on macOS itself.
@@ -159,7 +156,4 @@ jobs:
         env:
           RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
         run: |
-          curl -fsS -X POST -H "X-Release-Key: $RELEASE_UPLOAD_KEY" \
-            -F "apk=@$DMG" --form-string "version=$VERSION" \
-            --form-string "version_code=${{ github.run_number }}" --form-string "platform=macos" \
-            https://vchat.crowdersoup.com/api/releases
+          "$GITHUB_WORKSPACE/scripts/publish-release.sh" "$DMG" macos "$VERSION" "${{ github.run_number }}"
