@@ -318,6 +318,27 @@ function releaseKeyOk(env, request) {
 	for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
 	return diff === 0;
 }
+// Size and SHA-256 of every release file in R2, for /api/_load/verify: streamed, four at a time, because one can be bigger than
+// all the memory a Worker has.
+async function releaseFiles(env) {
+	const keys = [], out = {};
+	for (let cursor; ;) {
+		const page = await env.FILES.list({ prefix: "releases/", cursor });
+		for (const o of page.objects) keys.push(o.key);
+		if (!page.truncated) break;
+		cursor = page.cursor;
+	}
+	await Promise.all([0, 1, 2, 3].map(async () => {
+		for (let key; (key = keys.shift()) !== undefined;) {
+			const got = await env.FILES.get(key);
+			if (!got) continue;
+			const digest = new crypto.DigestStream("SHA-256");
+			await got.body.pipeTo(digest);
+			out[key] = { size: got.size, sha256: [...new Uint8Array(await digest.digest)].map((b) => b.toString(16).padStart(2, "0")).join("") };
+		}
+	}));
+	return out;
+}
 function jsonResponse(status, obj, headers = {}) {
 	return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...headers } });
 }
@@ -822,7 +843,14 @@ export default {
 		const transientAfter = test ? Number(request.headers.get("x-vchat-test-transient-after") ?? "0") || 0 : 0;
 		const headers = forwardedHeaders(request, env, requestId);
 		const noBody = request.method === "GET" || request.method === "HEAD";
-		const body = noBody ? undefined : await request.arrayBuffer();
+		let body = noBody ? undefined : await request.arrayBuffer();
+		if (url.pathname === "/api/_load/verify" && request.method === "POST" && env.LOAD_KEY && request.headers.get("x-load-key") === env.LOAD_KEY) {
+			let asked = {};
+			try { asked = JSON.parse(dec.decode(body)); } catch {}
+			try { body = enc.encode(JSON.stringify({ ...asked, release_files: await releaseFiles(env) })).buffer; }
+			catch { return wrapResponse(request, jsonResponse(503, { error: "the release files couldn't be read" }), env, url); }
+			headers.delete("content-length");
+		}
 		const attempt = () => app.fetch(new Request(request.url, {
 			method: request.method, headers: new Headers(headers),
 			body: body === undefined ? undefined : body.slice(0),

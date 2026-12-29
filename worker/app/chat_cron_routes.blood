@@ -601,6 +601,9 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
             _ => return Core_resp_error(503, "verification failures malformed"),
         }
     }
+    // Size and SHA-256 of every release file, which worker.js has streamed from R2 for this very call. A release is far bigger
+    // than what fits in here. Whatever a caller says about it is replaced there.
+    let found = Core_value_at(Core_body_object(body.clone()), "release_files") ?? std.json.Value.Null
     let Some(release_items) = Core_list_at(v.clone(), "releases") else { return Core_resp_error(503, "verification response missing releases") }
     for x in release_items {
         if !Core_is_obj(x.clone()) { failures.push("malformed release record".clone()); continue }
@@ -618,12 +621,11 @@ pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, r
             failures.push("malformed release record".clone())
             continue
         }
-        match Files.get(rk.clone())? {
+        match Core_value_at(found.clone(), rk.clone()) {
             .None => failures.push("missing R2 release $rk"),
-            .Some(obj) => {
-                if obj.size.to_i64() != rsize { failures.push("R2 release size mismatch $rk") }
-                let got_sha = Core_hex(artery.sha256_of(obj.body.clone())?)
-                if got_sha != rsha { failures.push("R2 release sha256 mismatch $rk") }
+            .Some(file) => {
+                if (Core_int_at(file.clone(), "size") ?? -1) != rsize { failures.push("R2 release size mismatch $rk") }
+                if (Core_text_at(file, "sha256") ?? "") != rsha { failures.push("R2 release sha256 mismatch $rk") }
             },
         }
     }

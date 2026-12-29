@@ -2542,6 +2542,13 @@ section("D3 sequence seed, load verification failures and finalization", async (
 		assert.equal(r.status, 409, r.text);
 		assert.ok(r.text.includes("missing R2 release releases/android/d3.apk"), r.text);
 		assert.equal((await query(call, "SELECT count(*) AS n FROM meta WHERE k='import_finalized'"))[0].n, 0);
+		// nobody can say themselves what is in the bucket
+		r = await loadCall(call, "/api/_load/verify", { release_files: { [rel.blob_key]: { size: rel.size, sha256: rel.sha256 } } });
+		assert.equal(r.status, 409, r.text);
+		await bucket.put(rel.blob_key, Buffer.from("apX"));
+		r = await loadCall(call, "/api/_load/verify", {});
+		assert.equal(r.status, 409, r.text);
+		assert.ok(r.text.includes("R2 release sha256 mismatch"), r.text);
 		await bucket.put(rel.blob_key, Buffer.from("apk"));
 		r = await loadCall(call, "/api/_load/verify", {});
 		assert.equal(r.status, 200, r.text);
