@@ -306,7 +306,7 @@ class Rehearsal:
         data = self.pg_dir / "data"
         log = self.pg_dir / "postgres.log"
         self.pg_dir.mkdir(parents=True, exist_ok=True)
-        run([str(self.pg_bin("initdb")), "-D", str(data), "-A", "trust", "-U", "postgres", "-E", "UTF8", "--no-locale"])
+        run([str(self.pg_bin("initdb")), "-D", str(data), "-A", "trust", "-U", "postgres", "-E", "UTF8", "--locale=en_US.UTF-8"])
         run([str(self.pg_bin("pg_ctl")), "-D", str(data), "-l", str(log), "-o", f"-p {self.pg_port} -k {sock} -c listen_addresses=127.0.0.1 -c timezone=UTC", "start"])
         self.pg_data = data
         self.db_url = f"postgres://postgres@127.0.0.1:{self.pg_port}/vchat"

@@ -213,7 +213,9 @@ class Snapshot:
         info = self.plan[table]
         cols = info["columns"]
         pk = [c.strip() for c in SPECS[table][1].split(",")]
-        order = ", ".join('"' + c + '"' for c in pk)
+        # By character code, as SQLite does: a digest depends on the order, and PostgreSQL's en_US sorts ids with letters in both cases another way.
+        kinds = dict(spec_pairs(table))
+        order = ", ".join('"' + c + '"' + ('::text COLLATE "C"' if kinds[c] in "sS" else "") for c in pk)
         select_cols = ", ".join('"' + c + '"' for c in cols)
         source = info["source"]
         return f'SELECT {select_cols} FROM "{source}" ORDER BY {order}'
