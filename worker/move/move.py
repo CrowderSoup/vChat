@@ -311,6 +311,23 @@ def cmd_copy(args, paths):
         if not (same and there.get(item["key"]) == item["size"]):
             todo.append(item)
 
+    def record(item, size, sha):
+        return {
+            "size": size,
+            "sha256": sha,
+            "source_etag": item["etag"],
+            "source_last_modified": item["last_modified"],
+            "phase": phase,
+            "copied_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def same_there(key, size, sha, ctype):
+        try:
+            head = new_client.head_object(Bucket=new_bucket, Key=key)
+            return head.get("ContentType") == ctype and s3_stream_hash(new_client, new_bucket, key) == (size, sha)
+        except Exception:
+            return False  # then it's sent again, and checked after that
+
     def copy(item):
         key = item["key"]
         with tempfile.TemporaryFile(dir=paths["root"]) as tmp:  # no name: gone by itself if the tool dies
@@ -331,6 +348,9 @@ def cmd_copy(args, paths):
                 raise MoveError(f"source object {key} changed size while copying: {size} != {item['size']}")
             src_sha = h.hexdigest()
             ctype = str(res.get("ContentType") or "application/octet-stream")
+            # An earlier copy may have brought the same bytes already: reading them is much faster than sending them again.
+            if there.get(key) == size and same_there(key, size, src_sha, ctype):
+                return key, record(item, size, src_sha)
             tmp.seek(0)
             try:
                 new_client.put_object(Bucket=new_bucket, Key=key, Body=tmp, ContentLength=size, ContentType=ctype)
@@ -339,14 +359,7 @@ def cmd_copy(args, paths):
         new_size, new_sha = s3_stream_hash(new_client, new_bucket, key, expected_size=size)
         if new_size != size or new_sha != src_sha:
             raise MoveError(f"checksum mismatch after copy {key}: source {src_sha}/{size}, dest {new_sha}/{new_size}")
-        return key, {
-            "size": size,
-            "sha256": src_sha,
-            "source_etag": item["etag"],
-            "source_last_modified": item["last_modified"],
-            "phase": phase,
-            "copied_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return key, record(item, size, src_sha)
 
     try:
         for n, (key, done) in enumerate(at_once(copy, todo), 1):
