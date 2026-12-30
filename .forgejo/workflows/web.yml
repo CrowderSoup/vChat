@@ -1,7 +1,7 @@
 name: web
 
 # vChat in a browser (chat.crowdersoup.com, web/): built, tested end to end in
-# Chromium against the real server and the CLI, and deployed from main.
+# Chromium against the old server and the CLI. worker.yml puts it online.
 on:
   push:
     branches: [main]
@@ -30,12 +30,6 @@ jobs:
       group: web-${{ github.ref }}
       cancel-in-progress: false
     timeout-minutes: 60
-    env:
-      DEPLOY: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-      KAMAL_VERSION: 2.12.0
-      DOCKER_VERSION: 27.5.1
-      BUILDX_VERSION: 0.20.0
-      DROPLET: 64.23.247.60
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust, clang, wasm-bindgen and uv
@@ -70,48 +64,3 @@ jobs:
           # The test's build talks to localhost; this one mustn't.
           ! grep -rl 'localhost:80' web/site
           node web/csp.mjs web/site
-      - name: Install Kamal and the Docker CLI
-        if: env.DEPLOY == 'true'
-        run: |
-          case "$(uname -m)" in
-            x86_64) docker_arch=x86_64 buildx_arch=amd64 ;;
-            aarch64) docker_arch=aarch64 buildx_arch=arm64 ;;
-          esac
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ruby-full openssh-client
-          gem install --no-document kamal -v "$KAMAL_VERSION"
-          curl -fsSL "https://download.docker.com/linux/static/stable/$docker_arch/docker-$DOCKER_VERSION.tgz" \
-            | tar xz -C /usr/local/bin --strip-components=1 docker/docker
-          # buildx from Docker's own package pool, not GitHub releases.
-          curl -fsSL -o /tmp/buildx.deb \
-            "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/$buildx_arch/docker-buildx-plugin_$BUILDX_VERSION-1~debian.12~bookworm_$buildx_arch.deb"
-          dpkg-deb -x /tmp/buildx.deb /
-      - name: Set up SSH to the droplet
-        if: env.DEPLOY == 'true'
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.CROWDER_CLOUD_SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          # Kamal reads ~/.ssh/crowder-cloud (config/deploy.yml). Plain ssh,
-          # which the Docker CLI uses, finds the same key at its default path.
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/crowder-cloud
-          chmod 600 ~/.ssh/crowder-cloud
-          cp ~/.ssh/crowder-cloud ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          # The droplet's host keys, pinned rather than trusted on first use.
-          cat > ~/.ssh/known_hosts <<KEYS
-          $DROPLET ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHWr1ZGPQoOy4esry+LW+nkrpcLEp3F9epnzVmBeqYwl
-          $DROPLET ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIdEvUZJW2WKjua8lY6SFDgg8ePsbxYl2qlodWW6tR4BE75KXLMBfBFKVGRy5+vnuCbFCDpzlyu/wYXkkW9jqMY=
-          KEYS
-          chmod 644 ~/.ssh/known_hosts
-      - name: Deploy
-        if: env.DEPLOY == 'true'
-        working-directory: web
-        env:
-          # The droplet's Docker, as in server.yml.
-          DOCKER_HOST: ssh://deploy@64.23.247.60
-          KAMAL_REGISTRY_PASSWORD: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
-        run: |
-          cp .kamal/secrets.example .kamal/secrets
-          kamal deploy

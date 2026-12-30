@@ -1,0 +1,15 @@
+{
+	"VCHAT_WORKER_NAME": "vchat",
+	"VCHAT_DOMAINS": "chat.crowder.cloud chat-api.crowder.cloud",
+	"VCHAT_ROUTES": "chat.crowdersoup.com/* vchat.crowdersoup.com/*",
+	"VCHAT_FILES_BUCKET": "vchat-files",
+	"VCHAT_WEB_ORIGIN": "https://chat.crowder.cloud",
+	"WEB_ORIGINS": "https://chat.crowdersoup.com,https://chat.crowder.cloud",
+	"VCHAT_WEB_OLD_ORIGIN": "https://chat.crowdersoup.com",
+	"VCHAT_WEB_NEW_ORIGIN": "https://chat.crowder.cloud",
+	"VCHAT_OLD_API_ORIGIN": "https://vchat.crowdersoup.com",
+	"VCHAT_NEW_API_ORIGIN": "https://chat-api.crowder.cloud",
+	"OIDC_ISSUER": "https://id.crowder.cloud",
+	"OIDC_CLIENT_ID": "vchat",
+	"SENTRY_ENVIRONMENT": "production"
+}

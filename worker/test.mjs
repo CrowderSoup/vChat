@@ -3768,7 +3768,7 @@ section("EXPORT-20K 20,000 messages: few calls to the object, none of them long,
 		assert.equal(table.row_digest, before, "all of it is of the moment it began, by the digest that the move and the way back compare with");
 		assert.notEqual(await digest(), before);
 		assert.ok(seconds < 30, `${seconds} s`);
-		for (const [op, s] of Object.entries(seen)) assert.ok(s.longest <= 100, `${op} keeps everybody waiting for ${s.longest} ms`);
+		for (const [op, s] of Object.entries(seen)) assert.ok(s.longest <= 100 * Number(process.env.VCHAT_TEST_SLOWNESS ?? 1), `${op} keeps everybody waiting for ${s.longest} ms`);
 	} finally { await mf.dispose(); }
 });
 
@@ -4200,7 +4200,7 @@ section("EXPORT-FMT check_export.py passes nightly export; export changes nothin
 				fs.mkdirSync(path.dirname(p), { recursive: true });
 				fs.writeFileSync(p, Buffer.from(await obj.arrayBuffer()));
 			}
-			const script = path.resolve(root, "..", "..", "vSuite-blood", "common", "backup", "check_export.py");
+			const script = path.join(root, "dev", "check_export.py");
 			const chk = spawnSync("python3", [script, tmpRoot, "--prefix", "exports/", "--app", "vchat"], { encoding: "utf8" });
 			assert.equal(chk.status, 0, `${chk.stdout}\n${chk.stderr}`);
 			assert.match(chk.stdout, /export ok:/);
