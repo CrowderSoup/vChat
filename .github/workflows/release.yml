@@ -1,0 +1,57 @@
+name: release
+
+# Runs on GitHub only, where this repo is mirrored. A mirror brings the tag of a new version but not its app, so
+# this fetches the signed APK that the build published and adds it to a release here. The variable FORGE_API says
+# where: the API address of the repo that is mirrored.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version to publish, like v0.1.154
+        required: true
+
+permissions:
+  contents: write
+
+concurrency: release-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      FORGE_API: ${{ vars.FORGE_API }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the app
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $TAG"; exit 1; }
+          test -n "$FORGE_API" || { echo "The variable FORGE_API isn't set"; exit 1; }
+          apk="vchat-${TAG#v}.apk"
+          # The tag can be here a little before the app is uploaded.
+          for _ in $(seq 40); do
+            curl -fsS --retry 3 "$FORGE_API/releases/tags/$TAG" -o release.json || { sleep 15; continue; }
+            url=$(jq -r --arg n "$apk" '.assets[] | select(.name == $n) | .browser_download_url' release.json)
+            size=$(jq -r --arg n "$apk" '.assets[] | select(.name == $n) | .size' release.json)
+            test -n "$url" && break
+            sleep 15
+          done
+          test -n "${url:-}" || { echo "$TAG has no $apk"; exit 1; }
+          curl -fsSL --retry 3 "$url" -o "$apk"
+          test "$(stat -c %s "$apk")" = "$size" || { echo "$apk isn't whole"; exit 1; }
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: Check that it is signed with vChat's key
+        run: |
+          signer=$("$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$APK" | grep -m1 -i 'SHA-256 digest')
+          echo "$signer"
+          grep -qi "$SIGNER" <<< "$signer"
+        env:
+          SIGNER: "69c9b9a9189147b2e804f776ff865945314d2b81b305c3ceb51810334b5a509d"
+      - name: Publish it
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "vChat ${TAG#v}" --notes "$(jq -r .body release.json)"
+          gh release upload "$TAG" "$APK" --clobber

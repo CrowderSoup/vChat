@@ -93,10 +93,11 @@ it at a local server with `VCHAT_SERVER=http://127.0.0.1:8000` at build time.
 ### Android
 
 `.forgejo/workflows/android.yml` builds, signs and publishes every push to
-main that touches `app/` as a Forgejo release `v0.1.<run>`, with the APK
-attached. Install it with **Obtainium** (add
-`https://git.crowdersoup.com/CrowderSoup/vChat`; it updates from the releases),
-or download the APK from the latest release.
+main that touches `app/` as release `v0.1.<run>`, with the APK attached.
+GitHub gets the same release (`.github/workflows/release.yml`). Install it with
+**Obtainium** (add `https://github.com/CrowderSoup/vChat`; it updates from the
+releases), or download the APK from the
+[latest release](https://github.com/CrowderSoup/vChat/releases/latest).
 
 The signing key is `~/.config/vchat/android/release.jks` (alias `vchat`,
 password next to it) on Aaron's laptop. **Back it up** (e.g. Bitwarden): an APK
