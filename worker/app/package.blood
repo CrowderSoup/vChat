@@ -1,0 +1,5 @@
+/// vchat: the vChat server in one SQLite-backed Durable Object.
+Package {
+    name: "vchat"
+    deps: [Dep { name: "vsuite" }, Dep { name: "artery" }]
+}

@@ -1,0 +1,666 @@
+/// Worker-side cron (prune, cleanup, dispatch, export) and load verification/export helpers.
+namespace vchat
+
+pub fn Core_count_lines(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() { if s.byte(i) == 10 { n += 1 } }
+    n
+}
+
+pub struct Core_PieceRes {
+    pub ok: bool
+    pub manifest: str
+    pub key: str
+    pub err: str
+}
+
+pub fn Core_export_call(op: str, args: str) -> (bool, u16, str) needs { Store } {
+    let env = try {
+        Store.write(Store.named("global"), op, args)?
+    } catch {
+        artery.BindingError { .. } => Core_env(500, "")
+    }
+    let (status, body) = Core_env_split(env)
+    if status != 200 { return (false, status, body) }
+    (true, status, body)
+}
+
+pub fn Core_export_put_piece(prefix: str, table: str, idx: u64, content: str, rows: i64) -> Core_PieceRes needs { Files, artery.Crypto } fails { artery.BindingError } {
+    let key = "$prefix/${table}-${idx}.ndjson"
+    let bytes = std.bytes.of_str(content.clone())
+    let bytes_len = bytes.len().to_i64()
+    let sha = Core_hash_text(content.clone())?
+    let put_ok = try {
+        let _ = Files.put(key.clone(), bytes.clone(), "application/x-ndjson")?
+        true
+    } catch {
+        artery.BindingError { .. } => false
+    }
+    if !put_ok {
+        return Core_PieceRes { ok: false, manifest: "", key: key.clone(), err: "export piece put failed".clone() }
+    }
+    let got = try {
+        Files.get(key.clone())?
+    } catch {
+        artery.BindingError { .. } => { return Core_PieceRes { ok: false, manifest: "", key: key.clone(), err: "export piece read failed".clone() } }
+    }
+    match got {
+        .None => Core_PieceRes { ok: false, manifest: "", key: key.clone(), err: "export piece read missing".clone() },
+        .Some(obj) => {
+            let back = std.text.from_utf8_lossy(obj.body.clone())
+            let got_sha = Core_hash_text(back.clone())?
+            if obj.size.to_i64() != bytes_len || got_sha != sha {
+                return Core_PieceRes { ok: false, manifest: "", key: key.clone(), err: "export piece read mismatch".clone() }
+            }
+            let manifest = "{\"key\":${Core_quote(key.clone())},\"rows\":$rows,\"bytes\":$bytes_len,\"file_sha256\":${Core_quote(sha)}}"
+            Core_PieceRes { ok: true, manifest: manifest, key: key.clone(), err: "".clone() }
+        },
+    }
+}
+
+pub fn Core_export_fail(run: str, written: Vec<str>, now_s: str, now_sec: i64, now_ms: i64, rid: str, origin: str, msg: str) -> artery.Response needs { Store, Files } {
+    for k in written {
+        try { Files.delete(k.clone())? } catch { artery.BindingError { .. } => {} }
+    }
+    let dargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), "\"run\":${Core_quote(run)}")
+    let _ = Core_export_call("ops_export_drop", dargs)
+    Core_resp_error(503, msg)
+}
+
+pub fn Core_run_export(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let nonce = Core_random_chars("abcdef0123456789", 8)?
+    let run = "${now_ms}${nonce}"
+    let prefix = "exports/$run"
+    let tables = Ops_export_tables()
+    let written: Vec<str> = []
+    let begin_extra = "\"run\":${Core_quote(run.clone())}"
+    let begin_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), begin_extra)
+    let (bok, bst, bb) = Core_export_call("ops_export_begin", begin_args)
+    if !bok {
+        if bst == 409 { return Core_resp_error(409, "an export is running") }
+        return Core_resp_error(503, "export snapshot failed status $bst")
+    }
+    if Core_parse(bb) is .None {
+        return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "export snapshot response invalid".clone())
+    }
+    if Core_test_mode() {
+        let bv = Core_body_object(body.clone())
+        if Core_text_at(bv, "test_after_snapshot_sql") is .Some(sql) {
+            let tbody = "{\"sql\":${Core_quote(sql)}}"
+            let targs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), tbody, origin.clone(), "")
+            let (tok, tst, _) = Core_export_call("test_exec", targs)
+            if !tok {
+                return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "export interleave hook failed $tst")
+            }
+        }
+    }
+    let manifest_parts: Vec<str> = []
+    let total_rows: i64 = 0
+    let failed = false
+    let fail_msg = ""
+    let piece_limit: i64 = 1048576
+    for table in tables {
+        if failed { break }
+        let after = ""
+        let table_rows: i64 = 0
+        let piece = ""
+        let piece_rows: i64 = 0
+        let piece_idx: u64 = 0
+        let piece_parts: Vec<str> = []
+        let table_done = false
+        let expected: i64 = -1
+        // The digest over all rows (move/export_postgres.py, table_digest): a chain of SHA-256 over 50 rows at a time. Made here, not in
+        // the object, where it would keep everybody waiting.
+        let (spec, _) = Ops_spec(table.clone())
+        let chain = artery.sha256_of([])?
+        let canon = std.bytes.Bytes.new()
+        canon.push_bytes(chain)
+        while !table_done && !failed {
+            let page_extra = "\"run\":${Core_quote(run.clone())},\"table\":${Core_quote(table.clone())},\"after\":${Core_quote(after.clone())}"
+            let pargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), fault.clone(), "", origin.clone(), page_extra)
+            let (pok, pst, pb) = Core_export_call("ops_read_snapshot_page", pargs)
+            if !pok {
+                failed = true
+                fail_msg = "snapshot page $table status $pst"
+                break
+            }
+            let head_end: u64 = pb.find("\n") ?? pb.len()
+            let head = Core_body_object(pb[0..head_end].clone())
+            let last_text = Core_text_at(head.clone(), "last") ?? ""
+            if after.len() == 0 { expected = Core_int_at(head, "total") ?? -1 }
+            let nd_text = if head_end < pb.len() { pb[head_end + 1..].clone() } else { "" }
+            if nd_text.len() == 0 { table_done = true; break }
+            for line in nd_text.split("\n") {
+                if line.len() == 0 { continue }
+                if piece.len() > 0 && piece.len().to_i64() + line.len().to_i64() + 1 > piece_limit {
+                    let pr = Core_export_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+                    if !pr.ok {
+                        failed = true
+                        fail_msg = "piece write $table failed: ${pr.err}"
+                        break
+                    }
+                    written.push(pr.key.clone())
+                    piece_parts.push(pr.manifest.clone())
+                    piece = ""
+                    piece_rows = 0
+                    piece_idx += 1
+                }
+                piece.push(line.clone())
+                piece.push("\n")
+                piece_rows += 1
+                table_rows += 1
+                canon.push_str(Ops_canon_line(line, spec.clone()))
+                canon.push_byte(10)
+                if table_rows % 50 == 0 {
+                    chain = artery.sha256_of(canon)?
+                    canon.clear()
+                    canon.push_bytes(chain)
+                }
+            }
+            if failed { break }
+            if last_text.len() == 0 || last_text == after {
+                failed = true
+                fail_msg = "snapshot page $table cursor did not advance"
+                break
+            }
+            after = last_text.clone()
+            if table_rows == expected { table_done = true }
+        }
+        if failed { break }
+        if piece.len() > 0 {
+            let pr = Core_export_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+            if !pr.ok {
+                failed = true
+                fail_msg = "piece write $table failed: ${pr.err}"
+                break
+            }
+            written.push(pr.key.clone())
+            piece_parts.push(pr.manifest.clone())
+        }
+        if table_rows % 50 != 0 { chain = artery.sha256_of(canon)? }
+        let digest = Core_hex(chain)
+        if expected != table_rows {
+            failed = true
+            fail_msg = "snapshot $table has $expected rows, and $table_rows were read"
+            break
+        }
+        let pieces_json = std.text.join(piece_parts, ",")
+        manifest_parts.push("{\"table\":${Core_quote(table.clone())},\"rows\":$table_rows,\"row_digest\":${Core_quote(digest)},\"pieces\":[$pieces_json]}")
+        total_rows += table_rows
+    }
+    if failed {
+        return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "export failed: $fail_msg")
+    }
+    let tables_json = std.text.join(manifest_parts, ",")
+    let manifest = "{\"version\":2,\"run\":${Core_quote(run.clone())},\"created_at\":${Core_quote(now_s.clone())},\"tables\":[$tables_json],\"rows\":$total_rows}"
+    let mkey = "$prefix/manifest.json"
+    let mhash = Core_hash_text(manifest.clone())?
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let mlen = mbytes.len().to_i64()
+    let _ = Files.put(mkey.clone(), mbytes, "application/json")?
+    let mback = match Files.get(mkey.clone())? {
+        .None => { return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "manifest readback missing") },
+        .Some(obj) => std.text.from_utf8_lossy(obj.body.clone()),
+    }
+    if Core_hash_text(mback.clone())? != mhash || mback.len().to_i64() != mlen {
+        return Core_export_fail(run.clone(), written, now_s, now_sec, now_ms, rid, origin, "manifest readback mismatch")
+    }
+    // The snapshot goes last: as long as it is there, no other export begins.
+    let drop_extra = "\"run\":${Core_quote(run.clone())}"
+    let drop_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), drop_extra)
+    let latest = "{\"version\":1,\"run\":${Core_quote(run.clone())},\"manifest\":${Core_quote(mkey.clone())},\"manifest_sha256\":${Core_quote(mhash)},\"created_at\":${Core_quote(now_s.clone())}}"
+    let _ = Files.put("exports/latest.json", std.bytes.of_str(latest.clone()), "application/json")?
+    let lback = match Files.get("exports/latest.json")? {
+        .None => { let _ = Core_export_call("ops_export_drop", drop_args); return Core_resp_error(503, "latest readback missing") },
+        .Some(obj) => std.text.from_utf8_lossy(obj.body.clone()),
+    }
+    if lback != latest {
+        let _ = Core_export_call("ops_export_drop", drop_args); return Core_resp_error(503, "latest readback mismatch")
+    }
+    let (xok, xst, _) = Core_export_call("ops_export_drop", drop_args)
+    if !xok { return Core_resp_error(503, "export snapshot drop status $xst") }
+    artery.Response.json(200, Core_spaced_json("{\"run\":${Core_quote(run)},\"rows\":$total_rows,\"manifest\":${Core_quote(mkey)},\"objects\":${written.len()}}"))
+}
+
+pub fn Core_cron_route(action: str, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let sargs = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), "")
+    let senv = Store.write(Store.named("global"), "ops_read_import_status", sargs)?
+    let (sst, sb) = Core_env_split(senv)
+    if sst == 200 {
+        if Core_parse(sb) is .Some(sv) {
+            if Core_bool_at(sv, "closed") ?? false { return Core_resp_error(503, "service closed") }
+        }
+    }
+    if action == "job_record" {
+        let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
+        let env = Store.write(Store.named("global"), "ops_job_record", args)?
+        let (status, resp) = Core_env_split(env)
+        let res = artery.Response.json(status, Core_spaced_json(resp))
+        if status == 503 { res.headers.set("retry-after", "60") }
+        return res
+    }
+    if action == "prune" {
+        let args = Core_make_args("", now_s, now_sec, now_ms, rid, fault, body.clone(), origin, "")
+        let env = Store.write(Store.named("global"), "ops_prune", args)?
+        if !Core_op_skips_receipt("ops_prune") { Store.arm(Store.named("global"))? }
+        let (status, resp) = Core_env_split(env)
+        let res = artery.Response.json(status, Core_spaced_json(resp))
+        if status == 503 { res.headers.set("retry-after", "60") }
+        return res
+    }
+    if action == "dispatch" {
+        Store.run_due_at(Store.named("global"), now_ms)?
+        Store.arm(Store.named("global"))?
+        return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
+    }
+    if action == "alarm" {
+        Store.run_alarm(Store.named("global"))?
+        return artery.Response.json(200, Core_spaced_json("{\"status\":\"ok\"}"))
+    }
+    if action == "cleanup" {
+        return Core_cleanup(now_s, now_sec, now_ms, rid, fault, origin, body)?
+    }
+    if action == "export" {
+        return Core_run_export(now_s, now_sec, now_ms, rid, fault, origin, body)?
+    }
+    artery.Response.json(400, Core_spaced_json("{\"error\":\"unknown cron action\"}"))
+}
+
+pub fn Core_resp_error(status: u16, msg: str) -> artery.Response {
+    let res = artery.Response.json(status, Core_spaced_json("{\"error\":${Core_quote(msg)}}"))
+    if status == 503 { res.headers.set("retry-after", "60") }
+    res
+}
+
+pub struct Core_Refs {
+    pub keys: Vec<str> = [],
+    pub expired: Vec<str> = [],
+}
+
+pub fn Core_parse_refs(body: str) -> Option<Core_Refs> {
+    let Some(v) = Core_parse(body) else { return .None }
+    let Some(items) = Core_list_at(v.clone(), "keys") else { return .None }
+    let Some(exp_items) = Core_list_at(v, "expired") else { return .None }
+    let keys: Vec<str> = []
+    for x in items {
+        match x {
+            .Str { value } => keys.push(value.clone()),
+            _ => return .None,
+        }
+    }
+    let expired: Vec<str> = []
+    for x in exp_items {
+        match x {
+            .Str { value } => expired.push(value.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(Core_Refs { keys, expired })
+}
+
+pub fn Core_cleanup_refs(now_s: str, now_sec: i64, now_ms: i64, origin: str, force_status: Option<i64>, force_body: Option<str>) -> (u16, str) needs { Store } fails { artery.BindingError } {
+    if force_status is .Some(s) {
+        return (s.to_u16(), (force_body ?? "").clone())
+    }
+    if force_body is .Some(b) {
+        return (200, b.clone())
+    }
+    let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), "", origin, "")
+    let env = Store.write(Store.named("global"), "ops_read_r2_refs", args)?
+    Core_env_split(env)
+}
+
+pub fn Core_ack_expired(now_s: str, now_sec: i64, now_ms: i64, origin: str, ids: Vec<str>) -> bool needs { Store } fails { artery.BindingError } {
+    if ids.len() == 0 { return true }
+    let body = "{\"ids\":${Core_json_str_list(ids)}}"
+    let args = Core_make_args("", now_s, now_sec, now_ms, "".clone(), "".clone(), body, origin, "")
+    let env = Store.write(Store.named("global"), "ops_expired_done", args)?
+    let (st, _) = Core_env_split(env)
+    st == 200
+}
+
+pub fn Core_cleanup(now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let is_test = Core_test_mode()
+    let cv = Core_body_object(body.clone())
+    let force_status: Option<i64> = if is_test { Core_int_at(cv.clone(), "test_refs_status") } else { .None }
+    let force_body: Option<str> = if is_test { Core_text_at(cv, "test_refs_body") } else { .None }
+    // Never before import_finalized.
+    let gate_args = Core_make_args("", now_s.clone(), now_sec, now_ms, "".clone(), "".clone(), "", origin.clone(), "")
+    let genv = Store.write(Store.named("global"), "ops_read_import_status", gate_args)?
+    let (gst, gbody) = Core_env_split(genv)
+    if gst != 200 { return Core_resp_error(503, "cleanup status unavailable") }
+    let Some(gv) = Core_parse(gbody) else { return Core_resp_error(503, "cleanup status unparsable") }
+    let finalized = Core_bool_at(gv, "finalized") ?? false
+    if !finalized { return Core_resp_error(409, "cleanup refused before import_finalized") }
+    if Core_bool_at(gv, "closed") ?? false { return Core_resp_error(503, "service closed") }
+
+    // Exports: own retention (30 days plus newest three verified) comes before any refusal, so a
+    // guard refusal never stops old exports (who talks to whom) from going.
+    let export_keys: Vec<str> = []
+    let ecursor = ""
+    while true {
+        let page = Files.list(artery.R2List { prefix: "exports/".clone(), cursor: ecursor.clone(), limit: 1000, delimiter: "" })?
+        for obj in page.objects { export_keys.push(obj.key.clone()) }
+        if page.truncated && page.cursor.len() > 0 && page.cursor != ecursor {
+            ecursor = page.cursor.clone()
+        } else { break }
+    }
+    let runs: Vec<str> = []
+    for key in export_keys.clone() {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if slash < rest.len() {
+            let run = rest[0..slash].clone()
+            if !runs.contains(run.clone()) { runs.push(run) }
+        }
+    }
+    let export_cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let valid_runs: Vec<str> = []
+    let valid_times: Vec<str> = []
+    let run_times: Vec<str> = []
+    for run in runs.clone() {
+        let mkey = "exports/${run}/manifest.json"
+        let mut_created = ""
+        let mut_ok = false
+        match Files.get(mkey.clone())? {
+            .None => {},
+            .Some(mobj) => {
+                let mt = std.text.from_utf8_lossy(mobj.body.clone())
+                if Core_parse(mt) is .Some(mv) {
+                    mut_created = Core_text_at(mv.clone(), "created_at") ?? ""
+                    let version = Core_int_at(mv.clone(), "version") ?? 0
+                    let run_field = Core_text_at(mv.clone(), "run") ?? ""
+                    if mut_created.len() > 0 && version == 2 && run_field == run && Core_list_at(mv.clone(), "tables") is .Some(tables) {
+                        mut_ok = true
+                        let total_rows: i64 = 0
+                        let manifest_rows = Core_int_at(mv.clone(), "rows") ?? -1
+                        let seen_tables: Vec<str> = []
+                        for t in tables {
+                            let tname = Core_text_at(t.clone(), "table") ?? ""
+                            if tname.len() == 0 || seen_tables.contains(tname.clone()) { mut_ok = false; break }
+                            seen_tables.push(tname)
+                            let trows = Core_int_at(t.clone(), "rows") ?? -1
+                            let row_digest = Core_text_at(t.clone(), "row_digest") ?? ""
+                            if trows < 0 || row_digest.len() != 64 { mut_ok = false; break }
+                            let Some(pieces) = Core_list_at(t.clone(), "pieces") else { mut_ok = false; break }
+                            if trows > 0 && pieces.len() == 0 { mut_ok = false; break }
+                            let sum_rows: i64 = 0
+                            let seen_keys: Vec<str> = []
+                            let pok = true
+                            for pc in pieces {
+                                let Some(pk) = Core_text_at(pc.clone(), "key") else { pok = false; break }
+                                if !pk.starts_with("exports/${run}/") || seen_keys.contains(pk.clone()) { pok = false; break }
+                                seen_keys.push(pk.clone())
+                                let prows = Core_int_at(pc.clone(), "rows") ?? -1
+                                let pbytes = Core_int_at(pc.clone(), "bytes") ?? -1
+                                let psha = Core_text_at(pc.clone(), "file_sha256") ?? ""
+                                if prows < 0 || pbytes < 0 || psha.len() != 64 { pok = false; break }
+                                match Files.get(pk.clone())? {
+                                    .None => { pok = false; break },
+                                    .Some(obj) => {
+                                        let content = std.text.from_utf8_lossy(obj.body.clone())
+                                        if obj.size.to_i64() != pbytes || Core_count_lines(content.clone()) != prows { pok = false; break }
+                                        if Core_hash_text(content.clone())? != psha { pok = false; break }
+                                        sum_rows += prows
+                                    },
+                                }
+                            }
+                            if !pok || sum_rows != trows { mut_ok = false; break }
+                            total_rows += trows
+                        }
+                        if mut_ok && manifest_rows != total_rows { mut_ok = false }
+                    }
+                }
+            },
+        }
+        run_times.push(mut_created.clone())
+        if mut_ok {
+            valid_runs.push(run.clone())
+            valid_times.push(mut_created)
+        }
+    }
+    let keep: Vec<str> = []
+    for i in 0..valid_runs.len() {
+        if valid_times[i] >= export_cutoff { keep.push(valid_runs[i].clone()) }
+    }
+    // Newest three valid by created_at (descending).
+    let order: Vec<u64> = []
+    for i in 0..valid_runs.len() { order.push(i) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let mut_j: i64 = i.to_i64() - 1
+        while mut_j >= 0 && valid_times[order[mut_j.to_u64()]].clone() < valid_times[cur].clone() {
+            order[(mut_j + 1).to_u64()] = order[mut_j.to_u64()]
+            mut_j -= 1
+        }
+        order[(mut_j + 1).to_u64()] = cur
+    }
+    let top: u64 = if valid_runs.len() < 3 { valid_runs.len() } else { 3 }
+    for i in 0..top {
+        let run = valid_runs[order[i]].clone()
+        if !keep.contains(run.clone()) { keep.push(run) }
+    }
+    let mut_export_deleted: i64 = 0
+    for key in export_keys.clone() {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if slash >= rest.len() { continue }
+        let run = rest[0..slash].clone()
+        let run_time = ""
+        for ri in 0..runs.len() {
+            if runs[ri] == run { run_time = run_times[ri].clone(); break }
+        }
+        let old = run_time.len() > 0 && run_time < export_cutoff
+        if !keep.contains(run.clone()) && old {
+            Files.delete(key.clone())?
+            mut_export_deleted += 1
+        }
+    }
+
+    // Only blobs/ and releases/; find old keys, check fresh references before any delete.
+    let old_keys: Vec<str> = []
+    let all_keys: Vec<str> = []
+    let checked: i64 = 0
+    for prefix in ["blobs/", "releases/"] {
+        let cursor = ""
+        while true {
+            let page = Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                checked += 1
+                all_keys.push(obj.key.clone())
+                let up = obj.uploaded.to_i64()
+                if up > 0 && now_ms > up + 86400000 {
+                    old_keys.push(obj.key.clone())
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { break }
+        }
+    }
+    let (first_status, first_body) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+    if first_status != 200 { return Core_resp_error(503, "cleanup references status ${first_status}") }
+    let Some(state0) = Core_parse_refs(first_body) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+    let live_keys = state0.keys
+    let expired_keys = state0.expired
+
+    // Objects whose own row says why they go (expired photos, kept as tombstones by prune):
+    // deleted in bounded portions with a fresh reference check right before each part, without
+    // the unknown-object guard. Clear tombstones whose object is already absent.
+    let expired_due: Vec<str> = []
+    let expired_absent: Vec<str> = []
+    for k in expired_keys.clone() {
+        if live_keys.contains(k.clone()) { continue }
+        if all_keys.contains(k.clone()) {
+            if old_keys.contains(k.clone()) { expired_due.push(k.clone()) }
+        } else {
+            expired_absent.push(k.clone())
+        }
+    }
+    if expired_absent.len() > 0 {
+        let _ = Core_ack_expired(now_s.clone(), now_sec, now_ms, origin.clone(), expired_absent.clone())?
+    }
+    let mut_expired_deleted: i64 = 0
+    let eat: u64 = 0
+    while eat < expired_due.len() {
+        let eend: u64 = if eat + 50 > expired_due.len() { expired_due.len() } else { eat + 50 }
+        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
+        let Some(rs) = Core_parse_refs(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+        let done_ids: Vec<str> = []
+        let i = eat
+        while i < eend {
+            let key = expired_due[i].clone()
+            if !rs.keys.contains(key.clone()) && rs.expired.contains(key.clone()) {
+                Files.delete(key.clone())?
+                mut_expired_deleted += 1
+                if key.starts_with("blobs/") { done_ids.push(key[6..].clone()) }
+            }
+            i += 1
+        }
+        if done_ids.len() > 0 {
+            let _ = Core_ack_expired(now_s.clone(), now_sec, now_ms, origin.clone(), done_ids.clone())?
+        }
+        eat = eend
+    }
+
+    // Objects nobody knows (found only by listing the bucket) are still guarded.
+    let candidates: Vec<str> = []
+    for key in old_keys.clone() {
+        if (key.starts_with("blobs/") || key.starts_with("releases/")) && !live_keys.contains(key.clone()) && !expired_keys.contains(key.clone()) {
+            candidates.push(key.clone())
+        }
+    }
+    if candidates.len().to_i64() > 100 || (checked > 0 && candidates.len().to_i64() * 10 > checked) {
+        return artery.Response.json(409, Core_spaced_json("{\"error\":\"cleanup would delete too much\",\"candidates\":${candidates.len()},\"checked\":$checked}"))
+    }
+    let mut_deleted: i64 = mut_expired_deleted
+    let kept_ref: i64 = 0
+    let at: u64 = 0
+    while at < candidates.len() {
+        let end: u64 = if at + 50 > candidates.len() { candidates.len() } else { at + 50 }
+        let (rst, rb) = Core_cleanup_refs(now_s.clone(), now_sec, now_ms, origin.clone(), force_status.clone(), force_body.clone())?
+        if rst != 200 { return Core_resp_error(503, "cleanup references status ${rst}") }
+        let Some(rs) = Core_parse_refs(rb) else { return Core_resp_error(503, "cleanup references unparsable or missing keys") }
+        let i = at
+        while i < end {
+            let key = candidates[i].clone()
+            if rs.keys.contains(key.clone()) || rs.expired.contains(key.clone()) {
+                kept_ref += 1
+            } else {
+                Files.delete(key.clone())?
+                mut_deleted += 1
+            }
+            i += 1
+        }
+        at = end
+    }
+    Core_cron_export_cleanup_done(checked, candidates.len(), mut_deleted, kept_ref, mut_export_deleted, keep.len())
+}
+
+pub fn Core_cron_export_cleanup_done(checked: i64, candidates: u64, deleted: i64, kept_ref: i64, export_deleted: i64, exports_kept: u64) -> artery.Response {
+    artery.Response.json(200, Core_spaced_json("{\"checked\":$checked,\"candidates\":${candidates},\"deleted\":$deleted,\"kept_ref\":$kept_ref,\"exports_deleted\":$export_deleted,\"exports_kept\":$exports_kept}"))
+}
+
+pub fn Core_load_verify(finalize: bool, now_s: str, now_sec: i64, now_ms: i64, rid: str, fault: str, origin: str, body: str) -> artery.Response needs { Store, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let env = ""
+    let custom = false
+    if Core_test_mode() {
+        let bv = Core_body_object(body.clone())
+        let tst = Core_int_at(bv.clone(), "test_verify_status")
+        let tbd = Core_text_at(bv, "test_verify_body")
+        if tst is .Some(st) {
+            let code: u64 = if st < 0 { 0 } else { st.to_u64() }
+            env = Core_env(code, tbd ?? "")
+            custom = true
+        } else if tbd is .Some(tb) {
+            env = Core_env(200, tb)
+            custom = true
+        }
+    }
+    if !custom {
+        // When it opens the app, load_finalize checks the rows itself, in the same atomic call. Once is enough.
+        let rargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), body.clone(), origin.clone(), "\"files_only\":${if finalize { "true" } else { "false" }}")
+        env = Store.write(Store.named("global"), "load_read_verify", rargs)?
+    }
+    let (vst, vb) = Core_env_split(env)
+    if vst != 200 { return Core_resp_error(503, "verification unavailable status $vst") }
+    let Some(v) = Core_parse(vb) else { return Core_resp_error(503, "verification response unparsable") }
+    // Confirmed one by one by the operator: a row was written and its upload never finished, so nobody has the bytes.
+    let missing_ok: Vec<str> = []
+    if Core_list_at(Core_body_object(body.clone()), "missing_ok") is .Some(items) {
+        for x in items { if x is .Str { let .Str { value } = x else { continue }; missing_ok.push(value.clone()) } }
+    }
+    let failures: Vec<str> = []
+    let Some(failure_items) = Core_list_at(v.clone(), "failures") else { return Core_resp_error(503, "verification response missing failures") }
+    for x in failure_items {
+        match x {
+            .Str { value } => failures.push(value.clone()),
+            _ => return Core_resp_error(503, "verification failures malformed"),
+        }
+    }
+    // Size and SHA-256 of every release file, which worker.js has streamed from R2 for this very call. A release is far bigger
+    // than what fits in here. Whatever a caller says about it is replaced there.
+    let found = Core_value_at(Core_body_object(body.clone()), "release_files") ?? std.json.Value.Null
+    let Some(release_items) = Core_list_at(v.clone(), "releases") else { return Core_resp_error(503, "verification response missing releases") }
+    for x in release_items {
+        if !Core_is_obj(x.clone()) { failures.push("malformed release record".clone()); continue }
+        let key = Core_text_at(x.clone(), "blob_key")
+        let size = Core_int_at(x.clone(), "size")
+        let want_sha = Core_text_at(x, "sha256")
+        if key is .None || size is .None || want_sha is .None {
+            failures.push("malformed release record".clone())
+            continue
+        }
+        let rk = key ?? ""
+        let rsize = size ?? -1
+        let rsha = want_sha ?? ""
+        if rk.len() == 0 || rsize < 0 || rsha.len() == 0 {
+            failures.push("malformed release record".clone())
+            continue
+        }
+        match Core_value_at(found.clone(), rk.clone()) {
+            .None => failures.push("missing R2 release $rk"),
+            .Some(file) => {
+                if (Core_int_at(file.clone(), "size") ?? -1) != rsize { failures.push("R2 release size mismatch $rk") }
+                if (Core_text_at(file, "sha256") ?? "") != rsha { failures.push("R2 release sha256 mismatch $rk") }
+            },
+        }
+    }
+    let Some(blob_items) = Core_list_at(v.clone(), "blobs") else { return Core_resp_error(503, "verification response missing blobs") }
+    // R2 lists a thousand files with their sizes in one call; asking for each file would be a call for every photo. Both are in
+    // the order of their names, so one walk along the two finds what is missing.
+    let names: Vec<str> = []
+    let sizes: Vec<i64> = []
+    let cursor = ""
+    while blob_items.len() > 0 {
+        let page = Files.list(artery.R2List { prefix: "blobs/", cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+        for obj in page.objects { names.push(obj.key.clone()); sizes.push(obj.size.to_i64()) }
+        if !page.truncated || page.cursor.len() == 0 || page.cursor == cursor { break }
+        cursor = page.cursor.clone()
+    }
+    let at: u64 = 0
+    for x in blob_items {
+        let bkey = "blobs/${Core_text_at(x.clone(), "id") ?? ""}"
+        let bsize = Core_int_at(x, "size") ?? -1
+        if bkey.len() == 6 || bsize < 0 { failures.push("malformed blob record".clone()); continue }
+        while at < names.len() && names[at] < bkey { at += 1 }
+        if at >= names.len() || names[at] != bkey { if !missing_ok.contains(bkey.clone()) { failures.push("missing R2 blob $bkey") } }
+        else if sizes[at] != bsize { failures.push("R2 blob size mismatch $bkey") }
+    }
+    if failures.len() > 0 {
+        return artery.Response.json(409, Core_spaced_json("{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}"))
+    }
+    let finalized = false
+    if finalize {
+        let fargs = Core_make_args("", now_s.clone(), now_sec, now_ms, rid.clone(), fault.clone(), "", origin.clone(), "")
+        let fenv = Store.write(Store.named("global"), "load_finalize", fargs)?
+        let (fst, fb) = Core_env_split(fenv)
+        if fst != 200 { return artery.Response.json(fst, Core_spaced_json(fb)) }
+        Store.arm(Store.named("global"))?
+        finalized = true
+    }
+    artery.Response.json(200, Core_spaced_json("{\"status\":\"verified\",\"finalized\":${if finalized { "true" } else { "false" }}}"))
+}

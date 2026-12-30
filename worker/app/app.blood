@@ -1,0 +1,24 @@
+/// vChat: one catch-all route service over the single Store object.
+namespace vchat
+
+@derive(artery.Routes)
+pub service App {
+    @artery.get("/{*path}")
+    fn get(req: artery.Request, path: str) -> artery.Response
+    @artery.post("/{*path}")
+    fn post(req: artery.Request, path: str) -> artery.Response
+    @artery.put("/{*path}")
+    fn put(req: artery.Request, path: str) -> artery.Response
+    @artery.patch("/{*path}")
+    fn patch(req: artery.Request, path: str) -> artery.Response
+    @artery.delete("/{*path}")
+    fn delete(req: artery.Request, path: str) -> artery.Response
+}
+
+pub layer App.Live: App needs { Store, Files, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } {
+    fn get(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
+    fn post(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
+    fn put(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
+    fn patch(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
+    fn delete(req: artery.Request, path: str) -> artery.Response { try { Core_respond(req)? } catch { artery.BindingError { binding, reason } => Core_server_failure(binding, reason) } }
+}

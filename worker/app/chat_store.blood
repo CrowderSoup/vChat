@@ -1,0 +1,222 @@
+/// The one SQLite-backed Store object.
+namespace vchat
+
+/// Numbered schema migrations run inside the object; a failure stops init loudly.
+pub fn Core_apply_schema_migrations(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT v FROM meta WHERE k = 'schema' LIMIT 1", [])?
+    let ver: i64 = 1
+    if rows.len() > 0 {
+        let parsed = (try std.num.parse_i64(rows[0].text("v"))).ok()
+        if parsed is .Some(n) { ver = n }
+    }
+    if ver > 5 {
+        fail artery.BindingError { binding: "schema", reason: "database schema ${ver} is newer than this app (5)" }
+    }
+    if ver < 2 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS export_snapshots (run TEXT NOT NULL, table_name TEXT NOT NULL, PRIMARY KEY (run, table_name))", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '2') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 2
+    }
+    if ver < 3 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS job_state (job TEXT PRIMARY KEY, last_attempt_at TEXT NOT NULL, last_success_at TEXT, last_failure_at TEXT, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', consecutive_failures INTEGER NOT NULL DEFAULT 0)", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '3') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 3
+    }
+    if ver < 4 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS release_uploads (upload_id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, version TEXT NOT NULL, version_code INTEGER NOT NULL, size INTEGER NOT NULL, filename TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','failed','aborted')), response TEXT NOT NULL DEFAULT '', completed_at TEXT, error TEXT NOT NULL DEFAULT '')", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '4') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 4
+    }
+    if ver < 5 {
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS expired_blobs (id TEXT PRIMARY KEY, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('schema', '5') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+        ver = 5
+    }
+    ver
+}
+
+@derive(artery.DurableObject) @artery.binding("STORE")
+pub service Store {
+    fn init(o: artery.Durable) fails { artery.BindingError };
+    fn arm(o: artery.Durable) fails { artery.BindingError };
+    fn alarm(o: artery.Durable) fails { artery.BindingError };
+    fn run_due(o: artery.Durable) fails { artery.BindingError };
+    fn run_due_at(o: artery.Durable, now_ms: i64) fails { artery.BindingError };
+    fn run_alarm(o: artery.Durable) fails { artery.BindingError };
+    fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError };
+    fn live_flush(o: artery.Durable) fails { artery.BindingError };
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError };
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
+
+    @artery.atomic
+    fn write(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
+}
+
+pub layer Store.Live: Store needs { artery.Storage, artery.Vars, artery.Fetch, artery.Sockets, artery.Crypto } {
+    fn init(o: artery.Durable) fails { artery.BindingError } {
+        let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, handle_fold TEXT NOT NULL UNIQUE, first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', password TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 1, is_staff INTEGER NOT NULL DEFAULT 0, is_superuser INTEGER NOT NULL DEFAULT 0, date_joined TEXT NOT NULL, last_login TEXT)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS account_links (issuer TEXT NOT NULL, sub TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, PRIMARY KEY (issuer, sub), UNIQUE (issuer, account_id))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS devices_device (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, name TEXT NOT NULL, platform TEXT NOT NULL CHECK (platform IN ('android','ios','macos','linux','cli','web')), token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT, fcm_token TEXT NOT NULL DEFAULT '', fcm_token_updated_at TEXT, signature_key BLOB, approved_at TEXT, idle_hours INTEGER CHECK (idle_hours IS NULL OR idle_hours >= 0))", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS devices_user ON devices_device(user_id)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS devices_devicelogin (id INTEGER PRIMARY KEY AUTOINCREMENT, device_code_hash TEXT NOT NULL UNIQUE, user_code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, platform TEXT NOT NULL CHECK (platform IN ('android','ios','macos','linux','cli','web')), status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied','consumed')), created_at TEXT NOT NULL, expires_at TEXT NOT NULL, approved_by_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT UNIQUE REFERENCES devices_device(id) ON DELETE SET NULL, idle_hours INTEGER CHECK (idle_hours IS NULL OR idle_hours >= 0))", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS devices_login_pending ON devices_devicelogin(status, expires_at)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_group (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0), created_by_id TEXT REFERENCES devices_device(id) ON DELETE SET NULL, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_groupmember (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL REFERENCES mls_group(id) ON DELETE CASCADE, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, UNIQUE (group_id, device_id))", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_groupmember_device ON mls_groupmember(device_id)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_keypackage (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, data BLOB NOT NULL, last_resort INTEGER NOT NULL DEFAULT 0 CHECK (last_resort IN (0,1)), created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_keypackage_device ON mls_keypackage(device_id, last_resort, id)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_delivery (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL REFERENCES mls_group(id) ON DELETE CASCADE, message_id TEXT NOT NULL, sender_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, waiting TEXT NOT NULL CHECK (json_valid(waiting)), reached INTEGER NOT NULL DEFAULT 0 CHECK (reached IN (0,1)), delivered_at TEXT, created_at TEXT NOT NULL, UNIQUE (group_id, message_id))", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_delivery_sender_message ON mls_delivery(sender_id, message_id)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_delivery_created ON mls_delivery(created_at)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, group_id TEXT NOT NULL REFERENCES mls_group(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK (kind IN ('welcome','commit','application')), epoch INTEGER NOT NULL CHECK (epoch >= 0), sender_id TEXT REFERENCES devices_device(id) ON DELETE SET NULL, data BLOB NOT NULL, delivery_id INTEGER REFERENCES mls_delivery(id) ON DELETE SET NULL, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_envelope_recipient_id ON mls_envelope(recipient_id, id)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_envelope_group ON mls_envelope(group_id)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS mls_envelope_delivery ON mls_envelope(delivery_id) WHERE delivery_id IS NOT NULL", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS mls_waiting (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, waiter_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, target_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, UNIQUE (waiter_id, target_id))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS push_notice (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, claimed_at TEXT, timer_id INTEGER UNIQUE)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS push_timers (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices_device(id) ON DELETE CASCADE, due_at_ms INTEGER NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, done_at TEXT)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS blobs_blob (id TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), created_at TEXT NOT NULL, uploader_id TEXT REFERENCES devices_device(id) ON DELETE SET NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS releases_release (id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL CHECK (platform IN ('android','macos','linux-x86_64','linux-aarch64')), version TEXT NOT NULL, version_code INTEGER NOT NULL CHECK (version_code >= 0), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, blob_key TEXT NOT NULL, created_at TEXT NOT NULL, filename TEXT NOT NULL, UNIQUE (platform, version))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS releases_downloadlink (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE, token TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS work_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL CHECK (json_valid(payload)), created_at TEXT NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, done_at TEXT, last_error TEXT NOT NULL DEFAULT '')", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS work_pending ON work_outbox(done_at, due_at_ms, id)", [])?
+        vsuite.receipt_init(o)?
+        let _ = o.exec("DROP VIEW IF EXISTS receipts", [])?
+        let _ = o.exec("CREATE VIEW receipts AS SELECT id, op, answer, strftime('%Y-%m-%dT%H:%M:%SZ', made_at, 'unixepoch') AS created_at FROM vsuite_receipts", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS typing_rate (device_id TEXT NOT NULL, group_id TEXT NOT NULL, last_ms INTEGER NOT NULL, PRIMARY KEY (device_id, group_id))", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS live_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS account_no_link (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS oauth_tokens (name TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at_ms INTEGER NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS import_state (table_name TEXT PRIMARY KEY, last_key TEXT NOT NULL DEFAULT '', rows_loaded INTEGER NOT NULL DEFAULT 0, source_rows INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
+        let _ = o.exec("CREATE TABLE IF NOT EXISTS source_sequences (name TEXT PRIMARY KEY, last_value INTEGER NOT NULL, is_called INTEGER NOT NULL DEFAULT 1)", [])?
+        let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', '1')", [])?
+        let _ = Core_apply_schema_migrations(o)?
+        let _ = o.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('boot', '0')", [])?
+        let _ = o.exec("UPDATE meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'boot'", [])?
+        vsuite.live_init(o)?
+    }
+
+    fn arm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Core_arm_next(o)?
+            return
+        }
+        Core_arm_next(o)?
+    }
+
+    fn alarm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Ops_alarm(o)?
+            return
+        }
+        Ops_alarm(o)?
+    }
+
+    fn run_due(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
+        let now_ms = Core_clock_ms(o)?
+        Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
+    }
+
+    fn run_due_at(o: artery.Durable, now_ms: i64) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
+        Core_dispatch_due(o, now_ms, Core_timestamp(now_ms))?
+    }
+
+    fn run_alarm(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            Ops_alarm(o)?
+            return
+        }
+        Ops_alarm(o)?
+    }
+
+    fn test_direct(o: artery.Durable, sql: str) -> i64 fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            fail artery.BindingError { binding: "closed", reason: "service is closed" }
+        }
+        let run = o.exec(sql, [])?
+        run.changes.to_i64()
+    }
+
+    fn live_flush(o: artery.Durable) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
+        let rows = o.sql("SELECT id, channel, event, data FROM live_queue ORDER BY id LIMIT 200", [])?
+        for r in rows {
+            let ev = r.text("event")
+            let data = r.text("data")
+            let msg: str = if ev == "wake" { data } else { "@@vchat:${ev}:${data}" }
+            let _ = vsuite.live_publish(o, r.text("channel"), msg)?
+            let _ = o.exec("DELETE FROM live_queue WHERE id = ?", [Core_i(r.int("id"))])?
+        }
+    }
+
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            let _ = try { artery.Durable.close(o, socket.clone(), 1001, "service closed")?; true } catch { artery.BindingError { .. } => false }
+            return
+        }
+        vsuite.live_on_connect(o, socket)?
+    }
+
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        if Core_service_closed(o)? {
+            let _ = try { artery.Durable.close(o, socket.clone(), 1001, "service closed")?; true } catch { artery.BindingError { .. } => false }
+            return
+        }
+        vsuite.live_on_message(o, socket, text)?
+    }
+
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        if Core_service_closed(o)? { return }
+        vsuite.live_on_close(o, socket, code, reason)?
+    }
+
+    fn write(o: artery.Durable, op: str, args_text: str) -> str fails { artery.BindingError } {
+        if !Core_closed_allowed(op) && !(Core_test_mode() && op == "test_query") && Core_service_closed(o)? {
+            return Core_env(503, "{\"error\":\"closed\"}")
+        }
+        let Some(parsed) = Core_parse(args_text) else { return Core_json_err(500, "bad args") }
+        let args = Core_Args { value: parsed }
+        let rid = Core_arg_text(args, "request_id")
+        let save_receipt = rid.len() > 0 && !Core_op_skips_receipt(op)
+        if save_receipt {
+            let prior = vsuite.receipt_lookup(o, op.clone(), rid.clone())?
+            if prior is .Some(answer) { return answer }
+        }
+        Core_fault_at(args, "check")?
+        let env: str = if op == "login_start" || op == "login_poll" || op == "me" || op == "sign_out" || op == "register_key" || op == "keypackages_get" || op == "keypackages_post" || op == "keypackages_other" || op == "claim" || op == "user" || op == "revoke_sibling" || op == "approve_sibling" || op == "wait" {
+            Device_store(o, op, args)?
+        } else if op == "push_set_token" || op == "push_test" || op == "notices_claim" {
+            Push_store(o, op, args)?
+        } else if op == "blob_create" || op == "blob_get" {
+            Blobs_store(o, op, args)?
+        } else if op == "release_upsert" || op == "release_upload_admin" || op == "dl_index" || op == "dl_file" {
+            Releases_store(o, op, args)?
+        } else if op == "ops_prune" || op == "ops_read_r2_refs" || op == "ops_expired_done" || op == "ops_read_import_status" || op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" || op == "ops_export_now" || op == "ops_read_snapshot_page" || op == "ops_job_record" || op == "ops_service_close" || op == "ops_service_reopen" || op == "media_guard" || op == "load_step" || op == "load_reset" || op == "load_restore" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" {
+            Ops_store(o, op, args)?
+        } else if op == "web_sign_in" || op == "web_read_session" || op == "web_create_session" || op == "web_delete_session" || op == "web_read_login" || op == "web_approve_login" || op == "web_app_info" || op == "web_read_latest" {
+            Web_store(o, op, args)?
+        } else if op == "admin" {
+            Admin_store(o, args)?
+        } else if op == "create_group" || op == "commit" || op == "message" || op == "leave" || op == "sync" || op == "ack" || op == "delivered" || op == "typing" || op == "events_hello" {
+            Mls_store(o, op, args)?
+        } else if op.starts_with("test_") {
+            Test_store(o, op, args)?
+        } else {
+            Core_json_err(404, "not found")
+        }
+        Core_fault_at(args, "after")?
+        if save_receipt {
+            let now_sec = Core_arg_i64(args, "now_sec")
+            let _ = vsuite.receipt_store(o, op.clone(), rid.clone(), env.clone(), now_sec)?
+            let _ = vsuite.receipt_prune(o, now_sec)?
+        }
+        env
+    }
+}

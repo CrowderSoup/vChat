@@ -1,0 +1,7 @@
+node_modules/
+build/
+.artery/
+.blood/
+.wrangler/
+.cloudflare/
+__pycache__/

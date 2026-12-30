@@ -1,0 +1,1126 @@
+/// Prune, R2 reference reads, export pages and repeatable old-data loading/verification.
+namespace vchat
+
+pub fn Ops_spec(table: str) -> (str, str) {
+    if table == "accounts" { return ("id:i,username:s,handle_fold:s,first_name:s,last_name:s,display_name:s,email:s,password:s,is_active:i,is_staff:i,is_superuser:i,date_joined:s,last_login:S", "id") }
+    if table == "account_links" { return ("issuer:s,sub:s,account_id:i", "issuer,sub") }
+    if table == "devices_device" { return ("id:s,user_id:i,name:s,platform:s,token_hash:s,created_at:s,last_seen_at:S,revoked_at:S,fcm_token:s,fcm_token_updated_at:S,signature_key:B,approved_at:S,idle_hours:I", "id") }
+    if table == "devices_devicelogin" { return ("id:i,device_code_hash:s,user_code:s,name:s,platform:s,status:s,created_at:s,expires_at:s,approved_by_id:I,device_id:S,idle_hours:I", "id") }
+    if table == "mls_waiting" { return ("id:i,created_at:s,waiter_id:i,target_id:i", "id") }
+    if table == "mls_keypackage" { return ("id:i,device_id:s,data:b,last_resort:i,created_at:s", "id") }
+    if table == "mls_group" { return ("id:s,epoch:i,created_by_id:S,created_at:s", "id") }
+    if table == "mls_groupmember" { return ("id:i,group_id:s,device_id:s", "id") }
+    if table == "mls_delivery" { return ("id:i,group_id:s,message_id:s,sender_id:i,waiting:s,reached:i,delivered_at:S,created_at:s", "id") }
+    if table == "mls_envelope" { return ("id:i,recipient_id:s,group_id:s,kind:s,epoch:i,sender_id:S,data:b,delivery_id:I,created_at:s", "id") }
+    if table == "blobs_blob" { return ("id:s,size:i,created_at:s,uploader_id:S", "id") }
+    if table == "releases_release" { return ("id:i,platform:s,version:s,version_code:i,size:i,sha256:s,blob_key:s,created_at:s,filename:s", "id") }
+    if table == "releases_downloadlink" { return ("id:i,user_id:i,token:s,created_at:s", "id") }
+    if table == "push_notice" { return ("id:i,device_id:s,title:s,body:s,created_at:s,claimed_at:S,timer_id:I", "id") }
+    if table == "sequences" { return ("name:s,last_value:i,is_called:i", "name") }
+    if table == "account_no_link" { return ("account_id:i", "account_id") }
+    ("", "")
+}
+
+pub fn Ops_autoinc(table: str) -> bool {
+    table == "accounts" || table == "devices_devicelogin" || table == "mls_groupmember" || table == "mls_keypackage" || table == "mls_envelope" || table == "mls_delivery" || table == "mls_waiting" || table == "push_notice" || table == "push_timers" || table == "releases_release" || table == "releases_downloadlink" || table == "work_outbox"
+}
+
+pub fn Ops_blob_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 { return .Some([]) }
+    Core_b64_decode(s)
+}
+
+pub fn Ops_bind_value(v: Option<std.json.Value>, kind: str, col: str) -> (bool, str, artery.Value) {
+    if kind == "i" {
+        let .Some(x) = v else { return (false, "${col} is required", artery.Value.Null) }
+        let Some(n) = Core_py_int_opt(x) else { return (false, "${col} must be an integer", artery.Value.Null) }
+        return (true, "", Core_i(n))
+    }
+    if kind == "I" {
+        let .Some(x) = v else { return (true, "", artery.Value.Null) }
+        if x is .Null { return (true, "", artery.Value.Null) }
+        let Some(n) = Core_py_int_opt(x) else { return (false, "${col} must be an integer", artery.Value.Null) }
+        return (true, "", Core_i(n))
+    }
+    if kind == "s" {
+        match v {
+            .Some(.Str { value }) => (true, "", Core_t(value.clone())),
+            .None => (false, "${col} is missing", artery.Value.Null),
+            _ => (false, "${col} must be a string", artery.Value.Null),
+        }
+    } else if kind == "S" {
+        match v {
+            .None => (true, "", artery.Value.Null),
+            .Some(.Null) => (true, "", artery.Value.Null),
+            .Some(.Str { value }) => (true, "", Core_t(value.clone())),
+            _ => (false, "${col} must be a string or null", artery.Value.Null),
+        }
+    } else if kind == "b" {
+        match v {
+            .Some(.Str { value }) => match Ops_blob_decode(value) {
+                .Some(bytes) => (true, "", Core_b(bytes)),
+                .None => (false, "${col} must be base64", artery.Value.Null),
+            },
+            _ => (false, "${col} must be base64", artery.Value.Null),
+        }
+    } else if kind == "B" {
+        match v {
+            .None => (true, "", artery.Value.Null),
+            .Some(.Null) => (true, "", artery.Value.Null),
+            .Some(.Str { value }) => match Ops_blob_decode(value) {
+                .Some(bytes) => (true, "", Core_b(bytes)),
+                .None => (false, "${col} must be base64", artery.Value.Null),
+            },
+            _ => (false, "${col} must be base64", artery.Value.Null),
+        }
+    } else {
+        (false, "bad column type", artery.Value.Null)
+    }
+}
+
+pub struct Ops_Bound {
+    pub key: str
+    pub params: Vec<artery.Value>,
+    pub pk_params: Vec<artery.Value>,
+}
+
+pub fn Ops_value_key(v: artery.Value) -> str {
+    match v {
+        artery.Value.Int { value } => "$value",
+        artery.Value.Text { value } => value.clone(),
+        artery.Value.Blob { value } => Core_b64(value),
+        artery.Value.Real { value } => "$value",
+        artery.Value.Null => "",
+    }
+}
+
+pub fn Ops_bind_row(row: std.json.Value, spec: str, pkspec: str) -> (bool, str, Ops_Bound) {
+    if !Core_is_obj(row) { return (false, "row must be an object", Ops_Bound { key: "", params: [], pk_params: [] }) }
+    let params: Vec<artery.Value> = []
+    let pk_names: Vec<str> = []
+    for p in pkspec.split(",") { pk_names.push(p.clone()) }
+    let pk_params: Vec<artery.Value> = []
+    let key_parts: Vec<str> = []
+    let bad = false
+    let err = ""
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        let col = part[0..colon].clone()
+        let kind = if colon < part.len() { part[colon + 1..].clone() } else { "" }
+        let val = Core_value_at(row, col.clone())
+        let (ok, e, bound) = Ops_bind_value(val, kind, col.clone())
+        if !ok { if !bad { bad = true; err = e.clone() } }
+        params.push(bound.clone())
+        for pk in pk_names {
+            if pk == col {
+                pk_params.push(bound.clone())
+                key_parts.push(Ops_value_key(bound.clone()))
+            }
+        }
+    }
+    if bad { return (false, err, Ops_Bound { key: "", params: [], pk_params: [] }) }
+    let key = std.text.join(key_parts, "|")
+    (true, "", Ops_Bound { key: key, params: params, pk_params: pk_params })
+}
+
+pub fn Ops_cols_names(spec: str) -> str {
+    let names: Vec<str> = []
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        names.push(part[0..colon].clone())
+    }
+    std.text.join(names, ",")
+}
+
+pub fn Ops_placeholders(n: u64) -> str {
+    let out = ""
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("?")
+    }
+    out
+}
+
+pub fn Ops_where_pk(pkspec: str, colspec: str) -> str {
+    let out = ""
+    let idx: u64 = 0
+    let i: u64 = 0
+    for pk in pkspec.split(",") {
+        if i > 0 { out.push(" AND ") }
+        out.push("${pk} = ?")
+        i += 1
+    }
+    let _ = idx
+    out
+}
+
+pub fn Ops_seed_seq(o: artery.Durable, table: str, max_id: i64) needs { artery.Storage } fails { artery.BindingError } {
+    if max_id <= 0 { return }
+    let cur = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(table.clone())])?
+    if cur.len() > 0 && cur[0].int("seq") >= max_id { return }
+    let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(table)])?
+    let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [Core_t(table), Core_i(max_id)])?
+}
+
+pub fn Ops_table_max_id(o: artery.Durable, table: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    if !Ops_autoinc(table) { return 0 }
+    let rows = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM ${table}", [])?
+    if rows.len() > 0 { rows[0].int("m") } else { 0 }
+}
+
+pub fn Ops_export_tables() -> Vec<str> {
+    ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "releases_release", "releases_downloadlink", "push_notice", "sequences"]
+}
+
+pub fn Ops_snap_table(run: str, table: str) -> str { "export_snap_${run}_${table}" }
+
+fn Ops_rows_after(table: str, real_table: str, after: str, limit: i64) -> (str, Vec<artery.Value>) {
+    let (spec, pkspec) = Ops_spec(table.clone())
+    let cols = Ops_cols_names(spec.clone())
+    if table == "account_links" {
+        let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
+        let after_sub = if after.len() == 0 { "" } else { after.split("|")[1].clone() }
+        return ("SELECT $cols FROM $real_table WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?", [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit)])
+    }
+    let sql = "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
+    let first_part = spec.split(",")[0].clone()
+    if first_part.ends_with(":i") {
+        let start: i64 = if after.len() == 0 { -9223372036854775807 } else { (try std.num.parse_i64(after.clone())).ok() ?? -9223372036854775807 }
+        return (sql, [Core_i(start), Core_i(limit)])
+    }
+    (sql, [Core_t(after), Core_i(limit)])
+}
+
+
+pub fn Ops_export_begin(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let run = Core_arg_text(args, "run")
+    if run.len() == 0 { return Core_bad("run is required") }
+    for ch in run.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+        if !ok { return Core_bad("run has bad characters") }
+    }
+    if Ops_export_running(o, run.clone(), Core_arg_now_ms(args))? { return Core_json_err(409, "an export is running") }
+    // Drop any stale snapshot tables from an interrupted earlier export.
+    let olds = o.sql("SELECT run, table_name FROM export_snapshots ORDER BY run, table_name", [])?
+    for r in olds {
+        let old_run = r.text("run")
+        if old_run != run {
+            let old_tab = r.text("table_name")
+            let _ = o.exec("DROP TABLE IF EXISTS \"${Ops_snap_table(old_run, old_tab)}\"", [])?
+        }
+    }
+    let _ = o.exec("DELETE FROM export_snapshots", [])?
+    let tables = Ops_export_tables()
+    for table in tables {
+        let snap = Ops_snap_table(run.clone(), table.clone())
+        let _ = o.exec("DROP TABLE IF EXISTS \"$snap\"", [])?
+        if table == "sequences" {
+            let _ = o.exec("CREATE TABLE \"$snap\" (name TEXT NOT NULL, last_value INTEGER NOT NULL, is_called INTEGER NOT NULL)", [])?
+            let names = ["devices_devicelogin_id_seq", "mls_delivery_id_seq", "mls_envelope_id_seq", "mls_groupmember_id_seq", "mls_keypackage_id_seq", "mls_waiting_id_seq", "push_notice_id_seq", "releases_downloadlink_id_seq", "releases_release_id_seq", "users_user_id_seq"]
+            for name in names {
+                let tbl = Ops_seq_table(name.clone())
+                let rows = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(tbl)])?
+                let seq: i64 = if rows.len() > 0 { rows[0].int("seq") } else { 0 }
+                let lv: i64 = if seq > 0 { seq } else { 1 }
+                let called: i64 = if seq > 0 { 1 } else { 0 }
+                let _ = o.exec("INSERT INTO \"$snap\" (name, last_value, is_called) VALUES (?, ?, ?)", [Core_t(name), Core_i(lv), Core_i(called)])?
+            }
+        } else {
+            let _ = o.exec("CREATE TABLE \"$snap\" AS SELECT * FROM \"$table\"", [])?
+            let (spec, pkspec) = Ops_spec(table.clone())
+            let first_part = spec.split(",")[0].clone()
+            let colon = first_part.find(":") ?? first_part.len()
+            let pkcol = first_part[0..colon].clone()
+            let idx_cols = if table == "account_links" { "issuer, sub".clone() } else { pkcol }
+            let idx_name = "idx_${snap}"
+            let _ = o.exec("CREATE INDEX \"$idx_name\" ON \"$snap\" ($idx_cols)", [])?
+        }
+        let _ = o.exec("INSERT INTO export_snapshots (run, table_name) VALUES (?, ?)", [Core_t(run.clone()), Core_t(table.clone())])?
+    }
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"run\":${Core_quote(run)},\"tables\":${tables.len()}}")
+}
+
+/// An export holds its snapshot until it is published, so the snapshot is also the lock: the timer's export and one that the
+/// operator asked for never run together. A run's name starts with its moment; older than a timer may take (15 minutes) means
+/// that it was cut off, and the next one clears it away.
+fn Ops_export_running(o: artery.Durable, own: str, now_ms: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT run FROM export_snapshots WHERE run != ? LIMIT 1", [Core_t(own)])?
+    if rows.len() == 0 { return false }
+    let run = rows[0].text("run")
+    if run.len() < 9 { return false }
+    let age = now_ms - ((try std.num.parse_i64(run[0..run.len() - 8].clone())).ok() ?? 0)
+    age >= 0 && age < 960000
+}
+
+fn Ops_export_asked(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    o.sql("SELECT v FROM meta WHERE k = 'export_asked' LIMIT 1", [])?.len() > 0
+}
+
+/// The operator asks for the nightly export now, or how it went. The minute timer makes it, so this answers at once. It never
+/// tells what is in it: that is only in the bucket.
+pub fn Ops_export_now(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let ask = (Core_text_at(Core_body_object(Core_arg_text(args, "body")), "action") ?? "") == "ask"
+    let running = Ops_export_running(o, "", Core_arg_now_ms(args))?
+    if ask {
+        let fin = o.sql("SELECT 1 AS y FROM meta WHERE k = 'import_finalized' AND v = '1'", [])?
+        if fin.len() == 0 || Core_service_closed(o)? { return Core_json_err(409, "vChat isn't open: an export is only made of an app that is") }
+        if running { return Core_json_err(409, "an export is running") }
+        let _ = o.exec("INSERT INTO meta (k, v) VALUES ('export_asked', '1') ON CONFLICT(k) DO NOTHING", [])?
+        return Core_env(202, "{\"ok\":true,\"state\":\"asked\",\"error\":\"\"}")
+    }
+    let last = o.sql("SELECT last_error, consecutive_failures FROM job_state WHERE job = 'export'", [])?
+    let state = if running { "running" } else if Ops_export_asked(o)? { "asked" } else if last.len() == 0 { "none" } else if last[0].int("consecutive_failures") > 0 { "failed" } else { "done" }
+    let error = if state == "failed" { last[0].text("last_error") } else { "" }
+    Core_ok("{\"ok\":true,\"state\":\"$state\",\"error\":${Core_quote(error)}}")
+}
+
+pub fn Ops_export_drop(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let run = Core_arg_text(args, "run")
+    let rows = o.sql("SELECT table_name FROM export_snapshots WHERE run = ? ORDER BY table_name", [Core_t(run.clone())])?
+    let dropped: i64 = 0
+    for r in rows {
+        let tab = r.text("table_name")
+        let _ = o.exec("DROP TABLE IF EXISTS \"${Ops_snap_table(run.clone(), tab)}\"", [])?
+        dropped += 1
+    }
+    let _ = o.exec("DELETE FROM export_snapshots WHERE run = ?", [Core_t(run)])?
+    Core_ok("{\"dropped\":$dropped}")
+}
+
+/// The next rows of the snapshot: at most 500 and about 512 KB, so that it takes far below 100 ms (everybody else waits
+/// meanwhile), and a small table is one call. The first line says where they end, and how many the whole table has when this is the
+/// first portion; then one JSON object to a line.
+pub fn Ops_read_snapshot_page(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let table = Core_arg_text(args, "table")
+    let after = Core_arg_text(args, "after")
+    if after.len() > 0 { Core_fault_at(args, "page2")? }
+    Core_fault_at(args, "page")?
+    let snap = Ops_snap_table(Core_arg_text(args, "run"), table.clone())
+    let (spec, pkspec) = Ops_spec(table.clone())
+    if spec.len() == 0 { return Core_json_err(404, "unknown table") }
+    let (query, params) = Ops_rows_after(table.clone(), snap.clone(), after.clone(), 500)
+    let cursor = o.sql_open(query, params)?
+    let page = o.sql_next(cursor, 500, 524288)?
+    if page.rows.len() == 0 && page.truncated_bytes { page = o.sql_next(cursor, 1, page.next_row_bytes)? }
+    let _ = o.sql_close(cursor)?
+    let keys: Vec<(str, str)> = []
+    for part in spec.split(",") { let col = part[0..part.find(":") ?? part.len()].clone(); keys.push((col.clone(), "${Core_quote(col)}:")) }
+    let out = ""
+    let last = ""
+    for r in page.rows.to_rows() {
+        let first = true
+        for (col, key) in keys {
+            out.push(if first { "{" } else { "," })
+            first = false
+            out.push(key)
+            out.push(Ops_value_json(r.get(col)))
+        }
+        out.push("}\n")
+        last = Ops_row_last_key(r, table.clone(), spec.clone(), pkspec.clone())
+    }
+    let total: i64 = if after.len() == 0 { o.sql("SELECT COUNT(*) AS n FROM \"$snap\"", [])?[0].int("n") } else { -1 }
+    Core_ok("{\"last\":${Core_quote(last)},\"total\":$total}\n$out")
+}
+
+/// A row of the export as the digest takes it: the same text as Ops_canon_row of the row it was made from.
+pub fn Ops_canon_line(line: str, spec: str) -> str {
+    let v = Core_body_object(line)
+    let out = ""
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        let kind = part[colon + 1..].clone()
+        if out.len() > 0 { out.push("|") }
+        match Core_value_at(v, part[0..colon].clone()) {
+            .Some(.Number { value }) => { out.push("I"); out.push(value.text) },
+            .Some(.Str { value }) => {
+                if kind == "b" || kind == "B" { out.push("B") } else { out.push("S${value.len()}:") }
+                out.push(value)
+            },
+            _ => out.push("N"),
+        }
+    }
+    out
+}
+
+pub fn Ops_read_table_page(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let table = Core_arg_text(args, "table")
+    let (spec, pkspec) = Ops_spec(table.clone())
+    if spec.len() == 0 { return Core_json_err(404, "unknown table") }
+    let after = Core_arg_text(args, "after")
+    let lim = Core_arg_i64(args, "limit")
+    let limit: u64 = if lim <= 0 { 50 } else if lim > 100 { 100 } else { lim.to_u64() }
+    let real_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
+    let cols = Ops_cols_names(spec.clone())
+    let sql = if table == "account_links" {
+        "SELECT $cols FROM account_links WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?"
+    } else {
+        "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
+    }
+    let rows: Vec<artery.Row> = if table == "account_links" {
+        let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
+        let after_sub = if after.len() == 0 { "" } else { after.split("|")[1].clone() }
+        o.sql(sql, [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit.to_i64())])?
+    } else {
+        let first_part = spec.split(",")[0].clone()
+        let colon = first_part.find(":") ?? first_part.len()
+        let pktype = first_part[colon + 1..].clone()
+        if pktype == "i" {
+            let start: i64 = if after.len() == 0 { -9223372036854775807 } else { (try std.num.parse_i64(after.clone())).ok() ?? -9223372036854775807 }
+            o.sql(sql, [Core_i(start), Core_i(limit.to_i64())])?
+        } else {
+            o.sql(sql, [Core_t(after.clone()), Core_i(limit.to_i64())])?
+        }
+    }
+    let ndjson = ""
+    let last = ""
+    for r in rows {
+        let parts: Vec<str> = []
+        for part in spec.split(",") {
+            let colon = part.find(":") ?? part.len()
+            let col = part[0..colon].clone()
+            let val = r.get(col.clone())
+            parts.push("${Core_quote(col)}:${Ops_value_json(val)}")
+        }
+        ndjson.push("{${std.text.join(parts, ",")}}\n")
+        let p0 = pkspec.split(",")[0].clone()
+        last = Ops_value_key(r.get(p0.clone()))
+        if table == "account_links" {
+            last = "${r.text("issuer")}|${r.text("sub")}"
+        }
+    }
+    Core_ok("{\"ndjson\":${Core_quote(ndjson)},\"last\":${Core_quote(last)}}")
+}
+
+pub fn Ops_value_json(v: artery.Value) -> str {
+    match v {
+        artery.Value.Null => "null".clone(),
+        artery.Value.Int { value } => "$value",
+        artery.Value.Real { value } => "$value",
+        artery.Value.Text { value } => Core_quote(value),
+        artery.Value.Blob { value } => Core_quote(Core_b64(value)),
+    }
+}
+
+pub fn Core_sha256_raw(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let h = std.crypto.sha256(data)
+    for i in 0..32 { out.push(h[i]) }
+    out
+}
+
+pub fn Ops_canon_value(v: artery.Value, kind: str) -> str {
+    match v {
+        artery.Value.Null => "N".clone(),
+        artery.Value.Int { value } => "I$value",
+        artery.Value.Real { value } => "R$value",
+        artery.Value.Blob { value } => {
+            let _ = kind
+            "B${Core_b64(value)}"
+        },
+        artery.Value.Text { value } => {
+            if kind == "b" || kind == "B" { "B$value" } else { "S${value.len()}:$value" }
+        },
+    }
+}
+
+pub fn Ops_canon_row(r: artery.Row, spec: str) -> str {
+    let out: str = ""
+    let first = true
+    for part in spec.split(",") {
+        let colon = part.find(":") ?? part.len()
+        let col = part[0..colon].clone()
+        let kind = if colon < part.len() { part[colon + 1..].clone() } else { "" }
+        if !first { out.push("|") }
+        first = false
+        out.push(Ops_canon_value(r.get(col), kind))
+    }
+    out
+}
+
+pub fn Ops_row_last_key(r: artery.Row, table: str, spec: str, pkspec: str) -> str {
+    if table == "account_links" {
+        return "${r.text("issuer")}|${r.text("sub")}"
+    }
+    let first_part = spec.split(",")[0].clone()
+    let colon = first_part.find(":") ?? first_part.len()
+    let first_col = first_part[0..colon].clone()
+    let _ = pkspec
+    Ops_value_key(r.get(first_col))
+}
+
+pub fn Ops_fetch_page(o: artery.Durable, table: str, after: str, limit: i64) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    let (spec, pkspec) = Ops_spec(table.clone())
+    let real_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
+    let cols = Ops_cols_names(spec.clone())
+    if table == "account_links" {
+        let after_issuer = if after.len() == 0 { "" } else { after.split("|")[0].clone() }
+        let after_sub = if after.len() == 0 { "" } else { after.split("|")[1].clone() }
+        return o.sql("SELECT $cols FROM account_links WHERE issuer > ? OR (issuer = ? AND sub > ?) ORDER BY issuer, sub LIMIT ?", [Core_t(after_issuer), Core_t(after_issuer), Core_t(after_sub), Core_i(limit)])?
+    }
+    let first_part = spec.split(",")[0].clone()
+    let colon = first_part.find(":") ?? first_part.len()
+    let pktype = first_part[colon + 1..].clone()
+    let sql = "SELECT $cols FROM $real_table WHERE $pkspec > ? ORDER BY $pkspec LIMIT ?"
+    if pktype == "i" {
+        let start: i64 = if after.len() == 0 { -9223372036854775807 } else { (try std.num.parse_i64(after.clone())).ok() ?? -9223372036854775807 }
+        o.sql(sql, [Core_i(start), Core_i(limit)])?
+    } else {
+        o.sql(sql, [Core_t(after.clone()), Core_i(limit)])?
+    }
+}
+
+/// Chain of SHA-256 over pages of 50 rows in primary-key order; matches move/export_postgres.py.
+pub fn Ops_table_digest(o: artery.Durable, table: str) -> (str, i64) needs { artery.Storage } fails { artery.BindingError } {
+    let (spec, pkspec) = Ops_spec(table.clone())
+    if spec.len() == 0 { return ("", 0) }
+    let empty: Vec<u8> = []
+    let mut_acc = Core_sha256_raw(empty)
+    let after = ""
+    let count: i64 = 0
+    while true {
+        let rows = Ops_fetch_page(o, table.clone(), after.clone(), 50)?
+        if rows.len() == 0 { break }
+        let page = ""
+        let last = after.clone()
+        for r in rows {
+            page.push(Ops_canon_row(r.clone(), spec.clone()))
+            page.push("\n")
+            last = Ops_row_last_key(r, table.clone(), spec.clone(), pkspec.clone())
+            count += 1
+        }
+        let combined: Vec<u8> = []
+        for b in mut_acc { combined.push(b) }
+        for b in std.bytes.of_str(page) { combined.push(b) }
+        mut_acc = Core_sha256_raw(combined)
+        if page.len() == 0 || last == after { break }
+        after = last
+    }
+    (Core_hex(mut_acc), count)
+}
+
+pub fn Ops_export_sequences(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let names = ["devices_devicelogin_id_seq", "mls_delivery_id_seq", "mls_envelope_id_seq", "mls_groupmember_id_seq", "mls_keypackage_id_seq", "mls_waiting_id_seq", "push_notice_id_seq", "releases_downloadlink_id_seq", "releases_release_id_seq", "users_user_id_seq"]
+    let ndjson = ""
+    let page = ""
+    for name in names {
+        let table = Ops_seq_table(name.clone())
+        let rows = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(table)])?
+        let seq: i64 = if rows.len() > 0 { rows[0].int("seq") } else { 0 }
+        let last_value: i64 = if seq > 0 { seq } else { 1 }
+        let is_called: i64 = if seq > 0 { 1 } else { 0 }
+        let line = "{\"name\":${Core_quote(name.clone())},\"last_value\":$last_value,\"is_called\":$is_called}\n"
+        ndjson.push(line.clone())
+        page.push("S${name.len()}:${name}|I${last_value}|I${is_called}\n")
+    }
+    let empty: Vec<u8> = []
+    let h = Core_sha256_raw(empty)
+    let combined: Vec<u8> = []
+    for b in h { combined.push(b) }
+    for b in std.bytes.of_str(page) { combined.push(b) }
+    let digest = Core_hex(Core_sha256_raw(combined))
+    Core_ok("{\"ndjson\":${Core_quote(ndjson)},\"rows\":${names.len()},\"digest\":${Core_quote(digest)}}")
+}
+
+pub fn Ops_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if op == "ops_export_begin" { return Ops_export_begin(o, args)? }
+    if op == "ops_export_drop" { return Ops_export_drop(o, args)? }
+    if op == "ops_export_now" { return Ops_export_now(o, args)? }
+    if op == "ops_read_snapshot_page" { return Ops_read_snapshot_page(o, args)? }
+    if op == "ops_export_sequences" { return Ops_export_sequences(o)? }
+    if op == "load_digest" {
+        let table = Core_arg_text(args, "table")
+        let (spec, _) = Ops_spec(table.clone())
+        if spec.len() == 0 { return Core_json_err(404, "unknown table") }
+        let (digest, count) = Ops_table_digest(o, table.clone())?
+        return Core_ok("{\"table\":${Core_quote(table)},\"rows\":$count,\"digest\":${Core_quote(digest)}}")
+    }
+    if op == "ops_job_record" { return Ops_job_record(o, args)? }
+    if op == "ops_service_close" { return Ops_service_close(o, args)? }
+    if op == "ops_service_reopen" { return Ops_service_reopen(o, args)? }
+    if op == "media_guard" { return Core_ok("{\"ok\":true}") }
+    if op == "ops_prune" { return Ops_prune(o, args)? }
+    if op == "ops_read_r2_refs" { return Ops_r2_refs(o, Core_arg_now_ms(args))? }
+    if op == "ops_expired_done" { return Ops_expired_done(o, args)? }
+    if op == "ops_read_import_status" {
+        let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+        let finalized = fin.len() > 0 && fin[0].text("v") == "1"
+        let closed = Core_service_closed(o)?
+        let asked = if Ops_export_asked(o)? { ",\"export_asked\":true" } else { "" }
+        return Core_ok("{\"finalized\":${if finalized { "true" } else { "false" }},\"closed\":${if closed { "true" } else { "false" }}$asked}")
+    }
+    if op == "ops_read_rows" { return Ops_read_table_page(o, args)? }
+    if op == "load_step" { return Load_step(o, args)? }
+    if op == "load_reset" { return Load_reset(o)? }
+    if op == "load_restore" { return Load_restore(o, args)? }
+    if op == "load_link_email" { return Load_link_email(o, args)? }
+    if op == "load_read_verify" { return Load_read_verify(o, args)? }
+    if op == "load_finalize" { return Load_finalize(o, args)? }
+    Core_json_err(404, "not found")
+}
+
+pub fn Core_service_closed(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT v FROM meta WHERE k = 'service_closed' LIMIT 1", [])?
+    rows.len() > 0 && rows[0].text("v") == "1"
+}
+
+/// The one explicit list of operations that may still run while the service is closed:
+/// load, move, dump/export, verify, health/status, close (idempotent) and reopen. Every other
+/// Store.write operation is refused by the single closed guard at the top of Store.write.
+pub fn Core_closed_allowed(op: str) -> bool {
+    op == "ops_read_import_status" || op == "ops_export_now" ||
+    op == "ops_service_close" ||
+    op == "ops_service_reopen" ||
+    op == "load_step" || op == "load_link_email" || op == "load_read_verify" || op == "load_finalize" || op == "load_digest" ||
+    op == "ops_read_rows" || op == "ops_export_sequences" || op == "ops_export_begin" || op == "ops_export_drop" ||
+    op == "ops_read_snapshot_page" || op == "ops_read_r2_refs"
+}
+
+pub fn Ops_service_close(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if Core_service_closed(o)? { return Core_ok("{\"closed\":true}") }
+    let now_s = Core_arg_text(args, "now")
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('service_closed_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [Core_t(now_s)])?
+    Core_ok("{\"closed\":true}")
+}
+
+pub fn Ops_service_reopen(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let _ = args
+    if !Core_service_closed(o)? { return Core_ok("{\"closed\":false}") }
+    let _ = o.exec("DELETE FROM meta WHERE k IN ('service_closed', 'service_closed_at')", [])?
+    Core_ok("{\"closed\":false}")
+}
+
+pub fn Ops_job_record(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let job = Core_text_at(v.clone(), "job") ?? ""
+    if job.len() == 0 { return Core_bad("job is required") }
+    let ok = Core_bool_at(v.clone(), "ok") ?? false
+    let status = Core_int_at(v.clone(), "status") ?? 0
+    let error = Core_truncate_chars(Core_text_at(v, "error") ?? "", 500)
+    let now_s = Core_arg_text(args, "now")
+    if job == "export" { let _ = o.exec("DELETE FROM meta WHERE k = 'export_asked'", [])? }
+    if ok {
+        let _ = o.exec("INSERT INTO job_state (job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures) VALUES (?, ?, ?, NULL, ?, '', 0) ON CONFLICT(job) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at, last_status = excluded.last_status, last_error = '', consecutive_failures = 0", [Core_t(job.clone()), Core_t(now_s.clone()), Core_t(now_s.clone()), Core_i(status)])?
+    } else {
+        let _ = o.exec("INSERT INTO job_state (job, last_attempt_at, last_success_at, last_failure_at, last_status, last_error, consecutive_failures) VALUES (?, ?, NULL, ?, ?, ?, 1) ON CONFLICT(job) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_failure_at = excluded.last_failure_at, last_status = excluded.last_status, last_error = excluded.last_error, consecutive_failures = job_state.consecutive_failures + 1", [Core_t(job.clone()), Core_t(now_s.clone()), Core_t(now_s.clone()), Core_i(status), Core_t(error)])?
+    }
+    Core_ok("{\"job\":${Core_quote(job)},\"ok\":${if ok { "true" } else { "false" }}}")
+}
+
+pub fn Ops_prune(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let now_ms = Core_arg_now_ms(args)
+    let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let r1 = o.exec("DELETE FROM mls_envelope WHERE created_at < ?", [Core_t(cutoff.clone())])?
+    Core_fault_at(args, "mid")?
+    let r2 = o.exec("DELETE FROM mls_delivery WHERE created_at < ?", [Core_t(cutoff.clone())])?
+    let _ = o.exec("INSERT OR IGNORE INTO expired_blobs (id, created_at) SELECT id, created_at FROM blobs_blob WHERE created_at < ?", [Core_t(cutoff.clone())])?
+    let r3 = o.exec("DELETE FROM blobs_blob WHERE created_at < ?", [Core_t(cutoff.clone())])?
+    let r4 = o.exec("DELETE FROM push_notice WHERE claimed_at IS NOT NULL AND claimed_at < ?", [Core_t(cutoff.clone())])?
+    Core_housekeeping(o, Core_arg_text(args, "now"))?
+    Core_ok("{\"deleted_envelopes\":${r1.changes},\"deleted_deliveries\":${r2.changes},\"deleted_blobs\":${r3.changes},\"deleted_notices\":${r4.changes}}")
+}
+
+pub fn Ops_r2_refs(o: artery.Durable, now_ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let keys: Vec<str> = []
+    let expired: Vec<str> = []
+    let cutoff = Core_timestamp(now_ms - 30 * 86400000)
+    let b = o.sql("SELECT id, created_at FROM blobs_blob ORDER BY id", [])?
+    for r in b {
+        let k = "blobs/${r.text("id")}"
+        if r.text("created_at") < cutoff {
+            if !expired.contains(k.clone()) { expired.push(k) }
+        } else if !keys.contains(k.clone()) { keys.push(k) }
+    }
+    let eb = o.sql("SELECT id FROM expired_blobs ORDER BY id", [])?
+    for r in eb {
+        let k = "blobs/${r.text("id")}"
+        if !keys.contains(k.clone()) && !expired.contains(k.clone()) { expired.push(k) }
+    }
+    let rel = o.sql("SELECT blob_key FROM releases_release ORDER BY blob_key", [])?
+    for r in rel {
+        let k = r.text("blob_key")
+        if !keys.contains(k.clone()) { keys.push(k) }
+    }
+    Core_ok("{\"keys\":${Core_json_str_list(keys)},\"expired\":${Core_json_str_list(expired)}}")
+}
+
+pub fn Ops_expired_done(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    let Some(items) = Core_list_at(v, "ids") else { return Core_bad("ids is required") }
+    let ids: Vec<str> = []
+    for x in items {
+        match x {
+            .Str { value } => ids.push(value.clone()),
+            _ => return Core_bad("ids must be strings"),
+        }
+    }
+    let _ = o.exec("DELETE FROM expired_blobs WHERE id IN (SELECT value FROM json_each(?))", [Core_t(Core_json_str_list(ids))])?
+    Core_ok("{\"ok\":true}")
+}
+
+pub fn Load_text_at(v: std.json.Value, key: str) -> str {
+    Core_text_at(v, key) ?? ""
+}
+
+pub fn Load_state_upsert(o: artery.Durable, table: str, last_key: str, total: i64, source_opt: Option<i64>, digest_opt: Option<str>, done: i64, now_s: str) needs { artery.Storage } fails { artery.BindingError } {
+    let old = o.sql("SELECT source_rows, digest FROM import_state WHERE table_name = ? LIMIT 1", [Core_t(table.clone())])?
+    let mut_source: i64 = if old.len() > 0 { old[0].int("source_rows") } else { total }
+    let mut_digest: str = ""
+    if old.len() > 0 { mut_digest = old[0].text("digest").clone() }
+    if source_opt is .Some(n) { mut_source = n }
+    if digest_opt is .Some(d) { if d.len() > 0 { mut_digest = d.clone() } }
+    let _ = o.exec("INSERT INTO import_state (table_name,last_key,rows_loaded,source_rows,digest,done,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(table_name) DO UPDATE SET last_key=excluded.last_key,rows_loaded=excluded.rows_loaded,source_rows=excluded.source_rows,digest=excluded.digest,done=excluded.done,updated_at=excluded.updated_at", [Core_t(table), Core_t(last_key), Core_i(total), Core_i(mut_source), Core_t(mut_digest), Core_i(done), Core_t(now_s)])?
+}
+
+pub fn Ops_seq_table(name: str) -> str {
+    if name == "users_user_id_seq" || name == "accounts" { return "accounts" }
+    if name == "devices_devicelogin_id_seq" || name == "devices_devicelogin" { return "devices_devicelogin" }
+    if name == "mls_groupmember_id_seq" || name == "mls_groupmember" { return "mls_groupmember" }
+    if name == "mls_keypackage_id_seq" || name == "mls_keypackage" { return "mls_keypackage" }
+    if name == "mls_envelope_id_seq" || name == "mls_envelope" { return "mls_envelope" }
+    if name == "mls_delivery_id_seq" || name == "mls_delivery" { return "mls_delivery" }
+    if name == "mls_waiting_id_seq" || name == "mls_waiting" { return "mls_waiting" }
+    if name == "push_notice_id_seq" || name == "push_notice" { return "push_notice" }
+    if name == "releases_release_id_seq" || name == "releases_release" { return "releases_release" }
+    if name == "releases_downloadlink_id_seq" || name == "releases_downloadlink" { return "releases_downloadlink" }
+    ""
+}
+
+pub fn Ops_seq_source_tables() -> Vec<str> {
+    ["accounts", "devices_devicelogin", "mls_groupmember", "mls_keypackage", "mls_envelope", "mls_delivery", "mls_waiting", "push_notice", "releases_release", "releases_downloadlink"]
+}
+
+pub fn Ops_required_seq(o: artery.Durable, name: str, last_value: i64, is_called: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o
+    let _ = name
+    let req = if is_called == 1 { last_value } else { last_value - 1 }
+    if req < 0 { 0 } else { req }
+}
+
+pub fn Ops_apply_sequences(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name, last_value, is_called FROM source_sequences ORDER BY name", [])?
+    let applied: i64 = 0
+    for r in rows {
+        let table = Ops_seq_table(r.text("name"))
+        if table.len() == 0 { continue }
+        let req = Ops_required_seq(o, r.text("name"), r.int("last_value"), r.int("is_called"))?
+        let max_id = Ops_table_max_id(o, table.clone())?
+        let target = if req > max_id { req } else { max_id }
+        Ops_seed_seq(o, table, target)?
+        applied += 1
+    }
+    applied
+}
+
+/// Give up a started load so that a newer export can be loaded. Finalizing ends this for good:
+/// closing the app later doesn't undo it, so nothing people wrote can be emptied here.
+pub fn Load_reset(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+    if (fin.len() > 0 && fin[0].text("v") == "1") || Core_service_closed(o)? { return Core_json_err(409, "load finalized") }
+    // Rows that point at others go first.
+    for t in ["mls_envelope", "mls_delivery", "mls_groupmember", "mls_waiting", "mls_keypackage", "mls_group", "push_notice", "devices_devicelogin", "blobs_blob", "expired_blobs", "releases_downloadlink", "releases_release", "devices_device", "account_links", "account_no_link", "accounts", "source_sequences", "import_state"] {
+        let _ = o.exec("DELETE FROM $t", [])?
+    }
+    for t in Ops_seq_source_tables() { let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [Core_t(t)])? }
+    let _ = o.exec("DELETE FROM meta WHERE k = 'import_restore'", [])?
+    Core_ok("{\"reset\":true}")
+}
+
+pub fn Load_restoring(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    o.sql("SELECT v FROM meta WHERE k = 'import_restore' LIMIT 1", [])?.len() > 0
+}
+
+/// Putting a backup back (move/restore.py). "begin" only in an object where nothing was ever written. From then on, rows go in
+/// as they are: the mapping rules of a move are about old accounts, and here people have signed up since.
+pub fn Load_restore(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    if (Core_text_at(v, "action") ?? "") == "begin" {
+        let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+        if fin.len() > 0 { return Core_json_err(409, "the target isn't empty: this app has been open") }
+        for t in ["accounts", "account_no_link", "account_links", "devices_device", "devices_devicelogin", "mls_waiting", "mls_keypackage", "mls_group", "mls_groupmember", "mls_delivery", "mls_envelope", "blobs_blob", "expired_blobs", "releases_release", "release_uploads", "releases_downloadlink", "push_notice", "push_timers", "work_outbox", "sessions", "source_sequences", "import_state", "sqlite_sequence"] {
+            let n = (o.sql("SELECT COUNT(*) AS n FROM $t", [])?)[0].int("n")
+            if n > 0 { return Core_json_err(409, "the target isn't empty: $t has $n rows") }
+        }
+        let _ = o.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('import_restore', '1')", [])?
+    }
+    let seqs: Vec<str> = []
+    for t in Ops_seq_source_tables() {
+        let cur = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(t.clone())])?
+        seqs.push("${Core_quote(t)}:${if cur.len() > 0 { cur[0].int("seq") } else { 0 }}")
+    }
+    Core_ok("{\"restoring\":${if Load_restoring(o)? { "true" } else { "false" }},\"sequences\":{${std.text.join(seqs, ",")}}}")
+}
+
+/// Devices know things that happened after the backup. In the same atomic call that opens the app:
+/// - They ask for envelopes after the last id they have seen, and that id is higher than the restored sequence. Without a jump
+///   everything new would be skipped, and then acknowledged and deleted.
+/// - A one-time key package that was used after the backup would be given out again. Its owner has thrown the key away, so that
+///   person would never get into the chat. The last-resort one stays, and every device makes new ones when it syncs.
+/// - push_timers isn't in the export, but notices point at its numbers.
+fn Load_restored(o: artery.Durable, now_s: str) needs { artery.Storage } fails { artery.BindingError } {
+    let seq = o.sql("SELECT seq FROM sqlite_sequence WHERE name = 'mls_envelope' LIMIT 1", [])?
+    Ops_seed_seq(o, "mls_envelope", (if seq.len() > 0 { seq[0].int("seq") } else { 0 }) + 1000000000)?
+    let _ = o.exec("DELETE FROM mls_keypackage WHERE last_resort = 0", [])?
+    Ops_seed_seq(o, "push_timers", (o.sql("SELECT COALESCE(MAX(timer_id), 0) AS m FROM push_notice", [])?)[0].int("m"))?
+    let _ = o.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('restored_at', ?)", [Core_t(now_s)])?
+    let _ = o.exec("DELETE FROM meta WHERE k = 'import_restore'", [])?
+}
+
+pub fn Load_step(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let fin = o.sql("SELECT v FROM meta WHERE k = 'import_finalized' LIMIT 1", [])?
+    if fin.len() > 0 && fin[0].text("v") == "1" { return Core_json_err(409, "load finalized") }
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let table = Core_text_at(v, "table") ?? ""
+    let (spec, pkspec) = Ops_spec(table.clone())
+    if spec.len() == 0 { return Core_json_err(400, "unknown table") }
+    let rows_val = Core_value_at(v, "rows")
+    let mut_rows: Vec<std.json.Value> = []
+    if rows_val is .Some(rv) {
+        match rv {
+            .List { items } => { for i in 0..items.len() { mut_rows.push(items[i].clone()) } },
+            .Null => {},
+            _ => return Core_bad("rows must be a list"),
+        }
+    }
+    if mut_rows.len() > 500 { return Core_bad("batch too large") }
+    let after = Core_text_at(v, "after") ?? ""
+    let source_opt: Option<i64> = Core_int_at(v, "source_rows")
+    let digest_opt: Option<str> = Core_text_at(v, "digest")
+    let now_s = Core_arg_text(args, "now")
+    if table == "account_links" && !Load_restoring(o)? { return Load_step_links(o, args, v, spec, pkspec, source_opt, digest_opt)? }
+    let target_table = if table == "sequences" { "source_sequences".clone() } else { table.clone() }
+    let cols = Ops_cols_names(spec.clone())
+    let placeholders = Ops_placeholders(spec.split(",").len())
+    let where_pk = Ops_where_pk(pkspec.clone(), spec.clone())
+    let mut_keys: Vec<str> = []
+    let mut_new_params: Vec<Vec<artery.Value>> = []
+    let mut_new_keys: Vec<str> = []
+    let inserted: i64 = 0
+    let skipped: i64 = 0
+    let last_key = after.clone()
+    for i in 0..mut_rows.len() {
+        let row = mut_rows[i].clone()
+        if !Core_is_obj(row.clone()) { return Core_bad("row ${i} must be an object") }
+        let (ok, err, bound) = Ops_bind_row(row.clone(), spec.clone(), pkspec.clone())
+        if !ok { return Core_bad("${table}/row-${i}/${err}") }
+        if mut_keys.contains(bound.key.clone()) { return Core_bad("${table}/${bound.key}/duplicate key in batch") }
+        mut_keys.push(bound.key.clone())
+        let exist = o.sql("SELECT $cols FROM $target_table WHERE $where_pk LIMIT 1", bound.pk_params.clone())?
+        if exist.len() > 0 {
+            let er = exist[0]
+            let idx = 0
+            let mismatch = ""
+            for part in spec.split(",") {
+                let colon = part.find(":") ?? part.len()
+                let col = part[0..colon].clone()
+                let want = bound.params[idx].clone()
+                if er.get(col.clone()) != want { mismatch = col.clone() }
+                idx += 1
+            }
+            if mismatch.len() > 0 { return Core_json_err(409, "${table}/${bound.key}/${mismatch} differs") }
+            skipped += 1
+            last_key = bound.key.clone()
+        } else {
+            mut_new_params.push(bound.params.clone())
+            mut_new_keys.push(bound.key.clone())
+            last_key = bound.key
+        }
+    }
+    for p in mut_new_params {
+        let run = o.exec("INSERT INTO $target_table ($cols) VALUES ($placeholders)", p)?
+        let _ = run
+        inserted += 1
+    }
+    Core_fault_at(args, "mid")?
+    if inserted > 0 {
+        let max_id = Ops_table_max_id(o, target_table.clone())?
+        Ops_seed_seq(o, target_table.clone(), max_id)?
+    }
+    if table == "sequences" { let _ = Ops_apply_sequences(o)? }
+    let total_rows = o.sql("SELECT COUNT(*) AS n FROM $target_table", [])?
+    let total: i64 = if total_rows.len() > 0 { total_rows[0].int("n") } else { 0 }
+    Load_state_upsert(o, table.clone(), last_key.clone(), total, source_opt, digest_opt, 1, now_s.clone())?
+    Core_ok("{\"table\":${Core_quote(table)},\"inserted\":$inserted,\"skipped\":$skipped,\"next\":${Core_quote(last_key)},\"total\":$total}")
+}
+
+pub fn existing_no_link_contains(rows: Vec<artery.Row>, id: i64) -> bool {
+    for r in rows {
+        if r.int("account_id") == id { return true }
+    }
+    false
+}
+
+pub fn Load_step_links(o: artery.Durable, args: Core_Args, v: std.json.Value, spec: str, pkspec: str, source_opt: Option<i64>, digest_opt: Option<str>) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows_val = Core_value_at(v, "rows")
+    let rows: Vec<std.json.Value> = []
+    if rows_val is .Some(rv) {
+        match rv {
+            .List { items } => { for i in 0..items.len() { rows.push(items[i].clone()) } },
+            .Null => {},
+            _ => return Core_bad("rows must be a list"),
+        }
+    }
+    let now_s = Core_arg_text(args, "now")
+    // Validate mapping shape and uniqueness before writing anything.
+    let new_rows: Vec<Ops_Bound> = []
+    let new_no_link: Vec<i64> = []
+    let seen_keys: Vec<str> = []
+    let seen_subs: Vec<str> = []
+    let seen_map_accts: Vec<i64> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if Core_bool_at(row.clone(), "no_link") == .Some(true) {
+            let Some(acct_raw) = Core_value_at(row.clone(), "account_id") else { return Core_bad("account_links/row-${i}/account_id is required") }
+            let Some(acct_id) = Core_py_int_opt(acct_raw) else { return Core_bad("account_links/row-${i}/account_id must be an integer") }
+            if acct_id == 0 { return Core_bad("account_links/row-${i}/account_id is required") }
+            let exists_n = o.sql("SELECT id FROM accounts WHERE id = ? LIMIT 1", [Core_i(acct_id)])?
+            if exists_n.len() == 0 { return Core_json_err(409, "account_links/row-${i}/account_id unknown") }
+            if seen_map_accts.contains(acct_id) { return Core_json_err(400, "account_links/row-${i}/account linked twice") }
+            seen_map_accts.push(acct_id)
+            new_no_link.push(acct_id)
+            continue
+        }
+        let (ok, err, b) = Ops_bind_row(row, spec.clone(), pkspec.clone())
+        if !ok { return Core_bad("account_links/row-${i}/${err}") }
+        let issuer = b.params[0].clone()
+        let sub = b.params[1].clone()
+        let account = b.params[2].clone()
+        if seen_keys.contains(b.key.clone()) { return Core_bad("account_links/${b.key}/duplicate key in batch") }
+        seen_keys.push(b.key.clone())
+        let iss_txt = Ops_value_key(issuer.clone())
+        let sub_txt = Ops_value_key(sub.clone())
+        if sub_txt.len() > 0 && seen_subs.contains("${iss_txt}|${sub_txt}") { return Core_bad("account_links/${b.key}/duplicate sub") }
+        seen_subs.push("${iss_txt}|${sub_txt}")
+        let acct_id = Core_value_key_int(account.clone())
+        if acct_id == 0 { return Core_bad("account_links/${b.key}/account_id is required") }
+        if seen_map_accts.contains(acct_id) { return Core_json_err(400, "account_links/${b.key}/account linked twice") }
+        seen_map_accts.push(acct_id)
+        let exists = o.sql("SELECT id FROM accounts WHERE id = ? LIMIT 1", [Core_i(acct_id)])?
+        if exists.len() == 0 { return Core_json_err(409, "account_links/${b.key}/account_id unknown") }
+        new_rows.push(b)
+    }
+    let existing = o.sql("SELECT issuer, sub, account_id FROM account_links ORDER BY issuer, sub", [])?
+    let existing_keys: Vec<str> = []
+    let existing_accts: Vec<i64> = []
+    for r in existing {
+        existing_keys.push("${r.text("issuer")}|${r.text("sub")}")
+        existing_accts.push(r.int("account_id"))
+    }
+    let existing_no_link = o.sql("SELECT account_id FROM account_no_link ORDER BY account_id", [])?
+    let covered: Vec<i64> = []
+    for r in existing_accts { if !covered.contains(r) { covered.push(r) } }
+    for r in existing_no_link {
+        let id = r.int("account_id")
+        if covered.contains(id) { return Core_json_err(409, "account $id is both linked and marked no link") }
+        covered.push(id)
+    }
+    for id in new_no_link.clone() {
+        if existing_accts.contains(id) || covered.contains(id) && !existing_no_link_contains(existing_no_link, id) {
+            return Core_json_err(409, "account $id is both linked and marked no link")
+        }
+    }
+    for b in new_rows.clone() {
+        let key = b.key.clone()
+        let acct_id = Core_value_key_int(b.params[2].clone())
+        let iss = Ops_value_key(b.params[0].clone())
+        let sub = Ops_value_key(b.params[1].clone())
+        if existing_keys.contains("$iss|$sub") {
+            let old = o.sql("SELECT account_id FROM account_links WHERE issuer = ? AND sub = ? LIMIT 1", [Core_t(iss.clone()), Core_t(sub.clone())])?
+            if old.len() > 0 && old[0].int("account_id") != acct_id {
+                return Core_json_err(409, "account_links/$key/account_id differs")
+            }
+        }
+        if existing_no_link_contains(existing_no_link, acct_id) { return Core_json_err(409, "account $acct_id is both linked and marked no link") }
+        if new_no_link.contains(acct_id) { return Core_json_err(409, "account $acct_id is both linked and marked no link") }
+        if !covered.contains(acct_id) { covered.push(acct_id) }
+    }
+    for id in new_no_link.clone() {
+        if !covered.contains(id) { covered.push(id) }
+    }
+    // Every account must be mapped; check exactly all accounts covered once.
+    let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
+    let missing: Vec<str> = []
+    for a in accts {
+        let id = a.int("id")
+        if !covered.contains(id) { missing.push("$id (${a.text("username")})") }
+    }
+    if missing.len() > 0 {
+        return Core_json_err(400, "unmapped accounts: ${std.text.join(missing, ", ")}")
+    }
+    if covered.len() > accts.len() { return Core_json_err(400, "account linked more than once") }
+    // Validate one link per covered account (unless existing mapping already has one per issuer? mapping expects one).
+    let new_acct_ids: Vec<i64> = []
+    for b in new_rows.clone() {
+        let id = Core_value_key_int(b.params[2].clone())
+        if new_acct_ids.contains(id) { return Core_json_err(400, "account_links/${b.key}/account linked twice") }
+        new_acct_ids.push(id)
+    }
+    let inserted: i64 = 0
+    let skipped: i64 = 0
+    let keys_after: Vec<str> = []
+    for id in new_no_link {
+        let _ = o.exec("INSERT OR IGNORE INTO account_no_link (account_id) VALUES (?)", [Core_i(id)])?
+    }
+    for b in new_rows {
+        let iss = Ops_value_key(b.params[0].clone())
+        let sub = Ops_value_key(b.params[1].clone())
+        let acct_id = Core_value_key_int(b.params[2].clone())
+        let old = o.sql("SELECT account_id FROM account_links WHERE issuer = ? AND sub = ? LIMIT 1", [Core_t(iss.clone()), Core_t(sub.clone())])?
+        if old.len() > 0 {
+            if old[0].int("account_id") != acct_id { return Core_json_err(409, "account_links/${b.key}/account_id differs") }
+            skipped += 1
+        } else {
+            let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(iss.clone()), Core_t(sub.clone()), Core_i(acct_id)])?
+            inserted += 1
+        }
+        keys_after.push(b.key.clone())
+    }
+    Core_fault_at(args, "mid")?
+    let last_key = if keys_after.len() > 0 { keys_after[keys_after.len() - 1].clone() } else { Core_text_at(v, "after") ?? "" }
+    let total = (o.sql("SELECT COUNT(*) AS n FROM account_links", [])?)[0].int("n")
+    Load_state_upsert(o, "account_links".clone(), last_key.clone(), total, source_opt, digest_opt, 1, now_s)?
+    Core_ok("{\"table\":\"account_links\",\"inserted\":$inserted,\"skipped\":$skipped,\"next\":${Core_quote(last_key)},\"total\":$total}")
+}
+
+pub fn Core_value_key_int(v: artery.Value) -> i64 {
+    match v {
+        artery.Value.Int { value } => value,
+        artery.Value.Text { value } => (try std.num.parse_i64(value)).ok() ?? 0,
+        _ => 0,
+    }
+}
+
+pub fn Load_link_email(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (okj, errj, v) = Core_body_strict(Core_arg_text(args, "body"))
+    if !okj { return Core_bad(errj) }
+    let issuer = Core_text_at(v, "issuer") ?? ""
+    let sub = Core_text_at(v, "sub") ?? ""
+    let email = Core_trim(Core_text_at(v, "email") ?? "")
+    if issuer.len() == 0 || sub.len() == 0 { return Core_bad("issuer and sub are required") }
+    if email.len() == 0 { return Core_json_err(409, "no account for this email") }
+    let existing = o.sql("SELECT account_id FROM account_links WHERE issuer = ? AND sub = ? LIMIT 1", [Core_t(issuer.clone()), Core_t(sub.clone())])?
+    if existing.len() > 0 {
+        let uid = existing[0].int("account_id")
+        let u = o.sql("SELECT username FROM accounts WHERE id = ? LIMIT 1", [Core_i(uid)])?
+        return Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(if u.len() > 0 { u[0].text("username") } else { "" })}}")
+    }
+    let accts = o.sql("SELECT id, username, email FROM accounts WHERE is_active = 1 ORDER BY id", [])?
+    let matches: Vec<i64> = []
+    let mut_names: Vec<str> = []
+    for a in accts {
+        let e = Core_trim(a.text("email"))
+        if e.len() > 0 && Core_lower(e) == Core_lower(email.clone()) {
+            matches.push(a.int("id"))
+            mut_names.push(a.text("username"))
+        }
+    }
+    if matches.len() == 0 { return Core_json_err(409, "no account for this email") }
+    if matches.len() > 1 { return Core_json_err(409, "email matches more than one account") }
+    let uid = matches[0]
+    let linked = o.sql("SELECT sub FROM account_links WHERE issuer = ? AND account_id = ? LIMIT 1", [Core_t(issuer.clone()), Core_i(uid)])?
+    if linked.len() > 0 { return Core_json_err(409, "account already linked") }
+    let _ = o.exec("INSERT INTO account_links (issuer, sub, account_id) VALUES (?, ?, ?)", [Core_t(issuer), Core_t(sub), Core_i(uid)])?
+    Core_fault_at(args, "mid")?
+    Core_ok("{\"account_id\":$uid,\"username\":${Core_quote(mut_names[0].clone())}}")
+}
+
+pub fn Load_verify_rows(o: artery.Durable) -> Vec<str> needs { artery.Storage } fails { artery.BindingError } {
+    let failures: Vec<str> = []
+    let accts = o.sql("SELECT id, username FROM accounts ORDER BY id", [])?
+    let acct_state = o.sql("SELECT source_rows FROM import_state WHERE table_name = 'accounts' LIMIT 1", [])?
+    if acct_state.len() == 0 { failures.push("accounts source count missing") }
+    else if accts.len().to_i64() != acct_state[0].int("source_rows") { failures.push("accounts count ${accts.len()} != ${acct_state[0].int("source_rows")}") }
+    let unmapped = o.sql("SELECT a.id, a.username FROM accounts a LEFT JOIN account_links l ON l.account_id = a.id LEFT JOIN account_no_link n ON n.account_id = a.id WHERE l.account_id IS NULL AND n.account_id IS NULL ORDER BY a.id", [])?
+    let restoring = Load_restoring(o)?
+    if unmapped.len() > 0 && !restoring {
+        let parts: Vec<str> = []
+        for a in unmapped { parts.push("${a.int("id")}:${a.text("username")}") }
+        failures.push("unmapped accounts: ${std.text.join(parts, ", ")}")
+    }
+    let both = o.sql("SELECT count(*) AS n FROM account_no_link n JOIN account_links l ON l.account_id = n.account_id", [])?
+    if both.len() > 0 && both[0].int("n") > 0 && !restoring { failures.push("accounts both linked and marked no link") }
+    let states = o.sql("SELECT table_name, source_rows, digest, done FROM import_state ORDER BY table_name", [])?
+    for s in states {
+        let t = s.text("table_name")
+        let (spec, _) = Ops_spec(t.clone())
+        if spec.len() == 0 { failures.push("import_state unknown table $t"); continue }
+        let real_table = if t == "sequences" { "source_sequences".clone() } else { t.clone() }
+        let c = o.sql("SELECT COUNT(*) AS n FROM $real_table", [])?
+        let actual = if c.len() > 0 { c[0].int("n") } else { 0 }
+        if s.int("source_rows") >= 0 && actual != s.int("source_rows") {
+            failures.push("$t count $actual != ${s.int("source_rows")}")
+        }
+        if s.int("done") != 1 { failures.push("$t checkpoint not done") }
+        let expected = Core_trim(s.text("digest"))
+        if expected.len() == 0 { failures.push("missing source digest for $t") }
+        else {
+            let (actual_digest, _) = Ops_table_digest(o, t.clone())?
+            if actual_digest != expected { failures.push("digest mismatch $t") }
+        }
+    }
+    let orphans = o.sql("SELECT (SELECT count(*) FROM devices_device d LEFT JOIN accounts a ON a.id = d.user_id WHERE a.id IS NULL) + (SELECT count(*) FROM account_links l LEFT JOIN accounts a ON a.id = l.account_id WHERE a.id IS NULL) + (SELECT count(*) FROM mls_group g LEFT JOIN devices_device d ON d.id = g.created_by_id WHERE g.created_by_id IS NOT NULL AND d.id IS NULL) + (SELECT count(*) FROM mls_groupmember gm LEFT JOIN mls_group g ON g.id = gm.group_id LEFT JOIN devices_device d ON d.id = gm.device_id WHERE g.id IS NULL OR d.id IS NULL) + (SELECT count(*) FROM mls_keypackage k LEFT JOIN devices_device d ON d.id = k.device_id WHERE d.id IS NULL) + (SELECT count(*) FROM mls_envelope e LEFT JOIN devices_device r ON r.id = e.recipient_id LEFT JOIN mls_group g ON g.id = e.group_id WHERE r.id IS NULL OR g.id IS NULL) + (SELECT count(*) FROM mls_delivery dl LEFT JOIN mls_group g ON g.id = dl.group_id LEFT JOIN accounts a ON a.id = dl.sender_id WHERE g.id IS NULL OR a.id IS NULL) + (SELECT count(*) FROM mls_waiting w LEFT JOIN accounts a ON a.id = w.waiter_id LEFT JOIN accounts b ON b.id = w.target_id WHERE a.id IS NULL OR b.id IS NULL) + (SELECT count(*) FROM blobs_blob b LEFT JOIN devices_device d ON d.id = b.uploader_id WHERE b.uploader_id IS NOT NULL AND d.id IS NULL) + (SELECT count(*) FROM releases_downloadlink l LEFT JOIN accounts a ON a.id = l.user_id WHERE a.id IS NULL) AS n", [])?
+    if orphans.len() > 0 && orphans[0].int("n") > 0 { failures.push("orphan foreign keys: ${orphans[0].int("n")}") }
+    let auto_tables = ["accounts", "devices_devicelogin", "mls_groupmember", "mls_keypackage", "mls_envelope", "mls_delivery", "mls_waiting", "push_notice", "push_timers", "releases_release", "releases_downloadlink", "work_outbox"]
+    for t in auto_tables {
+        let m = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM $t", [])?
+        let maxid = if m.len() > 0 { m[0].int("m") } else { 0 }
+        if maxid > 0 {
+            let seq = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(t.clone())])?
+            if seq.len() == 0 || seq[0].int("seq") < maxid { failures.push("$t sequence below max $maxid") }
+        }
+    }
+    // Every source sequence must be present and sqlite_sequence must be at least as high as its next value.
+    let seq_rows = o.sql("SELECT name, last_value, is_called FROM source_sequences ORDER BY name", [])?
+    let seen_tables: Vec<str> = []
+    for sr in seq_rows {
+        let table = Ops_seq_table(sr.text("name"))
+        if table.len() == 0 { continue }
+        if !seen_tables.contains(table.clone()) { seen_tables.push(table.clone()) }
+        let req = if sr.int("is_called") == 1 { sr.int("last_value") } else { sr.int("last_value") - 1 }
+        let need = if req < 0 { 0 } else { req }
+        let cur = o.sql("SELECT seq FROM sqlite_sequence WHERE name = ? LIMIT 1", [Core_t(table.clone())])?
+        let got = if cur.len() > 0 { cur[0].int("seq") } else { 0 }
+        if got < need { failures.push("$table sequence $got below source $need") }
+    }
+    for t in Ops_seq_source_tables() {
+        if !seen_tables.contains(t) { failures.push("missing sequence for $t") }
+    }
+    failures
+}
+
+/// What has to be in R2.
+fn Load_files(o: artery.Durable) -> (Vec<str>, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
+    let rels = o.sql("SELECT blob_key, size, sha256 FROM releases_release ORDER BY id", [])?
+    let rel_json: Vec<str> = []
+    for r in rels {
+        rel_json.push("{\"blob_key\":${Core_quote(r.text("blob_key"))},\"size\":${r.int("size")},\"sha256\":${Core_quote(r.text("sha256"))}}")
+    }
+    let blobs = o.sql("SELECT id, size FROM blobs_blob ORDER BY id", [])?
+    let blob_json: Vec<str> = []
+    for b in blobs {
+        blob_json.push("{\"id\":${Core_quote(b.text("id"))},\"size\":${b.int("size")}}")
+    }
+    (rel_json, blob_json)
+}
+
+pub fn Load_read_verify(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let failures: Vec<str> = if Core_bool_at(args.value.clone(), "files_only") ?? false { [] } else { Load_verify_rows(o)? }
+    let (rel_json, blob_json) = Load_files(o)?
+    Core_ok("{\"failures\":${Core_json_str_list(failures)},\"releases\":[${std.text.join(rel_json, ",")}],\"blobs\":[${std.text.join(blob_json, ",")}]}")
+}
+
+pub fn Load_finalize(o: artery.Durable, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let failures = Load_verify_rows(o)?
+    if failures.len() > 0 {
+        return Core_env(409, "{\"error\":\"verification failed\",\"failures\":${Core_json_str_list(failures)}}")
+    }
+    let now_s = Core_arg_text(args, "now")
+    if Load_restoring(o)? { Load_restored(o, now_s.clone())? }
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_phase', 'done') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_finalized', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v", [])?
+    let _ = o.exec("INSERT INTO meta (k, v) VALUES ('import_verified_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [Core_t(now_s)])?
+    Core_ok("{\"status\":\"finalized\"}")
+}

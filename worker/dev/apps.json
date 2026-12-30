@@ -1,0 +1,29 @@
+[
+ {
+  "name": "vchat",
+  "bucket": "vchat-files",
+  "object_prefixes": [
+   ""
+  ],
+  "export_prefix": "exports/",
+  "enabled": true,
+  "tables": [
+   "account_links",
+   "account_no_link",
+   "accounts",
+   "blobs_blob",
+   "devices_device",
+   "devices_devicelogin",
+   "mls_delivery",
+   "mls_envelope",
+   "mls_group",
+   "mls_groupmember",
+   "mls_keypackage",
+   "mls_waiting",
+   "push_notice",
+   "releases_downloadlink",
+   "releases_release",
+   "sequences"
+  ]
+ }
+]

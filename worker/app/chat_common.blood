@@ -1,0 +1,214 @@
+/// Store-side helpers: auth, revocations, departures, deliveries, sleep/wake work rows.
+namespace vchat
+
+pub struct Core_Auth {
+    pub ok: bool
+    pub device_id: str
+    pub user_id: i64
+    pub username: str
+    pub first_name: str
+    pub display_name: str
+    pub name: str
+    pub platform: str
+    pub created_at: str
+    pub last_seen_at: str
+    pub approved_at: str
+    pub signature_key: Option<Vec<u8>>
+    pub fcm_token: str
+    pub idle_hours: Option<i64>
+}
+
+/// Remove finished external work/timers and expired browser sessions.
+pub fn Core_housekeeping(o: artery.Durable, now_s: str) needs { artery.Storage } fails { artery.BindingError } {
+    if Core_service_closed(o)? { return }
+    let _ = o.exec("DELETE FROM work_outbox WHERE done_at IS NOT NULL", [])?
+    let _ = o.exec("DELETE FROM push_timers WHERE done_at IS NOT NULL", [])?
+    let _ = o.exec("DELETE FROM sessions WHERE expires_at <= ?", [Core_t(now_s.clone())])?
+}
+
+pub fn Core_auth_none() -> Core_Auth {
+    Core_Auth {
+        ok: false, device_id: "", user_id: 0, username: "", first_name: "", display_name: "",
+        name: "", platform: "", created_at: "", last_seen_at: "", approved_at: "", signature_key: .None,
+        fcm_token: "", idle_hours: .None,
+    }
+}
+
+pub fn Core_arg_text(args: Core_Args, key: str) -> str {
+    Core_text_at(args.value, key) ?? ""
+}
+
+pub fn Core_arg_i64(args: Core_Args, key: str) -> i64 {
+    Core_int_at(args.value, key) ?? 0
+}
+
+pub fn Core_arg_now_ms(args: Core_Args) -> i64 {
+    let ms = Core_arg_i64(args, "now_ms")
+    if ms > 0 { ms } else { Core_arg_i64(args, "now_sec") * 1000 }
+}
+
+pub fn Core_row_opt_text(row: artery.Row, col: str) -> str {
+    if row.is_null(col) { "" } else { row.text(col) }
+}
+
+pub fn Core_row_blob(row: artery.Row, col: str) -> Option<Vec<u8>> {
+    if row.is_null(col) { return .None }
+    match row.get(col) {
+        artery.Value.Blob { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Core_row_opt_i64(row: artery.Row, col: str) -> Option<i64> {
+    if row.is_null(col) { .None } else { .Some(row.int(col)) }
+}
+
+pub fn Core_unique_strs(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in raw {
+        if !out.contains(x.clone()) { out.push(x.clone()) }
+    }
+    out
+}
+
+pub fn Core_enqueue_live(o: artery.Durable, channel: str, event: str, data: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o.exec("INSERT INTO live_queue (channel, event, data, created_at) VALUES (?, ?, ?, ?)", [Core_t(channel), Core_t(event), Core_t(data), Core_t(now)])?
+}
+
+/// Tell the sender's active devices in the group that a message reached everyone.
+pub fn Core_emit_delivered(o: artery.Durable, delivery_id: i64, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let d = o.sql("SELECT group_id, sender_id, message_id FROM mls_delivery WHERE id = ? LIMIT 1", [Core_i(delivery_id)])?
+    if d.len() == 0 { return }
+    let gid = d[0].text("group_id")
+    let sender = d[0].int("sender_id")
+    let mid = d[0].text("message_id")
+    let data = "{\"group_id\":${Core_quote(gid.clone())},\"ids\":[${Core_quote(mid)}]}"
+    let devices = o.sql("SELECT d.id FROM mls_groupmember gm JOIN devices_device d ON d.id = gm.device_id WHERE gm.group_id = ? AND d.user_id = ? AND d.revoked_at IS NULL ORDER BY d.id", [Core_t(gid), Core_i(sender)])?
+    for dv in devices {
+        Core_enqueue_live(o, dv.text("id"), "delivered", data.clone(), now.clone())?
+    }
+}
+
+/// Add a wake row to the outbox for the devices (deduped). Empty device list adds nothing.
+pub fn Core_wake(o: artery.Durable, device_ids: Vec<str>, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let ids = Core_unique_strs(device_ids)
+    if ids.len() == 0 { return }
+    let payload = Core_json_str_list(ids)
+    let _ = o.exec("INSERT INTO work_outbox (kind, payload, created_at, due_at_ms, attempts, done_at, last_error) VALUES ('wake', ?, ?, 0, 0, NULL, '')", [Core_t(payload), Core_t(now.clone())])?
+    for did in ids {
+        let _ = o.exec("INSERT INTO live_queue (channel, event, data, created_at) VALUES (?, 'wake', '{}', ?)", [Core_t(did), Core_t(now.clone())])?
+    }
+}
+
+/// Cross a user off one delivery. Returns whether it just became delivered.
+pub fn Core_delivery_cross_off(o: artery.Durable, delivery_id: i64, user_id: i64, reached: bool, now: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT waiting, reached, delivered_at FROM mls_delivery WHERE id = ?", [Core_i(delivery_id)])?
+    if rows.len() == 0 { return false }
+    let row = rows[0]
+    let waiting = Core_parse_int_list(row.text("waiting"))
+    if !waiting.contains(user_id) { return false }
+    let next_waiting: Vec<i64> = []
+    for u in waiting {
+        if u != user_id { next_waiting.push(u) }
+    }
+    let was_reached: bool = row.int("reached") == 1
+    let now_reached: bool = was_reached || reached
+    let done: bool = next_waiting.len() == 0 && now_reached
+    let delivered_at: artery.Value = if done { Core_t(now.clone()) } else if row.is_null("delivered_at") { artery.Value.Null } else { Core_t(row.text("delivered_at")) }
+    let _ = o.exec("UPDATE mls_delivery SET waiting = ?, reached = ?, delivered_at = ? WHERE id = ?", [Core_t(Core_json_int_list(next_waiting)), Core_i(if now_reached { 1 } else { 0 }), delivered_at, Core_i(delivery_id)])?
+    if done { Core_emit_delivered(o, delivery_id, now)? }
+    done
+}
+
+/// After membership changed: stop waiting on `user_id` in any of `group_ids` where they have no active device left.
+pub fn Core_departed(o: artery.Durable, user_id: i64, group_ids: Vec<str>, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let groups = Core_unique_strs(group_ids)
+    for group_id in groups {
+        let still = o.sql("SELECT 1 AS one FROM mls_groupmember gm JOIN devices_device d ON d.id = gm.device_id WHERE gm.group_id = ? AND d.user_id = ? AND d.revoked_at IS NULL LIMIT 1", [Core_t(group_id.clone()), Core_i(user_id)])?
+        if still.len() == 0 {
+            let rows = o.sql("SELECT id FROM mls_delivery WHERE group_id = ? AND delivered_at IS NULL ORDER BY id", [Core_t(group_id.clone())])?
+            for row in rows {
+                let _ = Core_delivery_cross_off(o, row.int("id"), user_id, false, now.clone())?
+            }
+        }
+    }
+}
+
+/// Atomic device revoke: set revoked_at, clear fcm_token, update deliveries for every group it was in.
+/// A device already revoked is a no-op.
+pub fn Core_device_revoke(o: artery.Durable, device_id: str, user_id: i64, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT revoked_at FROM devices_device WHERE id = ?", [Core_t(device_id.clone())])?
+    if rows.len() == 0 || !rows[0].is_null("revoked_at") { return }
+    let _ = o.exec("UPDATE devices_device SET revoked_at = ?, fcm_token = '' WHERE id = ?", [Core_t(now.clone()), Core_t(device_id.clone())])?
+    let groups = o.sql("SELECT group_id FROM mls_groupmember WHERE device_id = ?", [Core_t(device_id.clone())])?
+    let ids: Vec<str> = []
+    for row in groups { ids.push(row.text("group_id")) }
+    Core_departed(o, user_id, ids, now)?
+}
+
+pub fn Core_auth(o: artery.Durable, args: Core_Args) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
+    let hash = Core_arg_text(args, "token_hash")
+    if hash.len() == 0 { return Core_auth_none() }
+    let now_s = Core_arg_text(args, "now")
+    let now_ms = Core_arg_now_ms(args)
+    let rows = o.sql("SELECT d.id, d.user_id, d.name, d.platform, d.token_hash, d.created_at, d.last_seen_at, d.revoked_at, d.fcm_token, d.signature_key, d.approved_at, d.idle_hours, u.username, u.first_name, u.is_active FROM devices_device d JOIN accounts u ON u.id = d.user_id WHERE d.token_hash = ? AND d.revoked_at IS NULL AND u.is_active = 1 LIMIT 1", [Core_t(hash)])?
+    if rows.len() == 0 { return Core_auth_none() }
+    let row = rows[0]
+    if !row.is_null("idle_hours") {
+        let hours = row.int("idle_hours")
+        let basis: str = if row.is_null("last_seen_at") { row.text("created_at") } else { row.text("last_seen_at") }
+        let cutoff = Core_timestamp(now_ms - hours * 3600000)
+        if basis < cutoff {
+            Core_device_revoke(o, row.text("id"), row.int("user_id"), now_s)?
+            return Core_auth_none()
+        }
+    }
+    let last = Core_row_opt_text(row, "last_seen_at")
+    let cutoff300 = Core_timestamp(now_ms - 300000)
+    if last.len() == 0 || last < cutoff300 {
+        let _ = o.exec("UPDATE devices_device SET last_seen_at = ? WHERE id = ?", [Core_t(now_s.clone()), Core_t(row.text("id"))])?
+    }
+    let updated_last: str = if last.len() == 0 || last < cutoff300 { now_s.clone() } else { last.clone() }
+    let first = row.text("first_name")
+    Core_Auth {
+        ok: true, device_id: row.text("id"), user_id: row.int("user_id"), username: row.text("username"),
+        first_name: first.clone(), display_name: if first.len() > 0 { first } else { row.text("username") },
+        name: row.text("name"), platform: row.text("platform"), created_at: row.text("created_at"),
+        last_seen_at: updated_last, approved_at: Core_row_opt_text(row, "approved_at"),
+        signature_key: Core_row_blob(row, "signature_key"), fcm_token: row.text("fcm_token"),
+        idle_hours: Core_row_opt_i64(row, "idle_hours"),
+    }
+}
+
+pub fn Core_unauthorized() -> str { Core_env(401, "{\"error\":\"unauthorized\"}") }
+
+pub fn Core_users_by_handle(o: artery.Durable, handle: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let fold = Core_lower(Core_trim(handle))
+    if fold.len() == 0 { return 0 }
+    let rows = o.sql("SELECT id FROM accounts WHERE handle_fold = ? AND is_active = 1 LIMIT 1", [Core_t(fold)])?
+    if rows.len() == 0 { 0 } else { rows[0].int("id") }
+}
+
+pub fn Core_opt_text_val(v: Option<str>) -> artery.Value {
+    if v is .Some(s) { Core_t(s) } else { artery.Value.Null }
+}
+
+pub fn Core_opt_int_val(v: Option<i64>) -> artery.Value {
+    if v is .Some(n) { Core_i(n) } else { artery.Value.Null }
+}
+
+pub fn Core_platform_ok(s: str) -> bool {
+    s == "android" || s == "ios" || s == "macos" || s == "linux" || s == "cli" || s == "web"
+}
+
+pub fn Core_key_count(o: artery.Durable, device_id: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT count(*) AS n FROM mls_keypackage WHERE device_id = ? AND last_resort = 0", [Core_t(device_id)])?
+    if rows.len() == 0 { 0 } else { rows[0].int("n") }
+}
+
+pub fn Core_device_revoke_args(o: artery.Durable, args: Core_Args) -> Core_Auth needs { artery.Storage } fails { artery.BindingError } {
+    let a = Core_auth(o, args)?
+    if !a.ok { return a }
+    Core_device_revoke(o, a.device_id.clone(), a.user_id, Core_arg_text(args, "now"))?
+    a
+}

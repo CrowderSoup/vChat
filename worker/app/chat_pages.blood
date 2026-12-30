@@ -1,0 +1,68 @@
+/// Exact server-rendered pages from server/templates, with Antigen's name.
+namespace vchat
+
+const PAGE_HEAD_A: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n  <title>"
+const PAGE_HEAD_B: str = "</title>\n  <link rel=\"icon\" href=\"/static/vchat/logo.svg\" type=\"image/svg+xml\">\n  <meta name=\"theme-color\" content=\"#0F766E\">\n  <link rel=\"stylesheet\" href=\"/static/vendor/vsuite-theme/fonts.css\">\n  <link rel=\"stylesheet\" href=\"/static/vendor/vsuite-theme/tokens.css\">\n  <link rel=\"stylesheet\" href=\"/static/vchat/vchat.css\">\n</head>\n<body>\n<main class=\"wrap\">\n  <div class=\"card\">\n    <div class=\"mark\"><img src=\"/static/vchat/logo.svg\" alt=\"\">vChat</div>\n    \n    \n"
+const PAGE_TAIL: str = "\n\n  </div>\n</main>\n</body>\n</html>\n"
+
+pub fn Pages_base(title: str, inner: str) -> str { "${PAGE_HEAD_A}${title}${PAGE_HEAD_B}${inner}${PAGE_TAIL}" }
+
+pub fn Pages_home() -> str { Pages_base("vChat", "  <h1>Family chat that only family can read.</h1>\n  <p class=\"muted\">vChat is an app for your phone. Messages are end-to-end encrypted: this server only ever sees scrambled data.</p>\n  <a class=\"button primary\" href=\"/app\">Get the Android app</a>\n  <p class=\"small\">Signing in a phone? It opens <a href=\"/link\">vchat.crowdersoup.com/link</a> for you.</p>") }
+
+pub fn Pages_login_configured(start_url: str, csrf: str) -> str {
+    let start = vsuite.html_escape(start_url)
+    let inner = "  <h1>Sign in</h1>\n  <p class=\"muted\">To approve vChat on your phone, sign in with your vSuite account.</p>\n  \n    \n    <form method=\"post\" action=\"${start}\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\">\n      <button class=\"button primary\" type=\"submit\">Sign in with Antigen</button>\n    </form>\n  "
+    Pages_base("Sign in · vChat", inner)
+}
+
+pub fn Pages_login_unconfigured() -> str {
+    let inner = "  <h1>Sign in</h1>\n  <p class=\"muted\">To approve vChat on your phone, sign in with your vSuite account.</p>\n  \n    <p class=\"notice\">Sign-in isn't set up here (POCKET_ID_* settings). For local development, use <code>manage.py createsuperuser</code> and <a href=\"/admin/login/?next=/link\">the admin sign-in</a>.</p>\n  "
+    Pages_base("Sign in · vChat", inner)
+}
+
+pub fn Pages_link_form(error: str, code: str, username: str) -> str {
+    let e = vsuite.html_escape(error)
+    let c = vsuite.html_escape(code)
+    let u = vsuite.html_escape(username)
+    let inner = if error.len() > 0 { "  \n    <h1>Sign in a device</h1>\n    <p class=\"notice error\">${e}</p>\n    <p class=\"muted\">Type the code vChat shows on the phone or computer.</p>\n    <form method=\"get\">\n      <input type=\"text\" name=\"code\" value=\"${c}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"9\" autofocus aria-label=\"Code\">\n      <button class=\"button primary\" type=\"submit\">Continue</button>\n    </form>\n  \n  <p class=\"small\">Signed in as @${u}.</p>" } else { "  \n    <h1>Sign in a device</h1>\n    \n    <p class=\"muted\">Type the code vChat shows on the phone or computer.</p>\n    <form method=\"get\">\n      <input type=\"text\" name=\"code\" value=\"${c}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"9\" autofocus aria-label=\"Code\">\n      <button class=\"button primary\" type=\"submit\">Continue</button>\n    </form>\n  \n  <p class=\"small\">Signed in as @${u}.</p>" }
+    Pages_base("Sign in a device · vChat", inner)
+}
+
+pub fn Pages_link_approve(noun: str, code: str, name: str, platform: str, username: str, csrf: str) -> str {
+    let n = vsuite.html_escape(name)
+    let c = vsuite.html_escape(code)
+    let p = vsuite.html_escape(platform)
+    let u = vsuite.html_escape(username)
+    let inner = "  \n    <h1>Sign in this ${noun}?</h1>\n    <div class=\"code\">${code}</div>\n    <p class=\"muted\">Check that your ${noun} shows the same code. Only approve one that's in front of you.</p>\n    <div class=\"who\"><div><b>${n}</b><span class=\"small\">${p} · will sign in as @${u}</span></div></div>\n    <form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${csrf}\">\n      <input type=\"hidden\" name=\"code\" value=\"${code}\">\n      <div class=\"row\">\n        <button class=\"button\" type=\"submit\" name=\"decision\" value=\"deny\">Not me</button>\n        <button class=\"button primary\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\n      </div>\n    </form>\n  \n  <p class=\"small\">Signed in as @${u}.</p>"
+    Pages_base("Sign in a device · vChat", inner)
+}
+
+pub fn Pages_link_done(approved: bool, name: str, platform: str) -> str {
+    let n = vsuite.html_escape(name)
+    let noun = Web_noun(platform.clone())
+    let tail: str = if platform == "web" { "Your browser finishes on its own. Then open vChat on your phone: it asks about the new device, and adds it to your chats.".clone() } else { "Switch back to the app on your ${noun}. It finishes on its own." }
+    let inner = if approved { "  \n    <p class=\"notice ok\">${name} is signed in.</p>\n    <h1>Go back to vChat</h1>\n    <p class=\"muted\">${tail}</p>\n  " } else { "  \n    <p class=\"notice error\">You didn't approve ${name}.</p>\n    <p class=\"muted\">It won't be signed in. If that was you, start again on the ${noun}.</p>\n  " }
+    Pages_base("Done · vChat", inner)
+}
+
+pub fn Pages_error() -> str { Pages_base("Couldn't sign in · vChat", "  <h1>That didn't work</h1>\n  <p class=\"muted\">Signing in with Antigen didn't finish. It may have timed out, or been cancelled.</p>\n  <a class=\"button primary wide\" href=\"/login/\">Try again</a>") }
+
+pub fn Pages_cancelled() -> str { Pages_base("Sign-in cancelled · vChat", "  <h1>Sign-in cancelled</h1>\n  <p class=\"muted\">You can sign in whenever you're ready.</p>\n  <a class=\"button primary wide\" href=\"/login/\">Sign in</a>") }
+
+pub fn Pages_inactive() -> str { "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n  <title>\n    Account Inactive\n · vChat</title>\n  <link rel=\"icon\" href=\"/static/vchat/logo.svg\" type=\"image/svg+xml\">\n  <meta name=\"theme-color\" content=\"#0F766E\">\n  <link rel=\"stylesheet\" href=\"/static/vendor/vsuite-theme/fonts.css\">\n  <link rel=\"stylesheet\" href=\"/static/vendor/vsuite-theme/tokens.css\">\n  <link rel=\"stylesheet\" href=\"/static/vchat/vchat.css\">\n</head>\n<body>\n<main class=\"wrap\">\n  <div class=\"card\">\n    <div class=\"mark\"><img src=\"/static/vchat/logo.svg\" alt=\"\">vChat</div>\n    \n    <div class=\"allauth\">\n    <h1>\n        Account Inactive\n    </h1>\n\n    <p>\n        This account is inactive.\n    </p>\n\n</div>\n  </div>\n</main>\n</body>\n</html>\n" }
+
+pub fn Pages_app(android_version: str, has_android: bool, desktop: Vec<str>, username: str, obtainium: str) -> str {
+    let u = vsuite.html_escape(username)
+    let ob = vsuite.html_escape(obtainium)
+    let v = vsuite.html_escape(android_version)
+    let sections = ""
+    if has_android { sections.push("    <p class=\"muted\">The Android app, version <b>${v}</b>.</p>\n    <a class=\"button primary\" href=\"/app/latest.apk\">Download for Android</a>\n    <p class=\"small\">Open the file on your phone and allow installing from this source when asked. Then open vChat and sign in as @${u}.</p>\n    <div class=\"who\" style=\"display:block\">\n      <b>Updates with Obtainium</b>\n      <p class=\"small\">In Obtainium: Add app → paste this link → Source: HTML. It's yours alone; it only downloads the app.</p>\n      <input type=\"text\" readonly value=\"${ob}\" onclick=\"this.select()\" style=\"font-size:.8rem;letter-spacing:0;text-transform:none;height:44px\">\n    </div>\n  ") } else { sections.push("    <p class=\"notice\">No Android app has been published here yet.</p>\n  ") }
+    if desktop.len() > 0 {
+        sections.push("\n  \n    <h2 style=\"margin:8px 0 0;font-size:1.1rem\">On a computer</h2>\n    \n")
+        for d in desktop { sections.push("      "); sections.push(d); sections.push("\n") }
+        sections.push("    \n    <p class=\"small\">Sign in on the computer, then approve it in vChat on your phone (the codes must match). On a Mac, the first open needs right-click → Open, since the app isn't notarized yet. On Arch/Omarchy: the vchat package in the Forgejo pacman repository.</p>\n  ")
+    }
+    let inner = "  <h1>Get vChat</h1>\n  \n${sections}"
+    Pages_base("Get vChat", inner)
+}
+

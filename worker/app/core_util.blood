@@ -1,0 +1,428 @@
+/// Shared helpers for the Worker routes and Store operations.
+namespace vchat
+
+/// Constant-time string equality (length difference still sets a difference bit).
+pub fn Core_const_eq(a: str, b: str) -> bool {
+    let n: u64 = if a.len() > b.len() { a.len() } else { b.len() }
+    let diff: u64 = if a.len() == b.len() { 0 } else { 1 }
+    for i in 0..n {
+        let ca: u64 = if i < a.len() { a.byte(i).to_u64() } else { 0 }
+        let cb: u64 = if i < b.len() { b.byte(i).to_u64() } else { 0 }
+        diff |= ca ^ cb
+    }
+    diff == 0
+}
+
+pub fn Core_internal_key_ok(req: artery.Request, header: str, binding: str) -> bool needs { artery.RequestData, artery.Vars } {
+    let expected = artery.Vars.get(binding) ?? ""
+    if expected.len() == 0 { return false }
+    let given = req.header(header) ?? ""
+    if given.len() == 0 { return false }
+    Core_const_eq(given, expected)
+}
+
+/// Truncate to at most `max_chars` Unicode scalar values, never cutting a UTF-8 sequence.
+pub fn Core_truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && n < max_chars {
+        let b = s.byte(i)
+        let w: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        let raw_end = i + w
+        let end: u64 = if raw_end > s.len() { s.len() } else { raw_end }
+        let k = i
+        while k < end {
+            out.push_byte(s.byte(k))
+            k += 1
+        }
+        i = end
+        n += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn Core_t(s: str) -> artery.Value { artery.Value.Text { value: s.clone() } }
+pub fn Core_i(n: i64) -> artery.Value { artery.Value.Int { value: n } }
+pub fn Core_b(bytes: Vec<u8>) -> artery.Value { artery.Value.Blob { value: bytes.clone() } }
+
+pub fn Core_hex(bytes: Vec<u8>) -> str { std.enc.hex_str(bytes) }
+
+pub fn Core_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+pub fn Core_trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end {
+        let c = s.byte(start)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { start += 1 } else { break }
+    }
+    while end > start {
+        let c = s.byte(end - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { end -= 1 } else { break }
+    }
+    s[start..end].clone()
+}
+
+pub fn Core_quote(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32 { out.push(" ") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn Core_env(status: u64, body: str) -> str { "$status|$body" }
+pub fn Core_ok(body: str) -> str { Core_env(200, body) }
+pub fn Core_json_err(status: u64, msg: str) -> str { Core_env(status, "{\"error\":${Core_quote(msg)}}") }
+pub fn Core_bad(msg: str) -> str { Core_json_err(400, msg) }
+
+pub fn Core_env_split(env: str) -> (u16, str) {
+    let at: u64 = env.find("|") ?? env.len()
+    let s = if at < env.len() { env[0..at].clone() } else { "500" }
+    let body = if at < env.len() { env[at + 1..].clone() } else { "" }
+    let code = (try std.num.parse_u64(s)).ok() ?? 500
+    (code.to_u16(), body)
+}
+
+/// New timestamps use Django's UTC ISO-8601 shape with microseconds (at least
+/// milliseconds are kept); old loaded values are never rewritten.
+pub fn Core_timestamp(ms: i64) -> str {
+    let at: i64 = if ms < 0 { 0 } else { ms }
+    let secs: i64 = at / 1000
+    let millis: i64 = at % 1000
+    let days: i64 = secs / 86400
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    let tod: i64 = secs - days * 86400
+    let h: i64 = tod / 3600
+    let m: i64 = (tod % 3600) / 60
+    let s: i64 = tod % 60
+    let hh: str = if h < 10 { "0$h" } else { "$h" }
+    let mm: str = if m < 10 { "0$m" } else { "$m" }
+    let ss: str = if s < 10 { "0$s" } else { "$s" }
+    let f3: str = if millis < 10 { "00$millis" } else if millis < 100 { "0$millis" } else { "$millis" }
+    "${date}T${hh}:${mm}:${ss}.${f3}000+00:00"
+}
+
+pub fn Core_iso(now: i64) -> str { Core_timestamp(now * 1000) }
+
+pub fn Core_parse(s: str) -> Option<std.json.Value> {
+    if s.len() == 0 { return .Some(std.json.Value.Null) }
+    try { .Some(std.json.Value.parse(s)?) } catch { _ => .None }
+}
+
+pub fn Core_value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    let times: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == key { times += 1; found = .Some(values[i].clone()) }
+    }
+    if times == 1 { found } else { .None }
+}
+
+pub fn Core_has(v: std.json.Value, key: str) -> bool {
+    let .Object { keys, values } = v else { return false }
+    for k in keys { if k == key { return true } }
+    false
+}
+
+pub fn Core_text_at(v: std.json.Value, key: str) -> Option<str> {
+    if Core_value_at(v, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None }
+}
+pub fn Core_int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if Core_value_at(v, key) is .Some(.Number { value }) {
+        if value.text.len() == 0 { return .None }
+        for i in 0..value.text.len() {
+            let c = value.text.byte(i)
+            if i == 0 && c == '-' { continue }
+            if c < '0' || c > '9' { return .None }
+        }
+        return (try std.num.parse_i64(value.text)).ok()
+    }
+    .None
+}
+pub fn Core_bool_at(v: std.json.Value, key: str) -> Option<bool> {
+    if Core_value_at(v, key) is .Some(.Bool { value }) { .Some(value.clone()) } else { .None }
+}
+pub fn Core_list_at(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = Core_value_at(v, key) else { return .None }
+    let .List { items } = found else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+pub fn Core_is_obj(v: std.json.Value) -> bool { match v { .Object { .. } => true, _ => false } }
+
+pub fn Core_json_int_list(items: Vec<i64>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("${items[i]}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn Core_json_str_list(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(Core_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn Core_arr_ints(v: std.json.Value) -> Option<Vec<i64>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<i64> = []
+    for x in items {
+        let .Number { value } = x else { return .None }
+        let Some(n) = (try std.num.parse_i64(value.text)).ok() else { return .None }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+pub fn Core_parse_int_list(text: str) -> Vec<i64> {
+    let .Some(v) = Core_parse(text) else { return [] }
+    let .List { items } = v else { return [] }
+    let out: Vec<i64> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        match x {
+            .Number { value } => {
+                let Some(n) = (try std.num.parse_i64(value.text)).ok() else { continue }
+                out.push(n)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn Core_sorted_unique_ints(raw: Vec<i64>) -> Vec<i64> {
+    let vals: Vec<i64> = []
+    for x in raw {
+        if !vals.contains(x) { vals.push(x) }
+    }
+    for i in 1..vals.len() {
+        let cur: i64 = vals[i]
+        let jj: i64 = i.to_i64() - 1
+        while jj >= 0 && vals[jj.to_u64()] > cur {
+            vals[(jj + 1).to_u64()] = vals[jj.to_u64()]
+            jj -= 1
+        }
+        vals[(jj + 1).to_u64()] = cur
+    }
+    vals
+}
+
+pub fn Core_valid_message_id(s: str) -> bool {
+    if s.len() < 1 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Core_valid_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let c = s.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash {
+            if c != '-' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn Core_b64(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes, .Standard) }
+
+pub fn Core_b64_valid(s: str) -> bool {
+    if s.len() == 0 || s.len() % 4 != 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+        if !ok { return false }
+        if c == '=' && i < s.len() - 2 { return false }
+    }
+    true
+}
+
+pub fn Core_b64_decode(s: str) -> Option<Vec<u8>> {
+    if !Core_b64_valid(s) { return .None }
+    try { .Some(std.enc.base64_decode_vec(s, .Standard)?) } catch { _ => .None }
+}
+
+/// Django's `_bytes`: a required, non-empty, valid base64 value within `limit`.
+pub fn Core_bytes_field(v: std.json.Value, key: str, limit: u64) -> (bool, str, Vec<u8>) {
+    let .Some(raw) = Core_value_at(v, key) else { return (false, "${key} is required", []) }
+    let .Str { value } = raw else { return (false, "${key} is required", []) }
+    if value.len() == 0 { return (false, "${key} is required", []) }
+    let Some(bytes) = Core_b64_decode(value) else { return (false, "${key} isn't base64", []) }
+    if bytes.len() == 0 || bytes.len() > limit { return (false, "${key} is too big", []) }
+    (true, "", bytes)
+}
+
+/// Like Core_bytes_field but for a string value already in hand (e.g. list elements).
+pub fn Core_bytes_value(value: std.json.Value, field: str, limit: u64) -> (bool, str, Vec<u8>) {
+    let .Str { value } = value else { return (false, "${field} is required", []) }
+    if value.len() == 0 { return (false, "${field} is required", []) }
+    let Some(bytes) = Core_b64_decode(value) else { return (false, "${field} isn't base64", []) }
+    if bytes.len() == 0 || bytes.len() > limit { return (false, "${field} is too big", []) }
+    (true, "", bytes)
+}
+
+pub fn Core_int_field(v: std.json.Value, key: str) -> (bool, str, i64) {
+    let .Some(raw) = Core_value_at(v, key) else { return (false, "${key} must be a non-negative integer", 0) }
+    let .Number { value } = raw else { return (false, "${key} must be a non-negative integer", 0) }
+    let text: str = value.text
+    if text.len() == 0 { return (false, "${key} must be a non-negative integer", 0) }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return (false, "${key} must be a non-negative integer", 0) }
+    }
+    let Some(n) = (try std.num.parse_i64(text)).ok() else { return (false, "${key} must be a non-negative integer", 0) }
+    (true, "", n)
+}
+
+/// Parse a JSON request body the way the Django device views do: malformed -> `{}`.
+pub fn Core_body_object(body: str) -> std.json.Value {
+    let Some(v) = Core_parse(body) else { return Core_parse("{}") ?? std.json.Value.Null }
+    if Core_is_obj(v) { return v }
+    Core_parse("{}") ?? std.json.Value.Null
+}
+
+/// Parse a JSON request body the way the MLS views do: fail on malformed/non-object.
+pub fn Core_body_strict(body: str) -> (bool, str, std.json.Value) {
+    let .Some(v) = Core_parse(body) else { return (false, "invalid JSON", std.json.Value.Null) }
+    if !Core_is_obj(v) { return (false, "expected an object", std.json.Value.Null) }
+    (true, "", v)
+}
+
+pub fn Core_origin_of(url: str) -> str {
+    let from: u64 = url.find("://") ?? url.len()
+    if from >= url.len() { return "" }
+    let end: u64 = url.find_from("/", from + 3) ?? url.len()
+    url[0..end].clone()
+}
+
+pub fn Core_id_from_path(raw: str) -> Option<str> {
+    let t: str = Core_lower(Core_trim(raw))
+    if !Core_valid_uuid(t) { return .None }
+    .Some(t)
+}
+
+pub fn Core_normalize_user_code(value: str) -> str {
+    let raw: str = ""
+    for c in value.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            let up: u8 = if c >= 97 && c <= 122 { (c - 32).to_u8() } else { c.to_u8() }
+            raw.push_scalar(up.to_u32())
+        }
+    }
+    if raw.len() != 8 { return "" }
+    "${raw[0..4]}-${raw[4..8]}"
+}
+
+/// `label:` prefix helper for JSON strings.
+pub struct Core_Obj { priv out: str }
+pub fn Core_Obj.new() -> Core_Obj { Core_Obj { out: "{" } }
+pub fn Core_Obj.raw(o: Core_Obj, key: str, json: str) {
+    if o.out.len() > 1 { o.out.push(",") }
+    o.out.push("${Core_quote(key)}:$json")
+}
+pub fn Core_Obj.text(o: Core_Obj, key: str, value: str) { o.raw(key, Core_quote(value)) }
+pub fn Core_Obj.int(o: Core_Obj, key: str, value: i64) { o.raw(key, "$value") }
+pub fn Core_Obj.bool(o: Core_Obj, key: str, value: bool) { o.raw(key, if value { "true" } else { "false" }) }
+pub fn Core_Obj.null(o: Core_Obj, key: str) { o.raw(key, "null") }
+pub fn Core_Obj.done(o: Core_Obj) -> str { "${o.out}}" }
+
+/// Fault injection: `_fault` is `fail`/`trap` (at "check"), or `fail:mid`, `trap:after`, `all`.
+pub struct Core_Args { pub value: std.json.Value }
+
+pub fn Core_fault_value(args: Core_Args) -> str {
+    let .Some(r) = Core_value_at(args.value, "_fault") else { return "" }
+    let .Str { value } = r else { return "" }
+    value
+}
+
+pub fn Core_do_fault(kind: str) fails { artery.BindingError } {
+    if kind == "trap" {
+        let xs: Vec<u64> = [1]
+        let _ = xs[7]
+    }
+    fail artery.BindingError { binding: "test-fault", reason: "injected failure" }
+}
+
+pub fn Core_fault_at(args: Core_Args, stage: str) fails { artery.BindingError } {
+    let f: str = Core_fault_value(args)
+    if f.len() == 0 { return }
+    if f == "all" { Core_do_fault("fail")? }
+    let colon: u64 = f.find(":") ?? f.len()
+    let kind: str = if colon == f.len() { f.clone() } else { f[0..colon].clone() }
+    let want: str = if colon == f.len() { "check" } else { f[colon + 1..].clone() }
+    if want == stage {
+        if kind == "fail" || kind == "trap" { Core_do_fault(kind)? }
+    }
+}
+
+/// Django's JsonResponse writes json.dumps defaults with a space after `:` and `,`.
+pub fn Core_spaced_json(s: str) -> str {
+    let out: str = ""
+    let inside: bool = false
+    let escaped: bool = false
+    for c in s.chars() {
+        if inside {
+            out.push_scalar(c)
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { inside = false }
+        } else {
+            if c == '"' { inside = true; out.push_scalar(c) }
+            else if c == ':' || c == ',' { out.push_scalar(c); out.push(" ") }
+            else { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+/// Python's `str(value or "")` for the JSON shapes login_start accepts.
+pub fn Core_coerce_py_str(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "".clone(),
+        .Some(.Null) => "".clone(),
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Bool { value }) => if value { "True".clone() } else { "".clone() },
+        .Some(.List { items }) => if items.len() == 0 { "[]".clone() } else { "[...]" },
+        .Some(.Object { .. }) => "{...}".clone(),
+    }
+}
+
+/// Read-only operations (and test helpers) never store a request receipt.
+pub fn Core_op_skips_receipt(op: str) -> bool {
+    if op == "sync" || op == "me" || op == "user" || op == "delivered" || op == "keypackages_get" || op == "events_hello" || op == "media_guard" { return true }
+    if op.starts_with("ops_read_") || op.starts_with("load_read_") || op.starts_with("web_read_") || op.starts_with("web_") { return true }
+    op.starts_with("test_")
+}

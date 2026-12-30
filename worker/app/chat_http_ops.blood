@@ -1,0 +1,97 @@
+/// Multipart parsing for release uploads and special response helpers.
+namespace vchat
+
+pub struct Core_Part {
+    pub name: str
+    pub filename: str
+    pub body: Vec<u8>
+}
+
+pub fn Core_seek(data: [u8], what: [u8], from: u64) -> Option<u64> {
+    if what.len() == 0 || data.len() < what.len() { return .None }
+    let i = from
+    while i <= data.len() - what.len() {
+        if data[i] == what[0] {
+            let same = for k in 1..what.len() { if data[i + k] != what[k] { break false } } else { true }
+            if same { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Core_header_param(header: str, key: str) -> str {
+    let at = header.find(key) ?? header.len()
+    if at >= header.len() { return "" }
+    let rest = header[at + key.len()..].clone()
+    let end = rest.find("\"") ?? rest.find(";") ?? rest.len()
+    rest[0..end].clone()
+}
+
+pub fn Core_multipart_parts(kind: str, body: [u8]) -> Vec<Core_Part> {
+    let out: Vec<Core_Part> = []
+    let at = kind.find("boundary=") ?? kind.len()
+    if at >= kind.len() { return out }
+    let said = kind[at + 9..].clone()
+    let stop = said.find(";") ?? said.len()
+    let mark = Core_trim(said[0..stop].clone().replace("\"", ""))
+    let edge = "--$mark"
+    let edge_bytes = std.bytes.of_str(edge)
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let crlf_edge = std.bytes.of_str("\r\n$edge")
+    let from: u64 = 0
+    while Core_seek(body, edge_bytes, from) is .Some(start) {
+        let head = start + edge_bytes.len()
+        if head + 2 <= body.len() && body[head] == 45 && body[head + 1] == 45 { break }
+        let Some(gap) = Core_seek(body, sep, head) else { break }
+        let Some(end) = Core_seek(body, crlf_edge, gap + 2) else { break }
+        let header_text = std.text.from_utf8_lossy(body[head..gap])
+        let name = ""
+        let filename = ""
+        for line in header_text.split("\r\n") {
+            let low = Core_lower(line.clone())
+            if low.starts_with("content-disposition:") {
+                let cd = line.clone()
+                name = Core_header_param(cd.clone(), "name=\"")
+                let fa = cd.find("filename=\"") ?? cd.len()
+                if fa < cd.len() {
+                    let rest = cd[fa + 10..].clone()
+                    let fe = rest.find("\"") ?? rest.len()
+                    filename = rest[0..fe].clone()
+                }
+            }
+        }
+        let bytes: Vec<u8> = if end > gap + 4 { body[gap + 4..end].to_vec() } else { [] }
+        out.push(Core_Part { name: name, filename: filename, body: bytes })
+        from = end + 2
+    }
+    out
+}
+
+pub fn Core_part_text(parts: Vec<Core_Part>, name: str) -> str {
+    for p in parts {
+        if p.name == name && p.filename.len() == 0 { return std.text.from_utf8_lossy(p.body) }
+    }
+    ""
+}
+
+pub fn Core_part_file(parts: Vec<Core_Part>, name: str) -> Option<Core_Part> {
+    for p in parts {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn Core_release_filename_safe(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if ok { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn Core_platform_release_ok(s: str) -> bool {
+    s == "android" || s == "macos" || s == "linux-x86_64" || s == "linux-aarch64"
+}

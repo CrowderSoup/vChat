@@ -1,0 +1,378 @@
+/// Push tokens, test notices, timers, outbox dispatch and alarm scheduling.
+namespace vchat
+
+pub struct Core_Fcm {
+    pub configured: bool
+    pub project: str
+    pub client_email: str
+    pub private_key: str
+    pub token_uri: str
+}
+
+pub fn Core_fcm_config() -> Core_Fcm needs { artery.Vars } {
+    let raw = artery.Vars.get("FCM_SERVICE_ACCOUNT") ?? ""
+    if raw.len() == 0 {
+        return Core_Fcm { configured: false, project: "", client_email: "", private_key: "", token_uri: "" }
+    }
+    let text: str = if raw.starts_with("{") { raw.clone() } else {
+        std.text.from_utf8_lossy((try std.enc.base64_decode_vec(raw, .Standard)).ok() ?? [])
+    }
+    let .Some(v) = Core_parse(text) else { return Core_Fcm { configured: false, project: "", client_email: "", private_key: "", token_uri: "" } }
+    let project = Core_text_at(v.clone(), "project_id") ?? ""
+    let email = Core_text_at(v.clone(), "client_email") ?? ""
+    let key_pem = Core_text_at(v.clone(), "private_key") ?? ""
+    let uri0 = Core_text_at(v, "token_uri") ?? ""
+    let uri: str = if uri0.len() > 0 { uri0 } else { "https://oauth2.googleapis.com/token".clone() }
+    if project.len() == 0 || email.len() == 0 || key_pem.len() == 0 {
+        return Core_Fcm { configured: false, project: "", client_email: "", private_key: "", token_uri: "" }
+    }
+    Core_Fcm { configured: true, project: project, client_email: email, private_key: key_pem, token_uri: uri }
+}
+
+pub struct Oas_Der { pub tag: u8, pub body: Vec<u8>, pub next: u64 }
+
+pub fn Oas_read(data: Vec<u8>, at: u64) -> Option<Oas_Der> {
+    if at + 2 > data.len() { return .None }
+    let tag = data[at]
+    let mut_i = at + 1
+    let lenb = data[mut_i]
+    mut_i += 1
+    let len: u64 = if lenb < 0x80 { lenb.to_u64() } else {
+        let n = (lenb & 0x7f).to_u64()
+        if n == 0 || n > 4 || mut_i + n > data.len() { return .None }
+        let v: u64 = 0
+        let k: u64 = 0
+        while k < n {
+            v = (v << 8) | data[mut_i + k].to_u64()
+            k += 1
+        }
+        mut_i += n
+        v
+    }
+    if mut_i + len > data.len() { return .None }
+    let body: Vec<u8> = data[mut_i..mut_i + len].to_vec()
+    .Some(Oas_Der { tag: tag, body: body, next: mut_i + len })
+}
+
+pub fn Oas_int_b64(d: Oas_Der) -> str {
+    let start: u64 = 0
+    while start + 1 < d.body.len() && d.body[start] == 0 { start += 1 }
+    Core_b64url(d.body[start..].to_vec())
+}
+
+pub fn Core_rsa_jwk(pem: str) -> Option<str> {
+    let b64 = ""
+    for line in pem.split("\n") {
+        let t = Core_trim(line.clone())
+        if t.len() == 0 || t.starts_with("-----") { continue }
+        b64.push(t)
+    }
+    let Some(der) = Core_b64_decode(b64) else { return .None }
+    let Some(top) = Oas_read(der, 0) else { return .None }
+    if top.tag != 0x30 { return .None }
+    let seq = top.body
+    let Some(v) = Oas_read(seq.clone(), 0) else { return .None }
+    let Some(alg) = Oas_read(seq.clone(), v.next) else { return .None }
+    let Some(oct) = Oas_read(seq.clone(), alg.next) else { return .None }
+    if oct.tag != 0x04 { return .None }
+    let Some(rsa) = Oas_read(oct.body, 0) else { return .None }
+    if rsa.tag != 0x30 { return .None }
+    let rb = rsa.body
+    let Some(rv) = Oas_read(rb.clone(), 0) else { return .None }
+    let Some(rn) = Oas_read(rb.clone(), rv.next) else { return .None }
+    let Some(re) = Oas_read(rb.clone(), rn.next) else { return .None }
+    let Some(rd) = Oas_read(rb.clone(), re.next) else { return .None }
+    let Some(rp) = Oas_read(rb.clone(), rd.next) else { return .None }
+    let Some(rq) = Oas_read(rb.clone(), rp.next) else { return .None }
+    let Some(rdp) = Oas_read(rb.clone(), rq.next) else { return .None }
+    let Some(rdq) = Oas_read(rb.clone(), rdp.next) else { return .None }
+    let Some(rqi) = Oas_read(rb, rdq.next) else { return .None }
+    if rn.tag != 0x02 || re.tag != 0x02 || rd.tag != 0x02 || rp.tag != 0x02 || rq.tag != 0x02 || rdp.tag != 0x02 || rdq.tag != 0x02 || rqi.tag != 0x02 { return .None }
+    .Some("{\"kty\":\"RSA\",\"alg\":\"RS256\",\"n\":\"${Oas_int_b64(rn)}\",\"e\":\"${Oas_int_b64(re)}\",\"d\":\"${Oas_int_b64(rd)}\",\"p\":\"${Oas_int_b64(rp)}\",\"q\":\"${Oas_int_b64(rq)}\",\"dp\":\"${Oas_int_b64(rdp)}\",\"dq\":\"${Oas_int_b64(rdq)}\",\"qi\":\"${Oas_int_b64(rqi)}\"}")
+}
+
+/// A cached OAuth access token for FCM, refreshed before it expires.
+pub fn Core_fcm_access_token(o: artery.Durable, cfg: Core_Fcm, now_ms: i64, now_s: str) -> Option<str> needs { artery.Storage, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
+    let cached = o.sql("SELECT token, expires_at_ms FROM oauth_tokens WHERE name = 'fcm' LIMIT 1", [])?
+    if cached.len() > 0 && cached[0].int("expires_at_ms") > now_ms {
+        return .Some(cached[0].text("token"))
+    }
+    let Some(jwk) = Core_rsa_jwk(cfg.private_key.clone()) else { return .None }
+    let now_sec = now_ms / 1000
+    let exp_sec = now_sec + 3600
+    let head = Core_b64url(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}"))
+    let claims = "{\"iss\":${Core_quote(cfg.client_email.clone())},\"scope\":\"https://www.googleapis.com/auth/firebase.messaging\",\"aud\":${Core_quote(cfg.token_uri.clone())},\"iat\":$now_sec,\"exp\":$exp_sec}"
+    let claims_b64 = Core_b64url(std.bytes.of_str(claims))
+    let signing = "${head}.${claims_b64}"
+    let sig = try { artery.sign("RS256", jwk, std.bytes.of_str(signing.clone()))? } catch { artery.BindingError { .. } => { return .None } }
+    let assertion = "${signing}.${Core_b64url(sig)}"
+    let h = artery.Headers.new()
+    h.set("content-type", "application/x-www-form-urlencoded")
+    let body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=$assertion"
+    let req = artery.Request { method: "POST", url: cfg.token_uri.clone(), headers: h, body: std.bytes.of_str(body) }
+    let res = try { artery.Fetch.send(req)? } catch { artery.BindingError { .. } => { return .None } }
+    if res.status != 200 { return .None }
+    let .Some(v) = Core_parse(res.text_body()) else { return .None }
+    let token = Core_text_at(v.clone(), "access_token") ?? ""
+    if token.len() == 0 { return .None }
+    if Core_service_closed(o)? { return .None }
+    let expires_in: i64 = match Core_value_at(v, "expires_in") {
+        .Some(x) => Core_py_int_opt(x) ?? 3600,
+        .None => 3600,
+    }
+    let lead: i64 = if expires_in > 120 { 60 } else { expires_in / 2 }
+    let usable_ms = now_ms + (expires_in - lead) * 1000
+    let _ = o.exec("INSERT INTO oauth_tokens (name, token, expires_at_ms) VALUES ('fcm', ?, ?) ON CONFLICT(name) DO UPDATE SET token = excluded.token, expires_at_ms = excluded.expires_at_ms", [Core_t(token.clone()), Core_i(usable_ms)])?
+    let _ = now_s
+    .Some(token)
+}
+
+pub fn Core_py_int_opt(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            if value.text.len() == 0 { return .None }
+            let dot = value.text.find(".") ?? value.text.len()
+            let head = value.text[0..dot].clone()
+            (try std.num.parse_i64(head)).ok()
+        },
+        .Bool { value } => if value { .Some(1) } else { .Some(0) },
+        .Str { value } => {
+            let s = Core_trim(value)
+            if s.len() == 0 { .None } else { (try std.num.parse_i64(s)).ok() }
+        },
+        _ => .None,
+    }
+}
+
+pub fn Core_min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.None, x) => x,
+        (x, .None) => x,
+        (.Some(x), .Some(y)) => if x <= y { .Some(x) } else { .Some(y) },
+    }
+}
+
+pub fn Core_arm_due(o: artery.Durable) -> Option<i64> needs { artery.Storage, artery.Vars } fails { artery.BindingError } {
+    let t1: Option<i64> = match vsuite.receipt_next_due(o)? {
+        .Some(sec) => .Some(sec * 1000),
+        .None => .None,
+    }
+    let r2 = o.sql("SELECT MIN(due_at_ms) AS d FROM push_timers WHERE done_at IS NULL", [])?
+    let t2: Option<i64> = if r2.len() > 0 && !r2[0].is_null("d") { .Some(r2[0].int("d")) } else { .None }
+    let cfg = Core_fcm_config()
+    let t3: Option<i64> = if cfg.configured {
+        let r3 = o.sql("SELECT MIN(due_at_ms) AS d FROM work_outbox WHERE done_at IS NULL", [])?
+        if r3.len() > 0 && !r3[0].is_null("d") { .Some(r3[0].int("d")) } else { .None }
+    } else { .None }
+    Core_min_opt(Core_min_opt(t1, t2), t3)
+}
+
+pub fn Core_arm_next(o: artery.Durable) needs { artery.Storage, artery.Vars } fails { artery.BindingError } {
+    if Core_service_closed(o)? {
+        if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+        return
+    }
+    let due = Core_arm_due(o)?
+    if due is .Some(ms) {
+        let want = if ms <= 0 { 1 } else { ms }.to_u64()
+        o.set_alarm(want)?
+    } else {
+        if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+    }
+}
+
+pub fn Core_payload_devices(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = Core_parse(text) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value.clone()),
+                    _ => {},
+                }
+            }
+        },
+        .Object { keys, values } => {
+            if Core_text_at(v, "device") is .Some(id) { out.push(id.clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn Core_dispatch_due(o: artery.Durable, now_ms: i64, now_s: str) needs { artery.Storage, artery.Vars, artery.Fetch, artery.Crypto } fails { artery.BindingError } {
+    if Core_service_closed(o)? { return }
+    let cfg = Core_fcm_config()
+    let rows = o.sql("SELECT id, kind, payload, attempts, created_at FROM work_outbox WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY id LIMIT 100", [Core_i(now_ms)])?
+    let cutoff = Core_timestamp(now_ms - 600000)
+    for row in rows {
+        if Core_service_closed(o)? { return }
+        let wid = row.int("id")
+        let kind = row.text("kind")
+        let payload = row.text("payload")
+        let attempts = row.int("attempts")
+        let created_at = row.text("created_at")
+        if created_at < cutoff {
+            let _ = o.exec("UPDATE work_outbox SET done_at = ?, last_error = 'expired' WHERE id = ? AND done_at IS NULL", [Core_t(now_s.clone()), Core_i(wid)])?
+            continue
+        }
+        if kind == "wake" {
+            let ids = Core_payload_devices(payload)
+            let remaining: Vec<str> = []
+            let err = ""
+            let mut_access = ""
+            let mut_token_tried = false
+            let mut_token_ok = false
+            if cfg.configured {
+                for did in ids {
+                    let mut_done = true
+                    let drows = o.sql("SELECT id, fcm_token, revoked_at FROM devices_device WHERE id = ? LIMIT 1", [Core_t(did.clone())])?
+                    if drows.len() == 1 && drows[0].is_null("revoked_at") {
+                        let token = drows[0].text("fcm_token")
+                        if token.len() > 0 {
+                            if !mut_token_tried {
+                                mut_token_tried = true
+                                let tok: Option<str> = try { Core_fcm_access_token(o, cfg.clone(), now_ms, now_s.clone())? } catch { artery.BindingError { .. } => .None }
+                                if tok is .Some(t) {
+                                    mut_access = t
+                                    mut_token_ok = true
+                                }
+                            }
+                            if !mut_token_ok {
+                                mut_done = false
+                                err = "fcm token"
+                            } else {
+                                let body = "{\"message\":{\"token\":${Core_quote(token.clone())},\"data\":{\"t\":\"wake\"},\"android\":{\"priority\":\"HIGH\",\"ttl\":\"600s\",\"collapse_key\":\"wake\"}}}"
+                                let h = artery.Headers.new()
+                                h.set("content-type", "application/json")
+                                h.set("authorization", "Bearer ${mut_access}")
+                                let req = artery.Request {
+                                    method: "POST", url: "https://fcm.googleapis.com/v1/projects/${cfg.project}/messages:send",
+                                    headers: h, body: std.bytes.of_str(body),
+                                }
+                                try {
+                                    let res = artery.Fetch.send(req)?
+                                    if Core_service_closed(o)? { return }
+                                    if res.status >= 200 && res.status < 300 {
+                                        // sent
+                                    } else {
+                                        let said = res.text_body()
+                                        if res.status == 404 || said.contains("UNREGISTERED") {
+                                            let _ = o.exec("UPDATE devices_device SET fcm_token = '' WHERE id = ? AND fcm_token = ?", [Core_t(did.clone()), Core_t(token.clone())])?
+                                        } else {
+                                            mut_done = false
+                                            err = "fcm ${res.status}"
+                                        }
+                                    }
+                                } catch {
+                                    artery.BindingError { reason } => {
+                                        mut_done = false
+                                        err = "fcm fetch: ${reason}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !mut_done { remaining.push(did.clone()) }
+                }
+            }
+            if Core_service_closed(o)? { return }
+            if remaining.len() == 0 {
+                let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
+            } else {
+                let next_attempt = attempts + 1
+                let delay = if next_attempt * 1000 > 60000 { 60000 } else { next_attempt * 1000 }
+                let left = Core_json_str_list(remaining)
+                let _ = o.exec("UPDATE work_outbox SET attempts = ?, last_error = ?, due_at_ms = ?, payload = ? WHERE id = ? AND done_at IS NULL", [Core_i(next_attempt), Core_t(err), Core_i(now_ms + delay), Core_t(left), Core_i(wid)])?
+            }
+        } else {
+            let _ = o.exec("UPDATE work_outbox SET attempts = ?, done_at = ?, last_error = '' WHERE id = ?", [Core_i(attempts + 1), Core_t(now_s.clone()), Core_i(wid)])?
+        }
+    }
+}
+
+pub fn Push_store(o: artery.Durable, op: str, args: Core_Args) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let a = Core_auth(o, args)?
+    if !a.ok { return Core_unauthorized() }
+    let now_s = Core_arg_text(args, "now")
+    let now_ms = Core_arg_now_ms(args)
+    if op == "push_set_token" { return Push_set_token(o, args, a, now_s)? }
+    if op == "push_test" { return Push_test(o, args, a, now_s, now_ms)? }
+    if op == "notices_claim" { return Push_claim(o, a, now_s)? }
+    Core_json_err(404, "not found")
+}
+
+pub fn Push_set_token(o: artery.Durable, args: Core_Args, a: Core_Auth, now_s: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    let token = Core_trim(Core_coerce_py_str(Core_value_at(v, "fcm_token")))
+    if token.len() > 4096 { return Core_json_err(400, "invalid_token") }
+    if token.len() > 0 {
+        let _ = o.exec("UPDATE devices_device SET fcm_token = '' WHERE fcm_token = ? AND id != ?", [Core_t(token.clone()), Core_t(a.device_id.clone())])?
+    }
+    let _ = o.exec("UPDATE devices_device SET fcm_token = ?, fcm_token_updated_at = ? WHERE id = ?", [Core_t(token.clone()), Core_t(now_s), Core_t(a.device_id.clone())])?
+    Core_ok("{\"status\":\"ok\",\"push\":${if token.len() > 0 { "true" } else { "false" }}}")
+}
+
+pub fn Push_test(o: artery.Durable, args: Core_Args, a: Core_Auth, now_s: str, now_ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let v = Core_body_object(Core_arg_text(args, "body"))
+    let raw_delay: i64 = match Core_value_at(v, "delay_seconds") {
+        .Some(x) => Core_py_int_opt(x) ?? 15,
+        .None => 15,
+    }
+    let delay = if raw_delay < 0 { 0 } else if raw_delay > 60 { 60 } else { raw_delay }
+    let has_token = a.fcm_token.len() > 0
+    if delay <= 0 {
+        let _ = o.exec("INSERT INTO push_notice (device_id, title, body, created_at, claimed_at) VALUES (?, 'vChat', 'Push works! This arrived while vChat was closed.', ?, NULL)", [Core_t(a.device_id.clone()), Core_t(now_s.clone())])?
+        Core_wake(o, [a.device_id.clone()], now_s)?
+    } else {
+        let _ = o.exec("INSERT INTO push_timers (device_id, due_at_ms, kind, created_at, done_at) VALUES (?, ?, 'test_notice', ?, NULL)", [Core_t(a.device_id.clone()), Core_i(now_ms + delay * 1000), Core_t(now_s)])?
+    }
+    Core_ok("{\"scheduled_in\":$delay,\"push\":${if has_token { "true" } else { "false" }}}")
+}
+
+pub fn Push_claim(o: artery.Durable, a: Core_Auth, now_s: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT id, title, body, created_at FROM push_notice WHERE device_id = ? AND claimed_at IS NULL ORDER BY created_at, id LIMIT 20", [Core_t(a.device_id.clone())])?
+    let parts: Vec<str> = []
+    for r in rows {
+        let id = r.int("id")
+        let upd = o.exec("UPDATE push_notice SET claimed_at = ? WHERE id = ? AND claimed_at IS NULL", [Core_t(now_s.clone()), Core_i(id)])?
+        if upd.changes > 0 {
+            parts.push("{\"id\":$id,\"title\":${Core_quote(r.text("title"))},\"body\":${Core_quote(r.text("body"))},\"created_at\":${Core_quote(r.text("created_at"))}}")
+        }
+    }
+    Core_ok("{\"notices\":[${std.text.join(parts, ",")}]}")
+}
+
+pub fn Ops_alarm(o: artery.Durable) needs { artery.Storage, artery.Vars, artery.Fetch, artery.Crypto } fails { artery.BindingError } {
+    if Core_service_closed(o)? {
+        if o.alarm_at()? is .Some(_) { o.cancel_alarm()? }
+        return
+    }
+    let now_ms = Core_clock_ms(o)?
+    let now_sec = now_ms / 1000
+    let now_s = Core_timestamp(now_ms)
+    let _ = vsuite.receipt_tidy(o, now_sec)?
+    if Core_service_closed(o)? { return }
+    let timers = o.sql("SELECT id, device_id FROM push_timers WHERE done_at IS NULL AND due_at_ms <= ? ORDER BY due_at_ms, id", [Core_i(now_ms)])?
+    for t in timers {
+        if Core_service_closed(o)? { return }
+        let tid = t.int("id")
+        let did = t.text("device_id")
+        let _ = o.exec("INSERT OR IGNORE INTO push_notice (device_id, title, body, created_at, claimed_at, timer_id) VALUES (?, 'vChat', 'Push works! This arrived while vChat was closed.', ?, NULL, ?)", [Core_t(did.clone()), Core_t(now_s.clone()), Core_i(tid)])?
+        let upd = o.exec("UPDATE push_timers SET done_at = ? WHERE id = ? AND done_at IS NULL", [Core_t(now_s.clone()), Core_i(tid)])?
+        if upd.changes > 0 {
+            Core_wake(o, [did], now_s.clone())?
+        }
+    }
+    if Core_service_closed(o)? { return }
+    Core_dispatch_due(o, now_ms, now_s)?
+    if Core_service_closed(o)? { return }
+    Core_housekeeping(o, now_s.clone())?
+    Core_arm_next(o)?
+}
+
+pub fn Core_clock_ms(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let r = o.sql("SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) AS ms", [])?
+    if r.len() > 0 { r[0].int("ms") } else { 0 }
+}

@@ -1,0 +1,5 @@
+// app/ is vChat. vendor/vsuite is the shared common package copy.
+Workspace {
+    members: ["app", "vendor/vsuite", ".artery/artery", ".artery/artery_host", ".artery/worker"]
+    toolchain: "0.0.19"
+}
